@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import type { AgentEntry, AgentEvent, AgentTask } from "@/bindings";
 import {
   dropOnEditor,
+  menuGroupItems,
   useContributions,
   useEditorTabTitles,
   type EditorInput,
@@ -11,8 +12,10 @@ import {
 import { AgentsView } from "./AgentsView";
 import { AgentsStatus } from "./AgentsStatus";
 import { activate } from "./index";
-import { openChangeDiff } from "./session/ChangesPane";
+import { openChangeDiff } from "./session/ChangesTab";
 import * as actions from "@/platform/actions";
+import { commands } from "@/platform/ipc";
+import { deferred } from "@/test/deferred";
 import { SESSION_KIND, sessionKey, TASK_DRAG } from "./model";
 import {
   connect,
@@ -22,6 +25,7 @@ import {
   markVisible,
   openHome,
   openTask,
+  refreshChanges,
   setSessionLocation,
   undockTask,
   useAgents,
@@ -144,6 +148,47 @@ describe("agent tab titles", () => {
     expect(useEditorTabTitles.getState().revision).toBe(revision + 1);
     emit({ type: "task", task: { ...task("two", "ready"), title: "Provider title" } });
     expect(useEditorTabTitles.getState().revision).toBe(revision + 2);
+  });
+});
+
+describe("in-flight change reads", () => {
+  it.each(["project switch", "removal", "cache eviction"])(
+    "drops stale results and queued reads on %s",
+    async (why) => {
+      const reply = deferred<Awaited<ReturnType<typeof commands.agentChanges>>>();
+      const reads = vi.spyOn(commands, "agentChanges").mockImplementationOnce(() => reply.promise);
+      const first = refreshChanges("one");
+      const next = refreshChanges("one");
+      if (why === "project switch") {
+        disconnect();
+        await connect(); // Same id in the new project.
+      } else if (why === "removal") {
+        emit({ type: "removed", id: "one" });
+        emit({ type: "task", task: task("one") });
+      } else {
+        emit({ type: "task", task: task("one", "archived") }); // Not open: drops its cache.
+      }
+      reply.resolve({ status: "ok", data: [] });
+      await Promise.all([first, next]);
+      expect(reads).toHaveBeenCalledTimes(1);
+      expect(useAgents.getState().changes.has("one")).toBe(false);
+      await refreshChanges("one");
+      expect(useAgents.getState().changes.has("one")).toBe(true);
+    },
+  );
+
+  it("honors a fresh request after eviction without overlapping the obsolete read", async () => {
+    const stale = deferred<Awaited<ReturnType<typeof commands.agentChanges>>>();
+    const reads = vi.spyOn(commands, "agentChanges").mockImplementationOnce(() => stale.promise);
+    const first = refreshChanges("one");
+    const abandoned = refreshChanges("one");
+    emit({ type: "task", task: task("one", "archived") });
+    const reopened = refreshChanges("one");
+    expect(reads).toHaveBeenCalledTimes(1);
+    stale.resolve({ status: "ok", data: [] });
+    await Promise.all([first, abandoned, reopened]);
+    expect(reads).toHaveBeenCalledTimes(2);
+    expect(useAgents.getState().changes.has("one")).toBe(true);
   });
 });
 
@@ -549,5 +594,22 @@ describe("the diff of an agent change", () => {
     useAgents.setState({ changes: new Map([["one", [change("/project/a.ts")]]]) });
     await openChangeDiff(task("one"), "/project/c.ts");
     expect(backend.openInput.mock.lastCall![0].data.chain).toBeUndefined();
+  });
+});
+
+describe("Send to Agent menus", () => {
+  it("sends the selection from the editor and the files from an editor tab or the Project view", () => {
+    const dispose = activate();
+    try {
+      const send = (menu: "editor" | "editorTab" | "projectView", dirs?: boolean[]) =>
+        menuGroupItems(menu, { paths: ["/p/a.ts", "/p/src"].slice(0, dirs ? 2 : 1), dirs }).find(
+          (i) => "action" in i && i.action === "agents.sendToAgent",
+        );
+      expect(send("editor")).toMatchObject({ arg: undefined });
+      expect(send("editorTab")).toMatchObject({ arg: ["/p/a.ts"] });
+      expect(send("projectView", [false, true])).toMatchObject({ arg: ["/p/a.ts", "/p/src/"] });
+    } finally {
+      dispose();
+    }
   });
 });

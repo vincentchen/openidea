@@ -5,6 +5,9 @@
 
 pub(crate) mod cmake;
 mod dotnet;
+mod swiftpm;
+mod xcode;
+mod xcode_test;
 mod zig;
 
 use crate::RunConfig;
@@ -84,11 +87,19 @@ pub(crate) fn detect_with_profiles(
         }
     }
     detect_projects(root, &["build.zig"], zig::detect, &mut out);
-    dotnet::detect(root, &mut out);
+    detect_projects(root, &["Package.swift"], swiftpm::detect, &mut out);
+    xcode_test::detect(root, &mut out);
+    // A UE project's `.sln` lists the engine's own tool projects; expanding it would bury the
+    // run menu under dozens of `.NET Project` entries that cannot run from here.
+    if !ide_workspace::unreal::is_project(root) {
+        dotnet::detect(root, &mut out);
+    }
     detect_projects(root, &["Makefile", "makefile", "GNUmakefile"], detect_make, &mut out);
     detect_projects(root, &["justfile", "Justfile", ".justfile"], detect_just, &mut out);
     detect_godot(root, &mut out);
     detect_projects(root, &["pubspec.yaml"], detect_flutter, &mut out);
+    detect_projects_matching(root, xcode::is_project, xcode::detect, &mut out);
+    detect_unreal(root, &mut out);
     crate::external::detect(root, &mut out);
 
     let mut seen = HashSet::new();
@@ -224,27 +235,79 @@ fn first_existing(root: &Path, names: &[&str]) -> Option<PathBuf> {
     names.iter().map(|n| root.join(n)).find(|p| p.is_file())
 }
 
-/// Sorted immediate subdirectories, skipping hidden and vendored ones.
-fn subdirs(dir: &Path) -> Vec<PathBuf> {
-    ide_core::project_roots::children(dir)
-}
-
 fn relative(root: &Path, dir: &Path) -> PathBuf {
     dir.strip_prefix(root).map(Path::to_path_buf).unwrap_or_else(|_| dir.to_path_buf())
 }
 
 // ---------------------------------------------------------------- node
 
-pub(crate) fn package_manager(root: &Path, _pkg: &Json) -> &'static str {
-    ide_core::project_roots::package_manager(root)
-}
-
 pub(crate) fn is_test_script(name: &str) -> bool {
     matches!(name, "test" | "vitest" | "jest") || name.starts_with("test:")
 }
 
-fn push_scripts(pkg: &Json, pm: &str, prefix: Option<&str>, cwd: Option<PathBuf>, out: &mut Vec<RunConfig>) {
-    let Some(scripts) = pkg.get("scripts").and_then(Json::as_object) else { return };
+/// The test runner a `package.json` script starts, when its output and test selection differ
+/// from Jest / Vitest's: `playwright test`, `cypress run`, `mocha`, or `node --test` (`tsx --test`) with Node's own
+/// reporters (the IDE adds its reporter next to them, which a reporter chosen here would clash with).
+fn script_test_runner(script: &str) -> Option<&'static str> {
+    let tokens: Vec<&str> = script.split(|c: char| c.is_whitespace() || matches!(c, '&' | '|' | ';')).collect();
+    if tokens.windows(2).any(|w| w[0] == "playwright" && w[1] == "test") {
+        return Some("playwright");
+    }
+    if tokens.windows(2).any(|w| w[0] == "cypress" && w[1] == "run") {
+        return Some("cypress");
+    }
+    if tokens.iter().any(|t| matches!(t.rsplit('/').next(), Some("mocha" | "_mocha"))) {
+        return Some("mocha");
+    }
+    // Jasmine too, through the IDE's hook like Mocha.
+    if tokens.iter().any(|t| matches!(t.rsplit('/').next(), Some("jasmine" | "jasmine.js"))) {
+        return Some("jasmine");
+    }
+    let node = tokens.iter().position(|t| matches!(*t, "node" | "tsx"))?;
+    // Node's own options: up to the script (`node server.js --test` passes `--test` to the program).
+    let mut options = Vec::new();
+    for t in &tokens[node + 1..] {
+        let value = options.last().is_some_and(|o| NODE_VALUE_OPTIONS.contains(o));
+        if !value && !t.starts_with('-') {
+            break;
+        }
+        options.push(*t);
+    }
+    (options.contains(&"--test") && !options.iter().any(|t| t.starts_with("--test-reporter"))).then_some("node-test")
+}
+
+/// Node options whose value is the next argument.
+const NODE_VALUE_OPTIONS: &[&str] =
+    &["-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions", "--env-file"];
+
+const PLAYWRIGHT_CONFIGS: &[&str] = &[
+    "playwright.config.ts",
+    "playwright.config.js",
+    "playwright.config.mts",
+    "playwright.config.mjs",
+    "playwright.config.cts",
+    "playwright.config.cjs",
+];
+
+const CYPRESS_CONFIGS: &[&str] = &[
+    "cypress.config.ts",
+    "cypress.config.js",
+    "cypress.config.mts",
+    "cypress.config.mjs",
+    "cypress.config.cts",
+    "cypress.config.cjs",
+];
+
+/// Pushes the package's scripts; returns the test runners they start.
+fn push_scripts(
+    pkg: &Json,
+    pm: &str,
+    prefix: Option<&str>,
+    cwd: Option<PathBuf>,
+    out: &mut Vec<RunConfig>,
+) -> HashSet<&'static str> {
+    let mut runners = HashSet::new();
+    let Some(scripts) = pkg.get("scripts").and_then(Json::as_object) else { return runners };
     let mut names: Vec<&String> = scripts.keys().collect();
     names.sort();
     for script in names {
@@ -254,11 +317,62 @@ fn push_scripts(pkg: &Json, pm: &str, prefix: Option<&str>, cwd: Option<PathBuf>
         };
         let mut c = config(id, name, "npm", pm, &["run", script]).in_dir(cwd.clone()).debug("js-debug");
         c.extras.module = cwd.as_deref().map(ide_core::ipc_path::to_ipc);
-        if is_test_script(script) {
+        let runner = scripts[script].as_str().and_then(script_test_runner);
+        if is_test_script(script) || runner.is_some() {
             c = c.test();
+        }
+        if let Some(runner) = runner {
+            c.extras.test_runner = Some(runner.to_owned());
+            runners.insert(runner);
         }
         out.push(c);
     }
+    runners
+}
+
+/// `npx playwright test` for a package with a Playwright configuration that no script runs
+/// (`npm init playwright` adds none).
+fn push_playwright(
+    dir: &Path,
+    runners: &HashSet<&str>,
+    prefix: Option<&str>,
+    cwd: Option<PathBuf>,
+    out: &mut Vec<RunConfig>,
+) {
+    if runners.contains("playwright") || first_existing(dir, PLAYWRIGHT_CONFIGS).is_none() {
+        return;
+    }
+    let (id, name) = match prefix {
+        Some(p) => (format!("playwright:{p}"), format!("{p}: playwright test")),
+        None => ("playwright".to_owned(), "playwright test".to_owned()),
+    };
+    let mut c = config(id, name, "node", "npx", &["playwright", "test"]).in_dir(cwd.clone()).debug("js-debug").test();
+    c.extras.module = cwd.as_deref().map(ide_core::ipc_path::to_ipc);
+    c.extras.test_runner = Some("playwright".to_owned());
+    out.push(c);
+}
+
+/// `npx cypress run` for a package that depends on Cypress or has its configuration, when no script runs it.
+fn push_cypress(
+    dir: &Path,
+    pkg: &Json,
+    runners: &HashSet<&str>,
+    prefix: Option<&str>,
+    cwd: Option<PathBuf>,
+    out: &mut Vec<RunConfig>,
+) {
+    let depends =
+        ["dependencies", "devDependencies"].iter().any(|k| pkg.get(k).and_then(|d| d.get("cypress")).is_some());
+    if runners.contains("cypress") || !(depends || first_existing(dir, CYPRESS_CONFIGS).is_some()) {
+        return;
+    }
+    let (id, name) = match prefix {
+        Some(p) => (format!("cypress:{p}"), format!("{p}: cypress run")),
+        None => ("cypress".to_owned(), "cypress run".to_owned()),
+    };
+    let mut c = config(id, name, "cypress", "npx", &["cypress", "run"]).in_dir(cwd.clone()).test();
+    c.extras.module = cwd.as_deref().map(ide_core::ipc_path::to_ipc);
+    out.push(c);
 }
 
 fn detect_node(root: &Path, out: &mut Vec<RunConfig>) {
@@ -272,10 +386,14 @@ fn detect_node(root: &Path, out: &mut Vec<RunConfig>) {
             continue;
         }
         let Some(pkg) = read_json(&dir.join("package.json")) else { continue };
-        let pm = package_manager(&dir, &pkg);
+        let pm = ide_core::project_roots::package_manager(&dir);
         let rel = relative(root, &dir);
         let label = ide_core::ipc_path::to_ipc(&rel);
-        push_scripts(&pkg, pm, (dir != root).then_some(label.as_str()), (dir != root).then_some(rel), out);
+        let prefix = (dir != root).then_some(label.as_str());
+        let cwd = (dir != root).then_some(rel);
+        let runners = push_scripts(&pkg, pm, prefix, cwd.clone(), out);
+        push_playwright(&dir, &runners, prefix, cwd.clone(), out);
+        push_cypress(&dir, &pkg, &runners, prefix, cwd, out);
         for member_dir in ide_core::project_roots::node_workspace_members(&dir) {
             if !covered.insert(member_dir.clone()) {
                 continue;
@@ -288,7 +406,9 @@ fn detect_node(root: &Path, out: &mut Vec<RunConfig>) {
                 .map(str::to_owned)
                 .unwrap_or_else(|| ide_core::ipc_path::to_ipc(&rel));
             let name = if dir == root { name } else { format!("{label}:{name}") };
-            push_scripts(&member, pm, Some(&name), Some(rel), out);
+            let runners = push_scripts(&member, pm, Some(&name), Some(rel.clone()), out);
+            push_playwright(&member_dir, &runners, Some(&name), Some(rel.clone()), out);
+            push_cypress(&member_dir, &member, &runners, Some(&name), Some(rel), out);
         }
     }
 }
@@ -451,7 +571,7 @@ fn wrapper(root: &Path, unix: &str, windows: &str, fallback: &str) -> String {
 /// Root build file plus one level of subproject build files.
 fn collect_texts(root: &Path, names: &[&str]) -> Option<String> {
     let mut text = names.iter().find_map(|n| read(&root.join(n)))?;
-    for dir in subdirs(root) {
+    for dir in ide_core::project_roots::children(root) {
         for name in names {
             if let Some(t) = read(&dir.join(name)) {
                 text.push('\n');
@@ -475,10 +595,6 @@ fn applies_application_plugin(text: &str) -> bool {
                 .iter()
                 .any(|p| compact.contains(p))
     })
-}
-
-fn build_dirs(root: &Path, markers: &[&str]) -> Vec<PathBuf> {
-    ide_core::project_roots::discover(root, markers)
 }
 
 /// Ids, names and working directory of the configurations of a build nested in
@@ -511,7 +627,7 @@ const GRADLE_BUILDS: &[&str] = &["build.gradle.kts", "build.gradle"];
 
 fn detect_gradle(root: &Path, out: &mut Vec<RunConfig>) {
     let markers: Vec<&str> = GRADLE_SETTINGS.iter().chain(GRADLE_BUILDS).copied().collect();
-    for dir in build_dirs(root, &markers) {
+    for dir in ide_core::project_roots::discover(root, &markers) {
         detect_gradle_build(root, &dir, out);
     }
 }
@@ -541,7 +657,7 @@ fn detect_gradle_build(root: &Path, dir: &Path, out: &mut Vec<RunConfig>) {
 
 fn collect_texts_from_subdirs(root: &Path, names: &[&str]) -> String {
     let mut text = String::new();
-    for dir in subdirs(root) {
+    for dir in ide_core::project_roots::children(root) {
         for name in names {
             if let Some(t) = read(&dir.join(name)) {
                 text.push_str(&t);
@@ -553,7 +669,7 @@ fn collect_texts_from_subdirs(root: &Path, names: &[&str]) -> String {
 }
 
 fn detect_maven(root: &Path, excluded_poms: &[PathBuf], out: &mut Vec<RunConfig>) {
-    for dir in build_dirs(root, &["pom.xml"]) {
+    for dir in ide_core::project_roots::discover(root, &["pom.xml"]) {
         let pom = dir.join("pom.xml");
         let relative = pom.strip_prefix(root).unwrap_or(&pom);
         if !excluded_poms.iter().any(|excluded| excluded == relative) {
@@ -606,7 +722,8 @@ fn spring_boot_apps(root: &Path, build: &Path, out: &mut Vec<RunConfig>) {
     let mut modules = vec![build.to_path_buf()];
     let mut level = vec![build.to_path_buf()];
     for _ in 0..ide_core::project_roots::SEARCH_DEPTH {
-        level = level.iter().flat_map(|d| subdirs(d)).filter(|d| !d.ends_with("src")).collect();
+        level =
+            level.iter().flat_map(|d| ide_core::project_roots::children(d)).filter(|d| !d.ends_with("src")).collect();
         modules.extend(level.iter().cloned());
     }
     let mut annotations = BootAnnotations::new(&modules);
@@ -899,7 +1016,7 @@ fn is_go_main_package(dir: &Path) -> bool {
 fn detect_go(root: &Path, out: &mut Vec<RunConfig>) {
     if let Some(work) = read(&root.join("go.work")) {
         let mut seen = HashSet::new();
-        for member in crate::go::work_modules(&work) {
+        for member in ide_core::go::work_modules(&work) {
             let dir = root.join(member);
             let dir = dunce::canonicalize(&dir).unwrap_or(dir);
             if dir.join("go.mod").is_file() && seen.insert(dir.clone()) {
@@ -932,7 +1049,7 @@ fn detect_go_module(dir: &Path, rel: Option<PathBuf>, out: &mut Vec<RunConfig>) 
     if is_go_main_package(dir) {
         out.push(config(id("go:run"), name("go run ."), "go", "go", &["run", "."]).in_dir(rel.clone()).debug("delve"));
     }
-    for sub in subdirs(&dir.join("cmd")) {
+    for sub in ide_core::project_roots::children(&dir.join("cmd")) {
         if is_go_main_package(&sub) {
             let cmd = sub.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let target = format!("./cmd/{cmd}");
@@ -1109,6 +1226,20 @@ fn py_config(
     c.debug("debugpy")
 }
 
+/// The variable a module-level `name = Flask(...)` / `name = FastAPI(...)` assigns, if any.
+fn web_app(text: &str, class: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let (var, value) = line.split_once('=')?;
+        let var = var.trim_end().split(':').next()?.trim_end();
+        let value = value.trim_start();
+        // `Flask(…)` or `flask.Flask(…)`.
+        let value = value.strip_prefix(&format!("{}.", class.to_lowercase())).unwrap_or(value);
+        let call = value.strip_prefix(class)?.trim_start();
+        let ident = !var.is_empty() && var.chars().all(|c| c.is_alphanumeric() || c == '_');
+        (ident && call.starts_with('(')).then(|| var.to_owned())
+    })
+}
+
 fn uses_pytest(root: &Path) -> bool {
     if ["pytest.ini", "tox.ini", "conftest.py"].iter().any(|f| root.join(f).is_file()) {
         return true;
@@ -1116,12 +1247,43 @@ fn uses_pytest(root: &Path) -> bool {
     if read(&root.join("setup.cfg")).is_some_and(|s| s.contains("[tool:pytest]")) {
         return true;
     }
-    if read(&root.join("pyproject.toml")).is_some_and(|py| py.contains("pytest") || root.join("tests").is_dir()) {
+    // A `tests` folder alone means pytest unless its tests are the standard library's unittest.
+    if read(&root.join("pyproject.toml"))
+        .is_some_and(|py| py.contains("pytest") || (root.join("tests").is_dir() && !uses_unittest(root)))
+    {
         return true;
     }
     ["requirements.txt", "requirements-dev.txt", "requirements_dev.txt", "dev-requirements.txt"]
         .iter()
         .any(|f| read(&root.join(f)).is_some_and(|s| s.contains("pytest")))
+}
+
+/// Whether the project's test modules (`test*.py` at the root and in `tests/` / `test/`) use the
+/// standard library's unittest and none of them pytest.
+fn uses_unittest(root: &Path) -> bool {
+    let mut found = false;
+    for dir in [root.to_path_buf(), root.join("tests"), root.join("test")] {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        // ponytail: the first 50 modules of each folder decide; enough to tell a project's style.
+        for entry in entries.flatten().take(50) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("test") || !name.ends_with(".py") {
+                continue;
+            }
+            let Some(text) = read(&entry.path()) else { continue };
+            if text
+                .lines()
+                .any(|l| l.trim_start().starts_with("import pytest") || l.trim_start().starts_with("from pytest"))
+            {
+                return false;
+            }
+            found |= text.lines().any(|l| {
+                let l = l.trim_start();
+                l.starts_with("import unittest") || l.starts_with("from unittest")
+            });
+        }
+    }
+    found
 }
 
 /// Python configurations of the project at `root`, a folder of the opened project `top`.
@@ -1143,9 +1305,42 @@ fn detect_python(top: &Path, root: &Path, out: &mut Vec<RunConfig>) {
             &["manage.py", "runserver"],
         ));
     }
+    // `src/main.py` runs as `main` with `src` on the path (uvicorn `--app-dir`, a file path for `FLASK_APP`).
+    let apps = [("app.py", "app"), ("wsgi.py", "wsgi"), ("main.py", "main"), ("app/main.py", "app.main")];
+    for (dir, (file, module)) in ["", "src/"].into_iter().flat_map(|dir| apps.map(|app| (dir, app))) {
+        let Some(text) = read(&root.join(format!("{dir}{file}"))) else { continue };
+        if let Some(var) = web_app(&text, "FastAPI") {
+            let app = format!("{module}:{var}");
+            let mut args = vec!["-m", "uvicorn", &app, "--reload"];
+            if !dir.is_empty() {
+                args.extend(["--app-dir", "src"]);
+            }
+            out.push(py_config(
+                format!("fastapi:{dir}{app}"),
+                format!("uvicorn {app}"),
+                "fastapi",
+                env.python(),
+                &args,
+            ));
+        } else if let Some(var) = web_app(&text, "Flask") {
+            // `FLASK_APP` / `FLASK_DEBUG`, which every Flask reads (`--app` / `--debug` need 2.2).
+            let target = if dir.is_empty() { module.to_owned() } else { format!("{dir}{file}") };
+            let app = if var == "app" { target } else { format!("{target}:{var}") };
+            let mut c = py_config(
+                format!("flask:{app}"),
+                format!("flask run ({app})"),
+                "flask",
+                env.python(),
+                &["-m", "flask", "run"],
+            );
+            c.env.insert("FLASK_APP".into(), app);
+            c.env.insert("FLASK_DEBUG".into(), "1".into());
+            out.push(c);
+        }
+    }
     let mut modules = Vec::new();
     for base in [root.to_path_buf(), root.join("src")] {
-        for dir in subdirs(&base) {
+        for dir in ide_core::project_roots::children(&base) {
             let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let ident = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_');
             if ident && !matches!(name.as_str(), "venv" | "tests" | "test") && dir.join("__main__.py").is_file() {
@@ -1169,6 +1364,11 @@ fn detect_python(top: &Path, root: &Path, out: &mut Vec<RunConfig>) {
     let own_pytest = matches!(env, PyEnv::Venv(ref v) if !v.starts_with("../")) && env.has_tool(root, "pytest");
     if uses_pytest(root) || own_pytest {
         out.push(py_config("pytest".into(), "pytest".into(), "pytest", env.tool(root, "pytest"), &[]).test());
+    } else if !root.join("manage.py").is_file() && uses_unittest(root) {
+        out.push(
+            py_config("unittest".into(), "python -m unittest".into(), "unittest", env.python(), &["-m", "unittest"])
+                .test(),
+        );
     }
     // After pytest: a project set up for pytest (pytest-django) keeps it as the default test runner.
     if root.join("manage.py").is_file() {
@@ -1502,6 +1702,49 @@ pub(crate) fn just_recipes(src: &str) -> Vec<String> {
 
 // ---------------------------------------------------------------- godot
 
+// ---------------------------------------------------------------- unreal
+
+/// Unreal Engine projects (`.uproject`) run through the engine's editor executable, which reads
+/// its start-up mode from the command line: no flag is the editor, `-game` the game and `-server`
+/// a dedicated server. All three exist for every project, blueprint-only ones included, because
+/// the mode is decided at start-up rather than built.
+fn detect_unreal(root: &Path, out: &mut Vec<RunConfig>) {
+    detect_projects_matching(root, |dir| ide_workspace::unreal::project_file(dir).is_some(), detect_one_unreal, out);
+}
+
+/// One Unreal project: the editor, the game and a dedicated server, all run by the same
+/// `UnrealEditor.exe` and differing only in the flag.
+fn detect_one_unreal(root: &Path, out: &mut Vec<RunConfig>) {
+    let Some(info) = ide_workspace::unreal::detect(root) else { return };
+    // Detection already resolved the engine; a project without one offers nothing to run.
+    let Some(found) = info.engine.as_ref() else {
+        tracing::debug!("no Unreal Engine installation for {}", root.display());
+        return;
+    };
+    let engine =
+        ide_workspace::unreal::engine::EngineInstall { id: found.id.clone(), root: PathBuf::from(&found.root) };
+    let Some(project) = ide_workspace::unreal::project_file(root) else { return };
+    let editor = engine.editor().to_string_lossy().into_owned();
+    out.extend(unreal_configs(&project, &editor));
+}
+
+/// The editor, the game and a dedicated server: the three start-up modes the engine documents,
+/// all run by `UnrealEditor.exe` and differing only in the flag.
+fn unreal_configs(project: &Path, editor: &str) -> Vec<RunConfig> {
+    let project = project.to_string_lossy().into_owned();
+    [
+        ("unreal:editor", "Unreal Editor", None),
+        ("unreal:game", "Unreal Game", Some("-game")),
+        ("unreal:server", "Unreal Server", Some("-server")),
+    ]
+    .into_iter()
+    .map(|(id, name, flag)| {
+        let args: Vec<&str> = std::iter::once(project.as_str()).chain(flag).collect();
+        config(id.to_owned(), name, "unreal", editor, &args).debug("lldb-dap")
+    })
+    .collect()
+}
+
 // ---------------------------------------------------------------- rebar3 / mix
 
 /// rebar3 (Erlang): the shell with the applications started, the EUnit tests and, with
@@ -1517,7 +1760,9 @@ fn detect_rebar(root: &Path, out: &mut Vec<RunConfig>) {
             .flatten()
             .any(|e| e.file_name().to_string_lossy().ends_with("_SUITE.erl"))
     };
-    let mut apps = subdirs(&root.join("apps")).into_iter().chain(subdirs(&root.join("lib")));
+    let mut apps = ide_core::project_roots::children(&root.join("apps"))
+        .into_iter()
+        .chain(ide_core::project_roots::children(&root.join("lib")));
     if suites(&root.join("test")) || apps.any(|app| suites(&app.join("test"))) {
         out.push(config("rebar3:ct", "rebar3 ct", "rebar3", &rebar, &["ct"]).test());
     }
@@ -1580,5 +1825,25 @@ fn detect_just(root: &Path, out: &mut Vec<RunConfig>) {
             c = c.test();
         }
         out.push(c);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_unreal_project_offers_the_editor_the_game_and_a_dedicated_server() {
+        let configs = unreal_configs(Path::new("/p/Game.uproject"), "UE/UnrealEditor.exe");
+        let listed: Vec<(&str, &str)> = configs.iter().map(|c| (c.id.as_str(), c.name.as_str())).collect();
+        assert_eq!(
+            listed,
+            [("unreal:editor", "Unreal Editor"), ("unreal:game", "Unreal Game"), ("unreal:server", "Unreal Server"),]
+        );
+        assert_eq!(configs[0].args, ["/p/Game.uproject"]);
+        assert_eq!(configs[1].args, ["/p/Game.uproject", "-game"]);
+        assert_eq!(configs[2].args, ["/p/Game.uproject", "-server"]);
+        assert!(configs.iter().all(|c| c.command == "UE/UnrealEditor.exe" && c.cwd.is_none()));
+        assert!(configs.iter().all(|c| c.debug_adapter.as_deref() == Some("lldb-dap") && c.kind == "unreal"));
     }
 }

@@ -11,21 +11,33 @@ import type {
 } from "@/platform/ipc";
 import { installKeyboardDispatcher, useKeymap } from "@/platform/keymap";
 import { disableRemote, enableRemote } from "@/platform/remote";
+import { useProject } from "@/platform/project";
 import { installCellActions } from "./cellActions";
 import { getContext } from "@/platform/context";
-import { ResultsView } from "./ResultsView";
+import { ResultsContent, ResultsView } from "./ResultsView";
 import { streamExecution } from "./executeStream.fixture";
 import {
   cancelConsole,
+  closeResult,
+  consoleHasPending,
+  countResult,
   executeConsole,
   explainConsole,
+  finishTransaction,
+  loadResultPage,
   pinResult,
+  readResultPage,
+  readResultRow,
   rerunResult,
+  runSql,
+  setManualCommit,
   useDatabase,
+  watchConsoleSessions,
   type ResultTab,
 } from "./store";
 import { registerResultTabActions } from "./resultTabActions";
 import { activeTableEditor, installTableEditorFocus } from "./tableEditorFocus";
+import * as contributions from "@/workbench/contributions";
 import { provideToolWindowService } from "@/workbench/contributions";
 
 const backend = vi.hoisted(() => ({
@@ -34,6 +46,10 @@ const backend = vi.hoisted(() => ({
   details: vi.fn(),
   applyEdits: vi.fn(),
   execute: vi.fn(),
+  resultRow: vi.fn(),
+  releaseConsole: vi.fn(),
+  setConsoleManualCommit: vi.fn(),
+  finishConsoleTransaction: vi.fn(),
   stream: vi.fn(),
   cancel: vi.fn(),
   connected: vi.fn(),
@@ -51,6 +67,10 @@ vi.mock("@/platform/ipc", async (importOriginal) => {
       dbTableDetails: backend.details,
       dbApplyEdits: backend.applyEdits,
       dbExecute: backend.execute,
+      dbResultRow: backend.resultRow,
+      dbReleaseConsole: backend.releaseConsole,
+      dbSetConsoleManualCommit: backend.setConsoleManualCommit,
+      dbFinishConsoleTransaction: backend.finishConsoleTransaction,
       dbExecuteStream: backend.stream,
       cancelRequest: backend.cancel,
       dbConnected: backend.connected,
@@ -94,6 +114,7 @@ const result = (columns: Array<{ name: string }>, rows: (string | null)[][]): Db
   hasMore: false,
   elapsedMs: 1,
   executionMs: 1,
+  truncated: [],
 });
 
 let nextId = 1;
@@ -246,7 +267,7 @@ describe("editable result grid", () => {
     useDatabase.setState({ consoles: { "console.sql": "pg" }, consoleSchemas: { "console.sql": schema } });
     await executeConsole("console.sql", "SELECT * FROM users", 0, 0);
     const expected = schema || "public";
-    expect(backend.execute.mock.calls.at(-1)?.at(-1)).toBe(expected);
+    expect(backend.execute.mock.calls.at(-1)?.[5]).toBe(expected);
     expect(useDatabase.getState().results.at(-1)?.schema).toBe(expected);
   });
 
@@ -416,7 +437,7 @@ describe("editable result grid", () => {
     expect(backend.applyEdits).toHaveBeenCalledWith("pg", "s2", "users", [
       { kind: "update", key: [{ column: "id", value: "1" }], values: [{ column: "name", value: "Changed" }] },
     ]);
-    expect(backend.execute.mock.calls.at(-1)?.at(-1)).toBe("s2");
+    expect(backend.execute.mock.calls.at(-1)?.[5]).toBe("s2");
   });
 
   it("preserves pending edits and shows the error when submit fails", async () => {
@@ -449,6 +470,22 @@ describe("editable result grid", () => {
     });
     expect(screen.getByRole("gridcell", { name: "Ann" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Submit" }).hasAttribute("disabled")).toBe(true);
+    expect(backend.applyEdits).not.toHaveBeenCalled();
+  });
+
+  it("keeps pinned pending edits when moving the same result between output windows", async () => {
+    const result = show("SELECT * FROM users", [{ name: "id" }, { name: "name" }], [["1", "Ann"]]);
+    const view = render(<ResultsContent path={result.path} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Pin Tab" }));
+    fireEvent.doubleClick(screen.getByRole("gridcell", { name: "Ann" }));
+    const cell = screen.getByRole("textbox", { name: "Edit name" });
+    fireEvent.change(cell, { target: { value: "Bob" } });
+    fireEvent.keyDown(cell, { key: "Enter" });
+
+    view.rerender(<ResultsView />);
+    expect(screen.getByRole("gridcell", { name: "Bob" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Submit" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Pin Tab" })).toHaveAttribute("aria-pressed", "true");
     expect(backend.applyEdits).not.toHaveBeenCalled();
   });
 
@@ -705,7 +742,12 @@ describe("result tab reuse (IDEA: new results replace the console's unpinned tab
   const ids = () => useDatabase.getState().results.map((r) => r.id);
   const runNumber = (title: string) => Number(/^Result (\d+)/.exec(title)![1]);
 
+  let nextProject = 0;
   beforeEach(() => {
+    const project = useProject.getState().project;
+    useProject.setState({
+      project: { ...project, root: `/test/result-tabs-${++nextProject}` } as NonNullable<typeof project>,
+    });
     useDatabase.setState({
       sources: [{ id: "pg", name: "Local", driver: "postgres", readOnly: false }],
       completion: { pg: { defaultSchema: "public", tables: [], foreignKeys: [] } },
@@ -718,6 +760,8 @@ describe("result tab reuse (IDEA: new results replace the console's unpinned tab
       running: {},
       manualCommit: new Set(),
       pendingTx: new Set(),
+      consoleModes: new Map(),
+      consolePendingTx: new Set(),
     });
     backend.statements.mockImplementation((_id: unknown, text: string) => {
       let from = 0;
@@ -729,6 +773,8 @@ describe("result tab reuse (IDEA: new results replace the console's unpinned tab
       });
       return Promise.resolve({ status: "ok", data: statements });
     });
+    backend.setConsoleManualCommit.mockResolvedValue({ status: "ok", data: false });
+    backend.finishConsoleTransaction.mockResolvedValue({ status: "ok", data: null });
     backend.execute.mockImplementation((_r: unknown, _id: unknown, statements: Array<{ text: string }>) =>
       Promise.resolve({
         status: "ok",
@@ -741,6 +787,27 @@ describe("result tab reuse (IDEA: new results replace the console's unpinned tab
         ),
       }),
     );
+  });
+
+  it("checks the SQL after binding parameters and submits only the confirmed text", async () => {
+    const text = "DELETE FROM t WHERE :condition";
+    let accept!: (value: boolean) => void;
+    const answer = vi.fn(() => new Promise<boolean>((resolve) => (accept = resolve)));
+    const pending = executeConsole("a.sql", text, 0, text.length, undefined, undefined, answer);
+    await vi.waitFor(() => expect(useDatabase.getState().dialog?.kind).toBe("params"));
+    const dialog = useDatabase.getState().dialog;
+    if (dialog?.kind !== "params") throw new Error("Expected parameter dialog");
+    useDatabase.setState({ dialog: null });
+    dialog.resolve({ ":condition": "1=1" });
+    await vi.waitFor(() => expect(answer).toHaveBeenCalledOnce());
+    expect(backend.execute).not.toHaveBeenCalled();
+    expect(answer).toHaveBeenCalledWith(
+      { text, from: 0, to: text.length },
+      expect.objectContaining({ kind: "delete", reason: "always-true", from: 0, to: text.length }),
+    );
+    accept(true);
+    await pending;
+    expect(backend.execute.mock.calls[0]?.[2]).toEqual([{ text: "DELETE FROM t WHERE 1=1", from: 0, to: text.length }]);
   });
 
   it("replaces the console's result in place with a fresh tab, leaving other consoles' results", async () => {
@@ -811,24 +878,26 @@ describe("result tab reuse (IDEA: new results replace the console's unpinned tab
     pinResult(pinned, true);
     let sendDone!: () => void;
     let acknowledge!: () => void;
-    backend.stream.mockImplementationOnce(async (_r, _id, statements: SqlStatement[], _max, _schema, channel) => {
-      const completed = [
-        { ...result([], []), affected: 3 },
-        { ...result([], []), affected: 0 },
-        result([{ name: "v" }], [["first"]]),
-      ];
-      completed.forEach((query, index) => {
-        channel.onmessage({ type: "started", index });
-        channel.onmessage({
-          type: "completed",
-          index,
-          outcome: { statement: statements[index]!, result: query, error: null },
+    backend.stream.mockImplementationOnce(
+      async (_r, _id, statements: SqlStatement[], _max, _schema, _limit, channel) => {
+        const completed = [
+          { ...result([], []), affected: 3 },
+          { ...result([], []), affected: 0 },
+          result([{ name: "v" }], [["first"]]),
+        ];
+        completed.forEach((query, index) => {
+          channel.onmessage({ type: "started", index });
+          channel.onmessage({
+            type: "completed",
+            index,
+            outcome: { statement: statements[index]!, result: query, error: null },
+          });
         });
-      });
-      sendDone = () => channel.onmessage({ type: "done", error: null });
-      await new Promise<void>((resolve) => (acknowledge = resolve));
-      return { status: "ok", data: null };
-    });
+        sendDone = () => channel.onmessage({ type: "done", error: null });
+        await new Promise<void>((resolve) => (acknowledge = resolve));
+        return { status: "ok", data: null };
+      },
+    );
     vi.useFakeTimers();
     const pending = runIn("a.sql", "UPDATE t SET n = 3; CREATE TABLE saved (id INT); SELECT first; SELECT missing");
     const affected = () => useDatabase.getState().output.filter((line) => line.text === "3 rows affected in 1 ms");
@@ -868,32 +937,34 @@ describe("result tab reuse (IDEA: new results replace the console's unpinned tab
   it.each([true, false])(
     "waits for the real terminal event after Stop before the reply (cancelled: %s)",
     async (cancelled) => {
-      useDatabase.setState({ manualCommit: new Set(["pg"]) });
+      useDatabase.setState({ consoleModes: new Map([[JSON.stringify(["pg", "a.sql"]), true]]) });
       let acknowledge!: () => void;
       let sendDone!: () => void;
-      backend.stream.mockImplementationOnce(async (_r, _id, statements: SqlStatement[], _max, _schema, channel) => {
-        channel.onmessage({ type: "started", index: 0 });
-        channel.onmessage({
-          type: "completed",
-          index: 0,
-          outcome: { statement: statements[0]!, result: { ...result([], []), affected: 3 }, error: null },
-        });
-        channel.onmessage({ type: "started", index: 1 });
-        sendDone = () => {
-          if (!cancelled)
-            channel.onmessage({
-              type: "completed",
-              index: 1,
-              outcome: { statement: statements[1]!, result: result([{ name: "v" }], [["actual"]]), error: null },
-            });
+      backend.stream.mockImplementationOnce(
+        async (_r, _id, statements: SqlStatement[], _max, _schema, _limit, channel) => {
+          channel.onmessage({ type: "started", index: 0 });
           channel.onmessage({
-            type: "done",
-            error: cancelled ? { kind: "cancelled", message: "Cancelled", data: null } : null,
+            type: "completed",
+            index: 0,
+            outcome: { statement: statements[0]!, result: { ...result([], []), affected: 3 }, error: null },
           });
-        };
-        await new Promise<void>((resolve) => (acknowledge = resolve));
-        return { status: "ok", data: null };
-      });
+          channel.onmessage({ type: "started", index: 1 });
+          sendDone = () => {
+            if (!cancelled)
+              channel.onmessage({
+                type: "completed",
+                index: 1,
+                outcome: { statement: statements[1]!, result: result([{ name: "v" }], [["actual"]]), error: null },
+              });
+            channel.onmessage({
+              type: "done",
+              error: cancelled ? { kind: "cancelled", message: "Cancelled", data: null } : null,
+            });
+          };
+          await new Promise<void>((resolve) => (acknowledge = resolve));
+          return { status: "ok", data: null };
+        },
+      );
       const pending = runIn("a.sql", "UPDATE t SET n = 3; SELECT n FROM t");
       try {
         await vi.waitFor(() => expect(acknowledge).toBeTypeOf("function"));
@@ -906,7 +977,7 @@ describe("result tab reuse (IDEA: new results replace the console's unpinned tab
         const output = useDatabase.getState().output.map((line) => line.text);
         expect(output.includes("Cancelled")).toBe(cancelled);
         expect(output.includes("Transaction rolled back")).toBe(cancelled);
-        expect(useDatabase.getState().pendingTx.has("pg")).toBe(!cancelled);
+        expect(consoleHasPending(useDatabase.getState(), "pg", "a.sql")).toBe(!cancelled);
         expect(strip()).toEqual(cancelled ? [] : ["a.sql:SELECT n FROM t"]);
       } finally {
         acknowledge?.();
@@ -931,25 +1002,27 @@ describe("result tab reuse (IDEA: new results replace the console's unpinned tab
   ])(
     "keeps the completed write and reports transaction state after cancellation $label",
     async ({ started, terminal, pending }) => {
-      useDatabase.setState({ manualCommit: new Set(["pg"]) });
-      backend.stream.mockImplementationOnce(async (_r, _id, statements: SqlStatement[], _max, _schema, channel) => {
-        channel.onmessage({ type: "started", index: 0 });
-        channel.onmessage({
-          type: "completed",
-          index: 0,
-          outcome: { statement: statements[0]!, result: { ...result([], []), affected: 3 }, error: null },
-        });
-        if (started) channel.onmessage({ type: "started", index: 1 });
-        const error = { kind: "cancelled", message: "Cancelled", data: null };
-        if (!terminal) return { status: "error", error };
-        channel.onmessage({ type: "done", error });
-        return { status: "ok", data: null };
-      });
+      useDatabase.setState({ consoleModes: new Map([[JSON.stringify(["pg", "a.sql"]), true]]) });
+      backend.stream.mockImplementationOnce(
+        async (_r, _id, statements: SqlStatement[], _max, _schema, _limit, channel) => {
+          channel.onmessage({ type: "started", index: 0 });
+          channel.onmessage({
+            type: "completed",
+            index: 0,
+            outcome: { statement: statements[0]!, result: { ...result([], []), affected: 3 }, error: null },
+          });
+          if (started) channel.onmessage({ type: "started", index: 1 });
+          const error = { kind: "cancelled", message: "Cancelled", data: null };
+          if (!terminal) return { status: "error", error };
+          channel.onmessage({ type: "done", error });
+          return { status: "ok", data: null };
+        },
+      );
       await runIn("a.sql", "UPDATE t SET n = 3; SELECT n FROM t");
       const output = useDatabase.getState().output.map((line) => line.text);
       expect(output.filter((line) => line === "3 rows affected in 1 ms")).toHaveLength(1);
       expect(output.includes("Transaction rolled back")).toBe(!pending);
-      expect(useDatabase.getState().pendingTx.has("pg")).toBe(pending);
+      expect(consoleHasPending(useDatabase.getState(), "pg", "a.sql")).toBe(pending);
     },
   );
 
@@ -960,19 +1033,21 @@ describe("result tab reuse (IDEA: new results replace the console's unpinned tab
     const texts = Array.from({ length: 16 }, (_, i) => `SELECT ${i}`);
     const text = texts.join("; ");
     let finish!: () => void;
-    backend.stream.mockImplementationOnce(async (_r, _id, statements: SqlStatement[], _max, _schema, channel) => {
-      statements.forEach((statement, index) => {
-        channel.onmessage({ type: "started", index });
-        channel.onmessage({
-          type: "completed",
-          index,
-          outcome: { statement, result: result([{ name: "v" }], [[String(index)]]), error: null },
+    backend.stream.mockImplementationOnce(
+      async (_r, _id, statements: SqlStatement[], _max, _schema, _limit, channel) => {
+        statements.forEach((statement, index) => {
+          channel.onmessage({ type: "started", index });
+          channel.onmessage({
+            type: "completed",
+            index,
+            outcome: { statement, result: result([{ name: "v" }], [[String(index)]]), error: null },
+          });
         });
-      });
-      await new Promise<void>((resolve) => (finish = resolve));
-      channel.onmessage({ type: "done", error: null });
-      return { status: "ok", data: null };
-    });
+        await new Promise<void>((resolve) => (finish = resolve));
+        channel.onmessage({ type: "done", error: null });
+        return { status: "ok", data: null };
+      },
+    );
     const publish = vi.fn();
     const pending = executeConsole("a.sql", text, 0, text.length, undefined, publish);
     try {
@@ -991,19 +1066,21 @@ describe("result tab reuse (IDEA: new results replace the console's unpinned tab
 
   it("ignores results from a superseded request after an early invocation reply", async () => {
     let stale!: () => void;
-    backend.stream.mockImplementationOnce(async (_r, _id, statements: SqlStatement[], _max, _schema, channel) => {
-      const emit = (event: ExecutionEvent) => channel.onmessage(event);
-      emit({ type: "started", index: 0 });
-      stale = () => {
-        emit({
-          type: "completed",
-          index: 0,
-          outcome: { statement: statements[0]!, result: result([{ name: "v" }], [["stale"]]), error: null },
-        });
-        emit({ type: "done", error: null });
-      };
-      return { status: "ok", data: null };
-    });
+    backend.stream.mockImplementationOnce(
+      async (_r, _id, statements: SqlStatement[], _max, _schema, _limit, channel) => {
+        const emit = (event: ExecutionEvent) => channel.onmessage(event);
+        emit({ type: "started", index: 0 });
+        stale = () => {
+          emit({
+            type: "completed",
+            index: 0,
+            outcome: { statement: statements[0]!, result: result([{ name: "v" }], [["stale"]]), error: null },
+          });
+          emit({ type: "done", error: null });
+        };
+        return { status: "ok", data: null };
+      },
+    );
     const superseded = runIn("a.sql", "SELECT stale; SELECT later");
     await vi.waitFor(() => expect(stale).toBeTypeOf("function"));
     const oldRequest = useDatabase.getState().running["a.sql"];
@@ -1026,16 +1103,18 @@ describe("result tab reuse (IDEA: new results replace the console's unpinned tab
   it("syncs a lost connection reported by a superseded run", async () => {
     useDatabase.setState({ connected: new Set(["pg"]) });
     let finish!: () => void;
-    backend.stream.mockImplementationOnce(async (_r, _id, statements: SqlStatement[], _max, _schema, channel) => {
-      await new Promise<void>((resolve) => (finish = resolve));
-      channel.onmessage({
-        type: "completed",
-        index: 0,
-        outcome: { statement: statements[0], result: null, error: "Connection lost" },
-      });
-      channel.onmessage({ type: "done", error: null });
-      return { status: "ok", data: null };
-    });
+    backend.stream.mockImplementationOnce(
+      async (_r, _id, statements: SqlStatement[], _max, _schema, _limit, channel) => {
+        await new Promise<void>((resolve) => (finish = resolve));
+        channel.onmessage({
+          type: "completed",
+          index: 0,
+          outcome: { statement: statements[0], result: null, error: "Connection lost" },
+        });
+        channel.onmessage({ type: "done", error: null });
+        return { status: "ok", data: null };
+      },
+    );
     const older = runIn("a.sql", "SELECT old; SELECT untouched");
     try {
       await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
@@ -1124,6 +1203,184 @@ describe("result tab reuse (IDEA: new results replace the console's unpinned tab
     },
   );
 
+  it("keeps PostgreSQL transaction modes and pending writes separate across consoles", async () => {
+    useDatabase.setState({
+      sources: [{ id: "pg", name: "Local", driver: "postgres", options: { transaction: "manual" } }],
+    });
+    await setManualCommit("pg", false, "b.sql");
+    expect(backend.setConsoleManualCommit).toHaveBeenLastCalledWith("pg", "b.sql", false);
+
+    await runIn("a.sql", "INSERT INTO t VALUES (1)");
+    expect(backend.setConsoleManualCommit).toHaveBeenLastCalledWith("pg", "a.sql", true);
+    expect(backend.execute.mock.lastCall?.slice(7)).toEqual(["a.sql", true]);
+    await runIn("b.sql", "INSERT INTO t VALUES (2)");
+    expect(backend.execute.mock.lastCall?.slice(7)).toEqual(["b.sql", false]);
+    expect(consoleHasPending(useDatabase.getState(), "pg", "a.sql")).toBe(true);
+    expect(consoleHasPending(useDatabase.getState(), "pg", "b.sql")).toBe(false);
+
+    await runIn("a.sql", "SELECT 17");
+    const resultA = useDatabase.getState().results.find((tab) => tab.path === "a.sql")!;
+    backend.resultRow.mockResolvedValue({ status: "ok", data: result([{ name: "v" }], [["17"]]) });
+    await readResultRow(resultA, 0);
+    expect(backend.resultRow.mock.lastCall?.slice(5)).toEqual(["a.sql", true]);
+
+    await finishTransaction("pg", true, "a.sql");
+    expect(backend.finishConsoleTransaction).toHaveBeenCalledExactlyOnceWith("pg", "a.sql", true);
+    expect(consoleHasPending(useDatabase.getState(), "pg", "a.sql")).toBe(false);
+  });
+
+  it("refuses a manual query on an older host and when the previous transaction is lost", async () => {
+    useDatabase.setState({
+      sources: [{ id: "pg", name: "Local", driver: "postgres", options: { transaction: "manual" } }],
+    });
+    backend.setConsoleManualCommit.mockResolvedValueOnce({
+      status: "error",
+      error: { kind: "protocol", message: "command db_set_console_manual_commit is not available remotely" },
+    });
+    await runIn("a.sql", "INSERT INTO t VALUES (1)");
+    expect(backend.execute).not.toHaveBeenCalled();
+
+    await runIn("a.sql", "INSERT INTO t VALUES (2)");
+    expect(consoleHasPending(useDatabase.getState(), "pg", "a.sql")).toBe(true);
+    backend.setConsoleManualCommit.mockResolvedValueOnce({ status: "ok", data: true });
+    await runIn("a.sql", "INSERT INTO t VALUES (3)");
+    expect(backend.execute).toHaveBeenCalledTimes(1);
+    expect(consoleHasPending(useDatabase.getState(), "pg", "a.sql")).toBe(false);
+    expect(
+      useDatabase
+        .getState()
+        .output.map((line) => line.text)
+        .join("\n"),
+    ).toContain("The previous transaction is no longer available");
+
+    await runIn("a.sql", "INSERT INTO t VALUES (4)");
+    backend.setConsoleManualCommit.mockResolvedValueOnce({ status: "ok", data: true });
+    expect(await finishTransaction("pg", true, "a.sql")).toBe(false);
+    expect(backend.finishConsoleTransaction).not.toHaveBeenCalled();
+  });
+
+  it("retires a closed console after delayed manual registration without sending its SQL", async () => {
+    useDatabase.setState({
+      sources: [{ id: "pg", name: "Local", driver: "postgres", options: { transaction: "manual" } }],
+    });
+    const path = "a.sql";
+    let paths = [path];
+    let tabsChanged!: () => void;
+    let registered!: () => void;
+    backend.setConsoleManualCommit.mockImplementationOnce(
+      () => new Promise((resolve) => (registered = () => resolve({ status: "ok", data: true }))),
+    );
+    backend.releaseConsole.mockResolvedValue({ status: "ok", data: null });
+    const editor = vi.spyOn(contributions, "maybeEditorService").mockReturnValue({
+      openPaths: () => paths,
+      onOpenTabsChange: (listener) => {
+        tabsChanged = listener;
+        return () => {};
+      },
+    } as contributions.EditorService);
+    const stopWatching = watchConsoleSessions();
+    const running = runIn(path, "INSERT INTO t VALUES (1)");
+    try {
+      await vi.waitFor(() => expect(registered).toBeTypeOf("function"));
+      paths = [];
+      tabsChanged();
+      expect(backend.releaseConsole).not.toHaveBeenCalled();
+      registered();
+      await running;
+      await vi.waitFor(() => expect(backend.releaseConsole).toHaveBeenCalledExactlyOnceWith(path, "pg"));
+      expect(backend.execute).not.toHaveBeenCalled();
+    } finally {
+      registered?.();
+      await running;
+      stopWatching();
+      editor.mockRestore();
+    }
+  });
+
+  it.each(["clickhouse", "jdbc"] as const)("keeps %s results in their editor session", async (driver) => {
+    const first = "/project/console.sql";
+    const second = "/project/console_1.sql";
+    useDatabase.setState({
+      sources: [{ id: "pg", name: "Local", driver, readOnly: false }],
+    });
+    backend.resultRow.mockResolvedValue({ status: "ok", data: result([{ name: "v" }], [["1"]]) });
+    backend.explain.mockResolvedValue({ status: "ok", data: [] });
+
+    await runIn(first, "SELECT 1");
+    expect(backend.execute.mock.lastCall?.[7]).toBe(first);
+    await runIn(second, "SELECT 2");
+    expect(backend.execute.mock.lastCall?.[7]).toBe(second);
+    const firstResult = useDatabase.getState().results.find((tab) => tab.path === first)!;
+
+    await loadResultPage(firstResult.id, 1, 1);
+    expect(backend.execute.mock.lastCall?.[7]).toBe(first);
+    await countResult(firstResult.id);
+    expect(backend.execute.mock.lastCall?.[7]).toBe(first);
+    await readResultPage(firstResult);
+    expect(backend.execute.mock.lastCall?.[7]).toBe(first);
+    await readResultRow(firstResult, 1);
+    expect(backend.resultRow.mock.lastCall?.[5]).toBe(first);
+
+    if (driver === "clickhouse") {
+      await explainConsole(second, "SELECT 2", 0, 0);
+      expect(backend.explain.mock.lastCall?.[4]).toBe(second);
+      const plan = useDatabase.getState().results.find((tab) => !!tab.plan)!;
+      await rerunResult(plan.id);
+      expect(backend.explain.mock.lastCall?.[4]).toBe(second);
+    }
+
+    await runSql("pg", ["SELECT 3"]);
+    expect(backend.execute.mock.lastCall?.[7]).toBeNull();
+
+    let paths = [first, second];
+    let tabsChanged!: () => void;
+    let released!: () => void;
+    backend.releaseConsole.mockImplementationOnce(
+      () => new Promise((resolve) => (released = () => resolve({ status: "ok", data: null }))),
+    );
+    const editor = vi.spyOn(contributions, "maybeEditorService").mockReturnValue({
+      openPaths: () => paths,
+      onOpenTabsChange: (listener) => {
+        tabsChanged = listener;
+        return () => {};
+      },
+    } as contributions.EditorService);
+    const stopWatching = watchConsoleSessions();
+    try {
+      paths = [second];
+      tabsChanged();
+      expect(backend.releaseConsole).not.toHaveBeenCalled();
+      closeResult(firstResult.id);
+      await vi.waitFor(() => expect(backend.releaseConsole).toHaveBeenCalledExactlyOnceWith(first, "pg"));
+
+      paths = [first, second];
+      tabsChanged();
+      const before = backend.execute.mock.calls.length;
+      const reopened = runIn(first, "SELECT 4");
+      await vi.waitFor(() => expect(useDatabase.getState().running[first]).toBeDefined());
+      expect(backend.execute).toHaveBeenCalledTimes(before);
+      released();
+      await reopened;
+      expect(backend.execute.mock.lastCall?.[7]).toBe(first);
+    } finally {
+      released?.();
+      stopWatching();
+      editor.mockRestore();
+    }
+  });
+
+  it.each([
+    ["duckdb", 1],
+    ["mysql", 0],
+    ["", 0],
+  ] as const)("requests a plan for JDBC vendor %s only when supported", async (vendor, calls) => {
+    useDatabase.setState({ sources: [{ id: "pg", name: "Local", driver: "jdbc", vendor }] });
+    backend.explain.mockResolvedValue({ status: "ok", data: [] });
+    await explainConsole("a.sql", "SELECT 1", 0, 0);
+    expect(backend.explain.mock.calls.map((call) => call[4])).toEqual(calls ? ["a.sql"] : []);
+    expect(useDatabase.getState().results).toHaveLength(calls);
+  });
+
   it("never replaces the Query Plan from a run, and appends a new plan beside a pinned one", async () => {
     backend.explain.mockResolvedValue({ status: "ok", data: [] });
     await explainConsole("a.sql", "SELECT 1", 0, 0);
@@ -1145,6 +1402,7 @@ describe("result tab reuse (IDEA: new results replace the console's unpinned tab
   it("drops the oldest unpinned results beyond 12 but never pinned or new ones", async () => {
     const paths = Array.from({ length: 12 }, (_, i) => `c${i}.sql`);
     useDatabase.setState((s) => ({ consoles: { ...s.consoles, ...Object.fromEntries(paths.map((p) => [p, "pg"])) } }));
+    // oxlint-disable-next-line no-await-in-loop -- runs establish result recency order; parallel runs would race which tabs count as oldest and get dropped
     for (const path of paths) await runIn(path, "SELECT 0");
     pinResult(ids()[0]!, true);
     await runIn("a.sql", "SELECT 1; SELECT 2");

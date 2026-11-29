@@ -8,6 +8,7 @@ import { FontPicker } from "../components/FontPicker";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import clsx from "clsx";
 import { quotePath } from "@/platform/commandLine";
+import { choosePath } from "@/platform/choosePath";
 import { commands, isTauri } from "@/platform/ipc";
 import {
   DEFAULT_EXTERNAL_TOOL,
@@ -46,6 +47,19 @@ const WHILE_RUNNING_OPTIONS = [
 const NEW_TASK_APPROVAL_OPTIONS = [
   { value: "bypass", label: "Without asking for approval" },
   { value: "ask", label: "Asking for approval" },
+];
+const NETWORK_RETRY_WINDOW_OPTIONS = [
+  { value: "off", label: "Off (ask to resume)" },
+  { value: "15m", label: "15 minutes" },
+  { value: "1h", label: "1 hour" },
+  { value: "4h", label: "4 hours" },
+  { value: "24h", label: "24 hours" },
+];
+const RESUME_INTERRUPTED_OPTIONS = [
+  { value: "ask", label: "Ask to resume" },
+  { value: "restart", label: "Auto-resume after IDE update or restart" },
+  { value: "window", label: "Auto-resume within recovery window" },
+  { value: "off", label: "Never auto-resume" },
 ];
 const TOOL_CALL_OPTIONS = [
   { value: "grouped", label: "Grouped by what they did" },
@@ -137,9 +151,7 @@ function ShellPathRow() {
     void commands.termAvailableShells().then(setShells, () => undefined);
   }, []);
   const browse = async () => {
-    const { open: pick } = await import("@/platform/dialog");
-    const picked = await pick({ multiple: false, title: "Shell Path" });
-    const path = Array.isArray(picked) ? picked[0] : picked;
+    const path = await choosePath({ directory: false, title: "Shell Path" });
     if (path) set(quotePath(path));
   };
   return (
@@ -182,7 +194,13 @@ function ShellPathRow() {
         anchor={menuRef}
         placement="bottom-end"
         aria-label="Installed shells"
-        items={shells.map((p) => ({ id: p, label: p, checked: quotePath(p) === value, run: () => set(quotePath(p)) }))}
+        items={shells.map((p) => ({
+          id: p,
+          verbatim: true,
+          label: p,
+          checked: quotePath(p) === value,
+          run: () => set(quotePath(p)),
+        }))}
       />
     </Row>
   );
@@ -236,6 +254,7 @@ function TerminalOptions() {
               <BoundToggle k="terminal.mouseReporting" label="Mouse reporting" />
               <BoundToggle k="terminal.copyOnSelection" label="Copy to clipboard on selection" />
               <BoundToggle k="terminal.pasteOnMiddleClick" label="Paste on middle mouse button click" />
+              <BoundToggle k="terminal.rightClickPaste" label="Paste on right click" />
               <BoundToggle
                 k="terminal.escapeToEditor"
                 label="Move focus to the Editor with Escape"
@@ -253,6 +272,11 @@ function TerminalOptions() {
               <BoundToggle k="terminal.shellIntegration" label="Shell integration" />
               <BoundToggle k="terminal.highlightHyperlinks" label="Highlight hyperlinks" />
               <BoundToggle k="terminal.highlightSelection" label="Highlight occurrences of selected text" />
+              <BoundToggle
+                k="terminal.runCommandsUsingIde"
+                label="Run commands using IDE"
+                hint="Highlights typed commands the IDE recognises (pytest, npm run, Gradle tasks…), so Run Highlighted Command Using IDE runs them in the Run tool window."
+              />
               {isMac && <BoundToggle k="terminal.optionAsMeta" label="Use Option as Meta key" />}
             </>
           }
@@ -261,7 +285,7 @@ function TerminalOptions() {
       <SettingSelect
         k="terminal.maxFps"
         label="Maximum refresh rate"
-        hint="Caps how often fast terminal output is painted. Hidden windows always paint more slowly."
+        hint="Caps how often fast output is sent and painted in the terminal and the Run and Debug consoles. Hidden windows always paint more slowly."
         options={TERMINAL_MAX_FPS_OPTIONS}
       />
     </>
@@ -349,6 +373,113 @@ function TerminalFont() {
 }
 
 // ---------------------------------------------------------------------------
+// Agents › Chat
+
+function ChatTextFont() {
+  const [useUi, setUseUi] = useSetting<boolean>("agents.chatUseUiFont");
+  const [family, setFamily] = useSetting<string>("agents.chatFontFamily");
+  const [fallback, setFallback] = useSetting<string>("agents.chatFontFallback");
+  const [size, setSize] = useSetting<number>("agents.chatFontSize");
+  const matched = useLabelMatch("Use interface font");
+  return (
+    <>
+      <div className={clsx(styles.inlineRow, matched && styles.matched)}>
+        <Checkbox checked={useUi} onChange={setUseUi} label={<SearchLabel text="Use interface font" />} />
+        <span className={styles.note}>
+          <T>configured in</T>{" "}
+          <PageLink page="appearance">
+            <T>Appearance</T>
+          </PageLink>
+        </span>
+      </div>
+      <div className={terminalStyles.families}>
+        <Row label="Font" stacked disabled={useUi}>
+          <FontPicker value={family} onChange={setFamily} disabled={useUi} label="Chat font" />
+        </Row>
+        <Row label="Fallback font" stacked hint="Used for characters the main font lacks." disabled={useUi}>
+          <FontPicker value={fallback} onChange={setFallback} allowEmpty disabled={useUi} label="Chat fallback font" />
+        </Row>
+      </div>
+      <div className={terminalStyles.metrics}>
+        <Row label="Size" disabled={useUi}>
+          <NumberInput
+            value={size}
+            onChange={setSize}
+            {...L.agentChatFontSize}
+            step={1}
+            unit="px"
+            disabled={useUi}
+            aria-label="Chat font size"
+          />
+        </Row>
+      </div>
+    </>
+  );
+}
+
+function ChatCodeFont() {
+  const [useDefault, setUseDefault] = useSetting<boolean>("agents.codeUseDefaultFont");
+  const [family, setFamily] = useSetting<string>("agents.codeFontFamily");
+  const [fallback, setFallback] = useSetting<string>("agents.codeFontFallback");
+  const [size, setSize] = useSetting<number>("agents.codeFontSize");
+  const matched = useLabelMatch("Use default code font");
+  const monoMatched = useLabelMatch("Show only monospaced fonts");
+  const [monoSetting, setMonoOnly] = useSetting<boolean>("editor.onlyMonospacedFonts");
+  const monoOnly = monoSetting !== false;
+  return (
+    <>
+      <div className={clsx(styles.inlineRow, matched && styles.matched)}>
+        <Checkbox checked={useDefault} onChange={setUseDefault} label={<SearchLabel text="Use default code font" />} />
+        <span className={styles.note}>JetBrains Mono</span>
+      </div>
+      <div className={terminalStyles.families}>
+        <Row label="Font" stacked disabled={useDefault}>
+          <span className={terminalStyles.fontPicker}>
+            <FontPicker
+              value={family}
+              onChange={setFamily}
+              monoOnly={monoOnly}
+              disabled={useDefault}
+              label="Chat code font"
+            />
+            <span className={monoMatched ? styles.matched : undefined}>
+              <Checkbox
+                checked={monoOnly}
+                onChange={setMonoOnly}
+                disabled={useDefault}
+                label={<SearchLabel text="Show only monospaced fonts" />}
+              />
+            </span>
+          </span>
+        </Row>
+        <Row label="Fallback font" stacked hint="Used for characters the main font lacks." disabled={useDefault}>
+          <FontPicker
+            value={fallback}
+            onChange={setFallback}
+            allowEmpty
+            disabled={useDefault}
+            label="Chat code fallback font"
+          />
+        </Row>
+      </div>
+      <div className={terminalStyles.metrics}>
+        <Row label="Size" disabled={useDefault}>
+          <NumberInput
+            value={size}
+            onChange={setSize}
+            {...L.agentCodeFontSize}
+            step={1}
+            unit="px"
+            disabled={useDefault}
+            aria-label="Chat code font size"
+          />
+        </Row>
+      </div>
+    </>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Actions on Save
 
 const SAVE_ACTIONS = [
@@ -360,7 +491,7 @@ const SAVE_ACTIONS = [
   {
     k: "actionsOnSave.optimizeImports",
     label: "Optimize imports",
-    hint: "Runs the language server's Organize Imports action.",
+    hint: "Uses the language server or a tool such as Ruff to organize imports.",
   },
   {
     k: "actionsOnSave.cleanup",
@@ -443,6 +574,7 @@ function MacroButton({ onInsert }: { onInsert: (macro: string) => void }) {
         aria-label="Macros"
         items={EXTERNAL_TOOL_MACROS.map((m) => ({
           id: m.name,
+          verbatim: true,
           label: m.name,
           shortcut: m.description,
           run: () => onInsert(m.name),
@@ -645,6 +777,28 @@ function ExternalToolsEditor() {
 
 export const TOOLS_PAGES: PageSpec[] = [
   {
+    id: "tools.database",
+    title: "Database",
+    group: TOOLS_GROUP,
+    order: 603,
+    sections: [
+      {
+        title: "Query Output",
+        options: [
+          {
+            kind: "select",
+            key: "database.outputDestination",
+            label: "Show query results in",
+            options: [
+              { value: "databaseOutput", label: "Database Output" },
+              { value: "services", label: "Services" },
+            ],
+          },
+        ],
+      },
+    ],
+  },
+  {
     id: "tools.terminal",
     title: "Terminal",
     group: TOOLS_GROUP,
@@ -776,7 +930,13 @@ export const TOOLS_PAGES: PageSpec[] = [
       "approval",
       "permission",
       "bypass",
+      "resume",
+      "interrupted",
+      "recovery",
+      "network",
+      "offline",
       "width",
+      "font",
     ],
     sections: [
       {
@@ -787,7 +947,31 @@ export const TOOLS_PAGES: PageSpec[] = [
             key: "agents.newTaskApprovals",
             label: "New tasks start",
             options: NEW_TASK_APPROVAL_OPTIONS,
-            hint: "Without asking means the agent's bypass or full-access mode, where command permissions don't apply",
+            hint: "Without asking uses the agent's bypass or full-access mode, which skips Command Rules.",
+          },
+        ],
+      },
+      {
+        title: "Session Recovery",
+        options: [
+          {
+            kind: "select",
+            key: "agents.networkRetryWindow",
+            label: "Auto-retry window on network drop",
+            options: NETWORK_RETRY_WINDOW_OPTIONS,
+            hint: "While offline, active turns pause and automatically resume once connectivity returns within this window.",
+          },
+          {
+            kind: "select",
+            key: "agents.resumeInterrupted",
+            label: "When reopening a project with interrupted tasks",
+            options: RESUME_INTERRUPTED_OPTIONS,
+            hint: "Tasks waiting for tool permission or sharing a local checkout always ask before resuming.",
+          },
+          {
+            kind: "toggle",
+            key: "agents.confirmTerminateOnClose",
+            label: "Confirm before closing window with running agent tasks",
           },
         ],
       },
@@ -800,19 +984,13 @@ export const TOOLS_PAGES: PageSpec[] = [
             key: "agents.whileRunning",
             label: "While the agent works, sending",
             options: WHILE_RUNNING_OPTIONS,
-            hint: "The other way is a modifier away: ⌘↵ with Enter, ⌘⇧↵ with ⌘↵",
+            hint: "For the other choice, press ⌘↵ (or ⌘⇧↵ when sending with ⌘↵).",
           },
         ],
       },
       {
         title: "Conversation",
         options: [
-          {
-            kind: "toggle",
-            key: "agents.foldTurns",
-            label: "Fold a finished turn's work",
-            hint: "Reasoning and tool calls before the reply fold into one line under its message",
-          },
           {
             kind: "select",
             key: "agents.toolCalls",
@@ -830,7 +1008,7 @@ export const TOOLS_PAGES: PageSpec[] = [
             kind: "toggle",
             key: "agents.smoothText",
             label: "Reveal streaming text smoothly",
-            hint: "Text appears at a steady pace instead of in bursts",
+            hint: "Text appears at a steady pace instead of in bursts.",
           },
           {
             kind: "toggle",
@@ -843,18 +1021,39 @@ export const TOOLS_PAGES: PageSpec[] = [
         title: "Shown in the Task Header",
         options: [
           { kind: "toggle", key: "agents.showContextUsage", label: "Context window usage" },
-          { kind: "toggle", key: "agents.showWorkTime", label: "Time spent on the task" },
           {
             kind: "toggle",
             key: "agents.showUsageLimits",
             label: "Usage limits",
-            hint: "The account's 5-hour and weekly limits, when the agent reports them (Claude Code)",
+            hint: "5-hour and weekly limits, when the agent reports them (Claude Code).",
           },
           {
             kind: "toggle",
             key: "agents.showCost",
             label: "Session cost",
-            hint: "What the session has cost so far, as the agent reports it (API pricing, also shown on subscriptions)",
+            hint: "As the agent reports it, at API pricing.",
+          },
+        ],
+      },
+      {
+        title: "Font",
+        options: [
+          {
+            kind: "custom",
+            label: "Use interface font",
+            keywords: ["Chat text", "Font", "Fallback font", "Size"],
+            component: ChatTextFont,
+          },
+        ],
+      },
+      {
+        title: "Code Font",
+        options: [
+          {
+            kind: "custom",
+            label: "Use default code font",
+            keywords: ["Code", "Font", "Fallback font", "Size", "Show only monospaced fonts", "monospace"],
+            component: ChatCodeFont,
           },
         ],
       },
@@ -893,7 +1092,20 @@ export const TOOLS_PAGES: PageSpec[] = [
     title: "Download Mirrors",
     group: TOOLS_GROUP,
     order: 590,
-    keywords: ["mirror", "download", "github", "proxy", "slow", "language server", "accelerate"],
+    keywords: [
+      "mirror",
+      "download",
+      "github",
+      "proxy",
+      "slow",
+      "language server",
+      "accelerate",
+      "registry",
+      "npm",
+      "maven central",
+      "nexus",
+      "artifactory",
+    ],
     sections: [
       {
         title: "GitHub",
@@ -903,6 +1115,17 @@ export const TOOLS_PAGES: PageSpec[] = [
             label: "Mirror prefix for GitHub downloads",
             keywords: ["https://gh-proxy.com/", "info"],
             component: MirrorPrefixRow,
+          },
+        ],
+      },
+      {
+        title: "Package Registries",
+        options: [
+          {
+            kind: "toggle",
+            key: "toolDownloads.configuredRegistriesOnly",
+            label: "Use only the configured package registries",
+            hint: "For a company registry such as Nexus or Artifactory: installing tools and agents never retries against the public npm registry when the configured one refuses or misses a package, and the IDE fetches nothing from Maven Central, npm, PyPI or crates.io itself (the JUnit launcher, dependency version completion).",
           },
         ],
       },

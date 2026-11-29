@@ -15,6 +15,8 @@ use tokio::time::Instant;
 
 const FRESH_FOR: Duration = Duration::from_secs(15 * 60);
 const COOLDOWN: Duration = Duration::from_secs(30);
+/// Persisted catalog layout version; bump when option classification changes so stale per-model entries re-discover.
+const CATALOG_SCHEMA: u8 = 2;
 
 type Store = Arc<Mutex<HashMap<String, Known>>>;
 type Key = (PathBuf, PathBuf, String);
@@ -80,6 +82,8 @@ impl CatalogData {
 pub(crate) struct SavedCatalog {
     /// An opaque cryptographic digest, never raw launch arguments or credentials.
     fingerprint: String,
+    #[serde(default)]
+    schema: u8,
     #[serde(flatten)]
     catalog: CatalogData,
 }
@@ -111,7 +115,7 @@ impl LaunchContext {
             hash.update(&(value.len() as u64).to_le_bytes());
             hash.update(value);
         }
-        field(&mut hash, b"openidea-model-catalog-v1");
+        field(&mut hash, b"openidea-model-catalog-v2");
         field(
             &mut hash,
             match self.spec.driver {
@@ -200,7 +204,14 @@ impl AgentCatalogs {
         cache
             .get(provider)
             .and_then(|known| known.catalogs.get(&shared.root_key()))
-            .map(|saved| saved.catalog.clone())
+            .map(|saved| {
+                let mut catalog = saved.catalog.clone();
+                if saved.schema < CATALOG_SCHEMA {
+                    catalog.refreshed_at_ms = None;
+                    catalog.thought_levels.clear();
+                }
+                catalog
+            })
             .unwrap_or_default()
     }
 
@@ -228,7 +239,8 @@ impl AgentCatalogs {
         }
         drop(state);
         let cache = shared.known.lock();
-        cache.get(provider)?.catalogs.get(&shared.root_key())?.catalog.thought_levels.get(model).cloned()
+        let saved = cache.get(provider)?.catalogs.get(&shared.root_key())?;
+        (saved.schema >= CATALOG_SCHEMA).then(|| saved.catalog.thought_levels.get(model).cloned()).flatten()
     }
 
     pub(super) async fn load_levels(
@@ -271,6 +283,20 @@ impl AgentCatalogs {
         }
     }
 
+    /// Clears a failed discovery cooldown so a fresh sign-in can immediately load models.
+    pub(crate) fn clear_failed_cooldown(&self, shared: &Shared, provider: &str) {
+        let key = Self::key(shared, provider);
+        let mut state = self.state.lock();
+        if let Some(entry) = state.entries.get_mut(&key)
+            && entry.flight.is_none()
+            && entry.error.is_some()
+        {
+            entry.completed = None;
+            entry.retry_at_ms = None;
+            entry.error = None;
+        }
+    }
+
     fn snapshot(&self, shared: &Shared, provider: &str, entry: &Entry) -> AgentModelCatalog {
         let catalog = entry.catalog.clone().unwrap_or_default();
         let model_failure = entry.requested_model.as_ref().and_then(|model| entry.model_failures.get(model));
@@ -281,7 +307,7 @@ impl AgentCatalogs {
         AgentModelCatalog {
             provider: provider.to_owned(),
             config: shared.config_for_new_task(catalog.config, provider),
-            thought_levels: catalog.thought_levels,
+            thought_levels: shared.thought_levels_for_new_task(catalog.thought_levels, provider),
             refreshing: entry.flight.is_some(),
             refreshed_at_ms: catalog.refreshed_at_ms,
             retry_at_ms: model_failure
@@ -318,7 +344,9 @@ impl AgentCatalogs {
             let generation = state.generation;
             let saved =
                 shared.known.lock().get(&spec.id).and_then(|known| known.catalogs.get(&shared.root_key())).cloned();
-            let matching = saved.as_ref().is_some_and(|saved| saved.fingerprint == context.fingerprint());
+            let matching = saved
+                .as_ref()
+                .is_some_and(|saved| saved.schema >= CATALOG_SCHEMA && saved.fingerprint == context.fingerprint());
             let age = saved
                 .as_ref()
                 .filter(|_| matching)
@@ -489,7 +517,11 @@ impl AgentCatalogs {
                 }
                 known.catalogs.insert(
                     shared.root_key(),
-                    SavedCatalog { fingerprint: entry.context.fingerprint(), catalog: catalog.clone() },
+                    SavedCatalog {
+                        fingerprint: entry.context.fingerprint(),
+                        schema: CATALOG_SCHEMA,
+                        catalog: catalog.clone(),
+                    },
                 );
                 entry.catalog = Some(catalog);
                 shared.persist_known(&cache);
@@ -594,6 +626,40 @@ impl crate::AgentManager {
             provider::load(self.shared.paths.custom_agents_dir.as_deref(), self.shared.env_secrets());
         let spec = self.shared.spec(provider).ok_or_else(|| IdeError::invalid(format!("unknown agent {provider}")))?;
         Ok(self.shared.paths.catalogs.request(&self.shared, spec, force, model).0)
+    }
+
+    /// Probes Copilot's model catalog for a staged `account` selection (`""` = Copilot CLI
+    /// default) without mutating `models.json` or broadcasting to active sessions before Apply.
+    pub async fn preview_copilot_models(&self, account: &str, model: Option<&str>) -> IdeResult<AgentModelCatalog> {
+        let mut spec = provider::load(self.shared.paths.custom_agents_dir.as_deref(), self.shared.env_secrets())
+            .into_iter()
+            .find(|p| p.id == "copilot")
+            .ok_or_else(|| IdeError::not_found("unknown agent 'copilot'"))?;
+        spec.env.retain(|(name, _)| name != provider::COPILOT_GITHUB_ACCOUNT_ENV);
+        let account = account.trim();
+        if !account.is_empty() {
+            spec.env.push((provider::COPILOT_GITHUB_ACCOUNT_ENV.into(), account.to_owned()));
+        }
+        match discover(&self.shared, spec, model).await {
+            Ok(found) => Ok(AgentModelCatalog {
+                provider: "copilot".into(),
+                config: self.shared.config_for_new_task(found.config, "copilot"),
+                thought_levels: self.shared.thought_levels_for_new_task(found.levels, "copilot"),
+                refreshing: false,
+                refreshed_at_ms: Some(self.shared.paths.catalogs.epoch_ms()),
+                retry_at_ms: None,
+                error: None,
+            }),
+            Err(error) => Ok(AgentModelCatalog {
+                provider: "copilot".into(),
+                config: Vec::new(),
+                thought_levels: BTreeMap::new(),
+                refreshing: false,
+                refreshed_at_ms: None,
+                retry_at_ms: None,
+                error: Some(error),
+            }),
+        }
     }
 }
 

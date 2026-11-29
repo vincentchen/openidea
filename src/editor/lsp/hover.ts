@@ -44,9 +44,10 @@ import { basename } from "@/platform/project";
 import { iconNode } from "@/ui/iconNode";
 import { applyCodeAction, quickFixesAt } from "./intentions";
 import { editorPrefs } from "@/platform/editorSettings";
-import { CONTRIBUTED_HOVER, contributedAtAll, type ContributedHover } from "@/editor/api";
+import { CONTRIBUTED_HOVER, contributedAtAll, contributedProblemsAt, type ContributedHover } from "@/editor/api";
 import { navigationModifierHeld, onNavigationModifier, pointerTarget } from "@/platform/navigationModifier";
 import { languageSemantics } from "./semantic";
+import { cssVariableHover } from "./cssVariables";
 import { tooltipBounds } from "@/editor/core/cm/setup";
 
 let hoverRequest: RequestId | null = null;
@@ -71,6 +72,9 @@ export async function requestHover(view: EditorView, pos: number): Promise<Hover
       contents: { kind: "markdown", value: construct.markdown },
       range: { start: offsetToPos(view.state.doc, construct.from), end: offsetToPos(view.state.doc, construct.to) },
     };
+  // The server would describe the property the `var(--x)` is the value of, from this file only.
+  const variable = await cssVariableHover(view, pos);
+  if (variable) return variable;
   if (hoverRequest !== null && isTauri()) void commands.cancelRequest(hoverRequest);
   const id = (hoverRequest = nextRequestId());
   try {
@@ -104,10 +108,14 @@ function diagnosticAction(label: string, shortcut: string | undefined, run: () =
   return button;
 }
 
-function renderDiagnostics(view: EditorView, diags: PlacedDiagnostic[]): HTMLElement {
+interface HoverProblem extends PlacedDiagnostic {
+  contributed: boolean;
+}
+
+function renderDiagnostics(view: EditorView, diags: HoverProblem[]): HTMLElement {
   const box = document.createElement("div");
   box.className = "cm-lsp-hover-diagnostics";
-  for (const { diagnostic: d, from, to } of diags) {
+  for (const { diagnostic: d, from, to, contributed } of diags) {
     const row = document.createElement("div");
     row.className = `cm-lsp-diag cm-lsp-diag-${d.severity}`;
     row.appendChild(
@@ -121,6 +129,10 @@ function renderDiagnostics(view: EditorView, diags: PlacedDiagnostic[]): HTMLEle
     msg.className = "cm-lsp-diag-message";
     msg.textContent = d.message;
     row.appendChild(msg);
+    if (contributed) {
+      box.appendChild(row);
+      continue;
+    }
     if (d.source) {
       const src = document.createElement("span");
       src.className = "cm-lsp-diag-source";
@@ -161,16 +173,32 @@ function offerQuickFix(view: EditorView, before: HTMLElement, from: number, to: 
 /**
  * Whether the plain hover (problems + quick documentation) stays out: while
  * ⌘/Ctrl is held the ⌘-hover link and its brief info (`navigation.ts`) own the
- * pointer, as in IDEA; and over an inlay hint, which has its own tooltip.
+ * pointer, as in IDEA. Inlay hints and folded code have their own tooltips.
  */
 export function hoverYields(): boolean {
-  return navigationModifierHeld() || !!pointerTarget()?.closest?.(".cm-lsp-inlay");
+  return navigationModifierHeld() || !!pointerTarget()?.closest?.(".cm-lsp-inlay, .cm-foldPlaceholder");
+}
+
+/** The editor's standard hover card: selectable content in a themed popup. */
+export function hoverCard(children: HTMLElement[]): HTMLElement {
+  const dom = document.createElement("div");
+  dom.className = `cm-lsp-hover ${selectableText}`;
+  for (const child of children) dom.appendChild(child);
+  return dom;
 }
 
 /** Problems always; quick documentation per Settings › Editor › Code Editing. */
 export async function hoverSource(view: EditorView, pos: number) {
   if (hoverYields()) return null;
-  const diags = diagnosticsAt(view, pos);
+  const diags: HoverProblem[] = [
+    ...contributedProblemsAt(view.state, pos).map(({ from, to, severity, message }) => ({
+      from,
+      to,
+      diagnostic: { from, to, severity, message },
+      contributed: true,
+    })),
+    ...diagnosticsAt(view, pos).map((d) => ({ ...d, contributed: false })),
+  ];
   let hover: Hover | null = null;
   if (editorPrefs().codeEditing.quickDocOnHover)
     try {
@@ -270,14 +298,13 @@ function definitionOf(doc: number, pos: Pos): () => Promise<Location | null> {
 /** The documentation `hover` shows for `pos`, with its declaration for Edit Source. */
 function docEntry(view: EditorView, pos: number, hover: Hover): DocEntry {
   const ctx = docOf(view);
+  const construct = constructAt(view.state, pos, ctx?.language);
   return {
     markup: hover.contents,
     language: ctx?.uiMode ?? null,
     file: ctx?.path,
-    source:
-      ctx && !constructAt(view.state, pos, ctx.language)
-        ? definitionOf(ctx.doc, offsetToPos(view.state.doc, pos))
-        : undefined,
+    source: ctx && !construct ? definitionOf(ctx.doc, offsetToPos(view.state.doc, pos)) : undefined,
+    externalUrl: construct?.externalUrl,
   };
 }
 
@@ -298,7 +325,11 @@ function showDoc(view: EditorView, entry: DocEntry, at: number) {
 export function showPhpConstructDocumentation(view: EditorView, pos: number): boolean {
   const construct = constructAt(view.state, pos, docOf(view)?.language);
   if (!construct) return false;
-  showDoc(view, { markup: { kind: "markdown", value: construct.markdown }, language: "PHP" }, construct.from);
+  showDoc(
+    view,
+    { markup: { kind: "markdown", value: construct.markdown }, language: "PHP", externalUrl: construct.externalUrl },
+    construct.from,
+  );
   return true;
 }
 

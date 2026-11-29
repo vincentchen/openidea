@@ -6,12 +6,21 @@ import { selectPluginTests } from "@/workbench/contributions";
 import { phpunitArgs, phpunitFilter } from "./phpunit";
 import type { RunConfig } from "@/platform/ipc";
 import { formatArgs, parseArgs } from "../configs";
+import { isJunitRunner } from "../application";
+import { JUNIT_RUNNER_MAIN } from "@/platform/javaLaunch";
 import { appendScriptArgs } from "../scriptArgs";
 import { djangoTestsOf } from "../djangoTypes";
 import { goTestParts, withoutGoSelection } from "../goArguments";
 import { withMavenTests } from "../mavenTests";
 import { frameworkFor } from "./index";
 import { dotnetFilter } from "./dotnet";
+import { xcodeOnlyTesting } from "./xcode";
+import { pytestNodeId } from "./pytest";
+import { cypressSelection } from "./cypress";
+import { playwrightProject, playwrightTitles } from "./playwright";
+import { withNodeTestNamePattern } from "./nodeTest";
+import { doctestRerunArgs } from "./pythonDoctest";
+import { unittestRerunArgs } from "./pythonUnittest";
 import { nodeStatus, type TestNode, type TestResults } from "./results";
 
 /** Paths of failed tests: failed leaves, plus failed suites without any failed children reported. */
@@ -86,8 +95,29 @@ function jsArgs(config: RunConfig, paths: string[][]): string[] | null {
   return appendScriptArgs(config.command, args, [...files, ...filter]);
 }
 
+/**
+ * Playwright: the files, `--grep` on the describe chain and title (its grep text is the project,
+ * the file relative to the test directory, the titles and the tags, space separated), and the
+ * project when the run named one (`testsConfigs` splits a selection by project).
+ */
+function playwrightArgs(config: RunConfig, paths: string[][]): string[] | null {
+  const files = unique(paths.map((p) => p[0]!).filter(Boolean));
+  if (!files.length) return null;
+  const titles = unique(paths.map((p) => playwrightTitles(p).join(" ")).filter(Boolean));
+  const project = playwrightProject(paths[0]!);
+  const grep = titles.length ? ["--grep", `(?:^| )(?:${titles.map(escapeRegExp).join("|")})(?: @\\S+)*$`] : [];
+  const { before, after } = splitDashDash(config.args);
+  const flags = ["-g", "--grep", ...(project === null ? [] : ["--project"])];
+  const args = after === null ? dropFlag(before, flags) : [...before, "--", ...dropFlag(after, flags)];
+  return appendScriptArgs(config.command, args, [
+    ...files,
+    ...grep,
+    ...(project === null ? [] : ["--project", project]),
+  ]);
+}
+
 function pytestArgs(base: string[], paths: string[][]): string[] | null {
-  const ids = unique(paths.map((p) => p.join("::")));
+  const ids = unique(paths.map(pytestNodeId));
   if (!ids.length) return null;
   // Drop explicit test paths / -k expressions of the original run; keep options and `-m pytest` prefixes.
   const kept = dropFlag(base, ["-k"]).filter((a) => !/\.py(::|$)/.test(a) && !/^tests?\/?$/.test(a));
@@ -128,6 +158,10 @@ function jvmArgs(config: RunConfig, paths: string[][]): string[] | null {
     .map((p) => ({ cls: p[0]!, method: p[p.length - 1]!.replace(/\(\)$/, "") }));
   const classes = unique(paths.filter((p) => p.length === 1).map((p) => p[0]!));
   if (!tests.length && !classes.length) return null;
+  if (isJunitRunner(config)) {
+    const runner = config.args.slice(0, config.args.indexOf(JUNIT_RUNNER_MAIN) + 1);
+    return [...runner, ...unique(tests.map((t) => `${t.cls}#${t.method}`)), ...classes];
+  }
   if (config.kind === "maven" || /\bmvnw?\b/.test(config.command)) {
     const byClass = new Map<string, string[]>();
     for (const t of tests) byClass.set(t.cls, [...(byClass.get(t.cls) ?? []), t.method]);
@@ -168,7 +202,7 @@ export function rerunFailedConfigs(config: RunConfig, paths: string[][]): RunCon
   return testsConfigs(config, paths, `Failed: ${baseName}`);
 }
 
-/** Go filters apply to every package in an invocation, so each package keeps its own selection. */
+/** Go filters apply to every package of an invocation, Playwright's to every project: each keeps its own selection. */
 export function testsConfigs(config: RunConfig, paths: string[][], name: string): RunConfig[] | Promise<RunConfig[]> {
   if (!paths.length) return [];
   if (config.params?.framework === "plugin") {
@@ -177,8 +211,10 @@ export function testsConfigs(config: RunConfig, paths: string[][], name: string)
     return selected instanceof Promise ? selected.then(list) : list(selected);
   }
   const groups = new Map<string, string[][]>();
+  const framework = frameworkFor(config);
   for (const path of paths) {
-    const key = frameworkFor(config) === "go" ? (path[0] ?? "") : "";
+    const key =
+      framework === "go" ? (path[0] ?? "") : framework === "playwright" ? (playwrightProject(path) ?? "") : "";
     const group = groups.get(key) ?? [];
     group.push(path);
     groups.set(key, group);
@@ -235,6 +271,48 @@ function builtinTestsConfig(config: RunConfig, paths: string[][], name: string):
     case "js":
       args = jsArgs(config, paths);
       break;
+    case "playwright":
+      args = playwrightArgs(config, paths);
+      break;
+    case "cypress": {
+      // Tree files may be relative to the specs' common folder (see `cypress.ts`): `**/` finds them from the project.
+      const files = unique(paths.map((p) => p[0]!).filter(Boolean)).map((f) => (f.startsWith("**/") ? f : `**/${f}`));
+      const names = unique(paths.filter((p) => p.length > 1).map((p) => p.slice(1).join(" ")));
+      if (!files.length) return null;
+      return { ...config, ...cypressSelection(config, files, { grep: names }), name, detected: true };
+    }
+    case "node-test": {
+      // The files narrow a script's run when it gives `node --test` no patterns of its own; the names always do.
+      const files = unique(paths.map((p) => p[0]!).filter(Boolean));
+      const names = unique(paths.filter((p) => p.length > 1).map((p) => p.slice(1).join(" ")));
+      if (!files.length) return null;
+      const env = names.length
+        ? withNodeTestNamePattern(config.env, `^(?:${names.map(escapeRegExp).join("|")})$`)
+        : { ...config.env };
+      return { ...config, args: appendScriptArgs(config.command, config.args, files), name, detected: true, env };
+    }
+    case "mocha": {
+      // Mocha's `--grep` matches a test's full title: its describe chain and name, space separated.
+      const files = unique(paths.map((p) => p[0]!).filter(Boolean));
+      const names = unique(paths.filter((p) => p.length > 1).map((p) => p.slice(1).join(" ")));
+      if (!files.length) return null;
+      const { before, after } = splitDashDash(config.args);
+      const flags = ["-g", "--grep", "-f", "--fgrep"];
+      const base = after === null ? dropFlag(before, flags) : [...before, "--", ...dropFlag(after, flags)];
+      const grep = names.length ? ["--grep", `^(?:${names.map(escapeRegExp).join("|")})$`] : [];
+      args = appendScriptArgs(config.command, base, [...files, ...grep]);
+      break;
+    }
+    case "jasmine": {
+      // Jasmine's `--filter=` matches a spec's full name: its describe chain and name, space separated.
+      // A failed suite (`afterAll`) has no spec of that name: its name followed by a space matches its specs.
+      const files = unique(paths.map((p) => p[0]!).filter(Boolean));
+      const names = unique(paths.filter((p) => p.length > 1).map((p) => p.slice(1).join(" ")));
+      if (!files.length) return null;
+      const filter = names.length ? [`--filter=^(?:${names.map(escapeRegExp).join("|")})(?: |$)`] : [];
+      args = appendScriptArgs(config.command, dropFlag(config.args, ["--filter"]), [...files, ...filter]);
+      break;
+    }
     case "pytest":
       args = pytestArgs(config.args, paths);
       break;
@@ -244,6 +322,12 @@ function builtinTestsConfig(config: RunConfig, paths: string[][], name: string):
       if (!tests) return null;
       return { ...config, ...tests, name, detected: true, env: { ...config.env } };
     }
+    case "python-unittest":
+      args = unittestRerunArgs(config.args, paths);
+      break;
+    case "python-doctest":
+      args = doctestRerunArgs(config.args, paths);
+      break;
     case "phpunit":
       args = phpunitArgs(config.args, { filter: phpunitFilter(paths) });
       break;
@@ -264,8 +348,20 @@ function builtinTestsConfig(config: RunConfig, paths: string[][], name: string):
       args = ["test", file, ...rest, ...names.flatMap((n) => ["--test-filter", n])];
       break;
     }
+    case "swift": {
+      // `--filter` per test: a regular expression over `Module.Type/test()` (XCTest on Linux names
+      // no module), so the path's parts may be joined by either separator.
+      const filters = unique(
+        paths.map((p) => String.raw`\b${p.map((n) => escapeRegExp(n.replace(/\(.*\)$/, ""))).join("[./]")}\b`),
+      );
+      args = [...dropFlag(config.args, ["--filter"]), ...filters.flatMap((f) => ["--filter", f])];
+      break;
+    }
     case "jvm":
       args = jvmArgs(config, paths);
+      break;
+    case "xcode":
+      args = [...config.args.filter((a) => !a.startsWith("-only-testing:")), ...xcodeOnlyTesting(paths)];
       break;
     default:
       args = null;

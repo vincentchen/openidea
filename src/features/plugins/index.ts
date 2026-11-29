@@ -23,6 +23,7 @@ import { providePluginThemePreviews, startPluginBridge } from "./bridge";
 import { ConsentDialogHost, provideConsentDialog } from "./consent";
 import { pluginLineMarkerGutter } from "./lineMarkerGutter";
 import { startViewUi } from "./uiPoints";
+import { syncPluginExecutors } from "./executors";
 import { showInstalledIntellijThemes } from "./intellijThemesDialogStore";
 import { startWorkspaceContains } from "./workspaceContains";
 import { startPluginDecorations } from "./decorations";
@@ -31,7 +32,15 @@ import { startOneDarkNotice } from "./oneDarkNotice";
 import { startIndexedMarkers } from "./indexedMarkers";
 import { startPluginNavigation } from "./navigation";
 import { IntellijThemesDialogHost, registerPluginsPage } from "./settingsPages";
-import { installFromDisk, refreshPlugins, reloadPlugin, SETTINGS_PAGE_ID, updateAllPlugins, usePlugins } from "./store";
+import {
+  installFromDisk,
+  installAllFromMarket,
+  refreshPlugins,
+  reloadPlugin,
+  SETTINGS_PAGE_ID,
+  updateAllPlugins,
+  usePlugins,
+} from "./store";
 
 export function activate(): () => void {
   const disposers = [
@@ -57,6 +66,17 @@ export function activate(): () => void {
         keywords: ["extension", "wasm", "plugin.toml"],
         run: async ({ arg }) => {
           await installFromDisk(typeof arg === "string" ? arg : undefined);
+        },
+      },
+      {
+        id: "plugins.installFromMarket",
+        title: "Install Plugins from Marketplace",
+        category: "Plugins",
+        hidden: true,
+        // Arg: a marketplace plugin id (Import Settings) or a list of them (Settings Sync); each
+        // plugin shows its own install page.
+        run: async ({ arg }) => {
+          await installAllFromMarket(arg);
         },
       },
       {
@@ -119,6 +139,8 @@ export function activate(): () => void {
     startPluginConsoleRules(),
     // Plugin custom editors (tab kind) and context menu entries.
     startViewUi((input) => void editorService().openInput(input)),
+    // "Run/Debug with <title>" of plugins whose Java agent is bound to an executor.
+    syncPluginExecutors(),
     startWorkspaceContains(),
     // Gutter icons from plugins' `line-markers` providers (next to the LSP ones).
     registerEditorContribution({ id: "plugins.languageFeatures", order: 58, extensions: pluginLanguageVisuals }),

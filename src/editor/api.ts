@@ -21,25 +21,43 @@ import {
   Annotation,
   Compartment,
   Facet,
+  type ChangeSet,
   type ChangeSpec,
   StateEffect,
   type EditorState,
   type Extension,
   type RangeSet,
+  type Text,
   type Transaction,
 } from "@codemirror/state";
 import { GutterMarker, ViewPlugin, type EditorView, type ViewUpdate } from "@codemirror/view";
 import type { LanguageDescription } from "@codemirror/language";
 import type { HunkKind } from "@/bindings";
-import type { LineEnding } from "@/platform/ipc";
+import type { CodeAction, LineEnding } from "@/platform/ipc";
 import { create } from "zustand";
-import { maybeEditorService, type EditorInput } from "@/workbench/contributions";
+import { maybeEditorService, type EditorInput, type MenuGroupContext } from "@/workbench/contributions";
 import { isSameOrInside } from "@/platform/paths";
 import { useProject } from "@/platform/project";
 import { rootOfPath } from "@/platform/projectRoots";
 import { isVirtualUri } from "@/platform/virtualDocs";
 import { cornerInset } from "@/editor/core/cm/cornerInset";
 export { iconAreaSource, mapLineStart, type IconAreaSource } from "@/editor/core/cm/iconArea";
+export {
+  invalidateNavigationProviders,
+  navigationEpoch,
+  onNavigationProvidersChanged,
+  registerNavigationProvider,
+  type NavigationMatch,
+} from "@/editor/navigationProviders";
+export { registerRelatedProvider, type RelatedContext, type RelatedItem } from "@/editor/relatedProviders";
+export {
+  contributedUsages,
+  registerRenameProvider,
+  registerUsageProvider,
+  type ContributedRename,
+  type UsageQuery,
+} from "@/editor/refactorProviders";
+export { offsetsToRange, offsetToPos, posToOffset, rangeToOffsets, textEditsToChanges } from "@/editor/lsp/positions";
 
 /** Documents above this size (UTF-16 units) skip per-line decorations. */
 export const HEAVY_LIMIT = 8_000_000;
@@ -244,6 +262,25 @@ export function editorsFor(path: string): TextEditorHandle[] {
   return [...useEditorRegistry.getState().editors].filter((e) => e.ctx.path === path);
 }
 
+/**
+ * While a cell editor of a custom editor (a notebook) has focus, it stands in for the
+ * active editor's view: the notebook publishes the editor context keys for it and
+ * editor actions resolve to it, like a text tab's view. The owner keeps this current
+ * on focus changes (see `_setFocusedCellEditor`); editor/core re-reads it whenever it
+ * republishes contexts, so actions never fall back to the last text tab.
+ */
+let focusedCell: EditorView | null = null;
+
+/** The focused cell editor standing in for the active editor's view, if any. */
+export function focusedCellEditor(): EditorView | null {
+  return focusedCell;
+}
+
+/** Published by the custom editor owning the cell editors (a notebook); `null` once none has focus. */
+export function _setFocusedCellEditor(view: EditorView | null) {
+  focusedCell = view;
+}
+
 // --- called by editor/core only ---------------------------------------------
 
 export function _setActiveEditor(handle: TextEditorHandle | null) {
@@ -405,6 +442,19 @@ export const lineChanges = Facet.define<readonly LineChange[], readonly LineChan
   combine: (values) => values[0] ?? [],
 });
 
+/**
+ * Settings › Editor › General › Gutter: where the VCS change markers show. Set from the
+ * editor settings; the scrollbar marks follow the gutter setting, as in IDEA.
+ */
+export interface ChangeMarkerDisplay {
+  gutter: boolean;
+  scrollbar: boolean;
+}
+
+export const changeMarkerDisplay = Facet.define<ChangeMarkerDisplay, ChangeMarkerDisplay>({
+  combine: (values) => values[0] ?? { gutter: true, scrollbar: true },
+});
+
 /** Marker for `gutterLaneMarkers`: a solid 3px bar (or a small wedge for `deleted`). */
 export class LaneMarker extends GutterMarker {
   constructor(
@@ -519,13 +569,40 @@ export function contributedAtAll<T>(state: EditorState, key: string, pos: number
   return state.languageDataAt<T>(key, pos);
 }
 
+/**
+ * A problem a feature marks on its own text (the database console's run errors
+ * and unsafe-query warnings): the editor's hover shows it like a diagnostic.
+ *
+ *   problemProviders.of((state) => state.field(myField).problems)
+ */
+export interface ContributedProblem {
+  from: number;
+  to: number;
+  severity: "error" | "warning" | "info";
+  message: string;
+}
+
+export const problemProviders = Facet.define<(state: EditorState) => readonly ContributedProblem[]>();
+
+/** The contributed problems whose range covers `pos`. */
+export function contributedProblemsAt(state: EditorState, pos: number): ContributedProblem[] {
+  return state
+    .facet(problemProviders)
+    .flatMap((provider) => provider(state))
+    .filter((p) => p.from <= pos && pos <= p.to);
+}
+
 /** A context action a feature offers at the caret, listed by Show Context Actions (⌥↵). */
 export interface ContributedIntention {
   id: string;
   label: string;
   icon?: string;
   quickFix?: boolean;
+  /** The preferred fix: bold, and first among the fixes. */
+  emphasis?: boolean;
   run: () => void | Promise<void>;
+  /** A fallback for what the language server may offer itself: left out of ⌥↵ when one of its actions matches. */
+  supersededBy?: (action: CodeAction) => boolean;
 }
 
 /** A background provider has new context actions for the current document. */
@@ -549,6 +626,14 @@ export function contributedQuickFixes(view: EditorView, from: number, to: number
   return view.state.facet(quickFixProviders).flatMap((provider) => provider(view, from, to));
 }
 
+/**
+ * Extra rows for the ⌥↵ submenu of inspection `inspectionId` at the caret (after Edit
+ * inspection profile setting and Disable inspection), such as Suppress for statement.
+ * The producer's suppressed-rule list is part of `intentionControls` itself.
+ */
+export const inspectionControlProviders =
+  Facet.define<(view: EditorView, inspectionId: string) => readonly ContributedIntention[]>();
+
 /** Providers of `ContributedIntention`s for the caret of `view` (cheap and synchronous: also drives the light bulb). */
 export const intentionProviders = Facet.define<(view: EditorView) => ContributedIntention[]>();
 
@@ -563,6 +648,31 @@ export function contributedIntentions(view: EditorView): ContributedIntention[] 
   });
 }
 
+/**
+ * Providers of context actions that need an answer from the language server first. ⌥↵ waits for
+ * them along with the server's code actions; the light bulb does too. `signal` aborts when the
+ * answer is no longer wanted (the caret moved on).
+ */
+export const asyncIntentionProviders =
+  Facet.define<(view: EditorView, signal: AbortSignal) => Promise<ContributedIntention[]>>();
+
+export async function contributedIntentionsAsync(
+  view: EditorView,
+  signal: AbortSignal,
+): Promise<ContributedIntention[]> {
+  const found = await Promise.all(
+    view.state.facet(asyncIntentionProviders).map((p) =>
+      Promise.resolve()
+        .then(() => p(view, signal))
+        .catch((e: unknown) => {
+          if (!signal.aborted) console.error("intention provider failed", e);
+          return [];
+        }),
+    ),
+  );
+  return found.flat();
+}
+
 // --- navigation history ------------------------------------------------------
 
 /** One entry of the Back/Forward (⌘[ / ⌘]) history. 0-based line, UTF-16 col. */
@@ -572,8 +682,10 @@ export interface NavigationLocation {
   col: number;
   /** `Date.now()` when the location was last visited. */
   time: number;
-  /** A place that is a tab rather than a text position (a diff), opened with this input on Back. */
+  /** A place that is a tab rather than a text position (diff, agent chat, terminal tab…), opened with this input on Back. */
   input?: EditorInput;
+  /** Split pane holding the editor tab when recorded, so Back/Forward returns to the same split when it still exists. */
+  paneId?: string;
 }
 
 export interface NavigationHistorySnapshot {
@@ -861,6 +973,10 @@ export interface DocumentAttachment {
   /** The document's context, as editor contributions receive it. */
   context(): EditorDocContext;
   readOnly: boolean;
+  /** Watch read-only state even when this attachment has no mounted view. */
+  subscribeReadOnly(listener: () => void): () => void;
+  /** Edits from other views or the backend, in the coordinates of the previous text. */
+  subscribeExternalChanges(listener: (changes: ChangeSet) => void): () => void;
   /** Last view state, kept current while unmounted; use it when remounting this attachment. */
   editorState(): EditorState | null;
   /** Dispatch typing through the document history when `sharedHistory` was requested. */
@@ -882,8 +998,8 @@ export interface DocumentAttachment {
   /**
    * Applies a change made by this view's owner as one edit of the document's
    * history (where `undo` works): the text editor tab's when one shows the
-   * file, so Undo there reverts it too; else this view's. The view receives
-   * it like any other change of the document, before this returns.
+   * file, so Undo there reverts it too; else this view's. Before either exists,
+   * applies the edit directly to the document.
    */
   edit(changes: ChangeSpec, userEvent?: string): void;
   /** Detach; the document closes when nothing else shows it. */
@@ -950,6 +1066,37 @@ export function _provideCodePreview(provider: typeof codePreviewProvider) {
   codePreviewProvider = provider;
 }
 
+/** A row of the Copy Path/Reference… chooser. */
+export interface CopyPathRow {
+  /** The action whose shortcut the row shows. */
+  id: string;
+  /** English label, translated by the chooser. */
+  label: string;
+  /** The copied text; a row without one is left out. */
+  preview: string | null;
+  run: () => void;
+}
+
+type CopyPathChooser = (
+  anchor: { x: number; y: number } | "center",
+  rows: readonly CopyPathRow[],
+  ctx: MenuGroupContext,
+) => void;
+let copyPathChooser: CopyPathChooser | null = null;
+
+/**
+ * The editor's Copy Path/Reference… chooser for files outside an editor (the Project view's
+ * selection): `rows`, then the rows contributed to the `copyPath` menu for `ctx`, with previews.
+ */
+export function openCopyPathChooser(...args: Parameters<CopyPathChooser>): void {
+  copyPathChooser?.(...args);
+}
+
+/** @internal editor/core only. */
+export function _provideCopyPathChooser(open: CopyPathChooser) {
+  copyPathChooser = open;
+}
+
 let workspaceHistory: ((id: number, redo: boolean) => Promise<void>) | null = null;
 
 /** Undo/redo a refactoring through the same history used by editor commands. */
@@ -983,3 +1130,23 @@ export function onWorkspaceEditHistory(listener: (state: WorkspaceEditHistorySta
 export function _emitWorkspaceEditHistory(state: WorkspaceEditHistoryState) {
   for (const listener of workspaceHistoryListeners) listener(state);
 }
+
+/** On the transaction that puts refactoring `id`'s history marker into an editor. */
+export const workspaceEditMarker = Annotation.define<number>();
+
+/**
+ * Local edits that finished a refactoring in one editor (its reformatting, the in-place rename
+ * of an introduced name), kept out of the undo history. Undoing the refactoring reverts them
+ * first, while the text is still `end`; redoing it applies `changes` again.
+ */
+export interface WorkspaceEditFollowUp {
+  changes: ChangeSet;
+  revert: ChangeSet;
+  end: Text;
+}
+
+/** Looks up the follow-up edits of refactoring `id` recorded in an editor state. */
+export const workspaceEditFollowUps = Facet.define<(state: EditorState, id: number) => WorkspaceEditFollowUp | null>();
+
+/** Asks an editor to finish an interactive edit (an in-place rename) before refactoring `id` is undone. */
+export const settleWorkspaceEdit = StateEffect.define<number>();

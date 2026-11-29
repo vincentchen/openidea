@@ -1,5 +1,5 @@
-/** Welcome › Projects: search, New Project / Open / Clone Repository, and the recent projects list. */
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
+/** Welcome › Projects: search, New Project / Open / Clone Repository / Remote Development, and the recent projects list. */
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
 import clsx from "clsx";
 import { executeAction, useActions } from "@/platform/actions";
 import { shortcutLabel } from "@/platform/keymap";
@@ -21,14 +21,34 @@ import {
   showContextMenu,
   T,
 } from "@/ui";
-import { askRemoveRecent, groupMenu, ProjectBadge, recentMenu, unavailableTitle } from "./RecentList";
-import { openRecent, recentRows, setGroupExpanded, useRecent, type RecentMatch, type RecentRow } from "./recent";
+import {
+  askRemoveRecent,
+  groupMenu,
+  HostGroupTitle,
+  ProjectBadge,
+  recentMenu,
+  RemoteHostPill,
+  splitRemoteMatch,
+  unavailableTitle,
+} from "./RecentList";
+import {
+  openRecent,
+  recentRows,
+  setGroupExpanded,
+  setHostGroupExpanded,
+  useRecent,
+  type HostGroup,
+  type RecentMatch,
+  type RecentRow,
+} from "./recent";
+import { projectWindowOverride } from "@/workbench/projectWindow";
 import type { RecentProjectGroup } from "@/platform/ipc";
 import styles from "./Welcome.module.css";
 import { tx } from "@/platform/i18n";
 
 function HeaderButtons() {
   const canClone = useActions((s) => s.actions.has("vcs.clone"));
+  const canRemote = useActions((s) => s.actions.has("remote.connect"));
   const opening = useProject((s) => s.opening);
   const canCreate = useActions((s) => s.actions.has("file.newProject"));
   const openKey = shortcutLabel("file.openProject");
@@ -45,11 +65,11 @@ function HeaderButtons() {
       disabled: opening,
     },
     { id: "vcs.clone", label: "Clone Repository", icon: "branch", available: canClone },
+    { id: "remote.connect", label: "Remote Development", icon: "remote", available: canRemote, disabled: opening },
   ];
   const secondary: MenuItem[] = [
     { kind: "action", action: "file.newUntitled", label: "New File", disabled: opening },
     { kind: "action", action: "file.openFile", label: "Open File", disabled: opening },
-    { kind: "action", action: "remote.connect", label: "Remote Development", disabled: opening },
   ];
   return (
     <div className={styles.headerButtons} role="group" aria-label={tx("Project actions")}>
@@ -114,7 +134,7 @@ function Landing() {
       <div className={styles.landingActions}>
         <button type="button" className={styles.landingAction} onClick={() => void executeAction("file.newUntitled")}>
           <span className={styles.landingIcon}>
-            <Icon name="plus" size={20} />
+            <Icon name="file-new" size={20} />
           </span>
           <T>New File</T>
         </button>
@@ -164,7 +184,7 @@ function Landing() {
             onClick={() => void executeAction("remote.connect")}
           >
             <span className={styles.landingIcon}>
-              <Icon name="terminal" size={20} />
+              <Icon name="remote" size={20} />
             </span>
             <T>Remote Development</T>
           </button>
@@ -238,11 +258,51 @@ function GroupRow({
   );
 }
 
+/** A host group (`Local` or a remote target): click or Enter folds its projects. */
+function HostGroupRow({
+  host,
+  count,
+  id,
+  selected,
+  onSelect,
+}: {
+  host: HostGroup;
+  count: number;
+  id: string;
+  selected: boolean;
+  onSelect: () => void;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (selected) ref.current?.scrollIntoView?.({ block: "nearest" });
+  }, [selected]);
+  return (
+    <div
+      ref={ref}
+      id={id}
+      role="option"
+      aria-selected={selected}
+      aria-expanded={host.expanded}
+      className={clsx(styles.project, styles.group, selected && styles.projectSelected)}
+      onMouseDown={(e) => e.preventDefault()}
+      onClick={() => {
+        onSelect();
+        setHostGroupExpanded(host.id, !host.expanded);
+      }}
+    >
+      <Icon name={host.expanded ? "chevron-down" : "chevron-right"} size={16} />
+      <HostGroupTitle host={host} iconSize={16} />
+      <span className={styles.groupCount}>{count}</span>
+    </div>
+  );
+}
+
 function ProjectRow({
   m,
   id,
   selected,
   nested,
+  hideHost,
   onSelect,
   onOpen,
 }: {
@@ -251,8 +311,11 @@ function ProjectRow({
   selected: boolean;
   /** Listed under a group. */
   nested?: boolean;
+  /** Listed under a host group header that already names the remote host. */
+  hideHost?: boolean;
   onSelect: () => void;
-  onOpen: () => void;
+  /** Its modifier keys pick the window ({@link projectWindowOverride}). */
+  onOpen: (e: MouseEvent<HTMLDivElement>) => void;
 }) {
   const opening = useRecent((s) => s.opening === m.project.path);
   // Opening a remote project: which stage of connecting it is at.
@@ -260,6 +323,7 @@ function ProjectRow({
   const stage = progress
     ? tx(stageLabel(progress.stage)) + (progress.fraction == null ? "" : ` ${Math.round(progress.fraction * 100)}%`)
     : null;
+  const { hostMatch, locationMatch, locationText } = splitRemoteMatch(m);
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (selected) ref.current?.scrollIntoView?.({ block: "nearest" });
@@ -273,9 +337,9 @@ function ProjectRow({
       title={unavailableTitle(m.project) ?? m.project.path}
       className={clsx(styles.project, nested && styles.projectNested, selected && styles.projectSelected)}
       onMouseDown={(e) => e.preventDefault()}
-      onClick={() => {
+      onClick={(e) => {
         onSelect();
-        onOpen();
+        onOpen(e);
       }}
       onContextMenu={(e) => {
         e.preventDefault();
@@ -301,7 +365,10 @@ function ProjectRow({
             {stage}
           </span>
         ) : (
-          <HighlightedText className={styles.projectPath} text={m.displayPath} indices={m.pathMatch} />
+          <>
+            {!hideHost && m.remote && <RemoteHostPill remote={m.remote} hostMatch={hostMatch} />}
+            <HighlightedText className={styles.projectPath} text={locationText} indices={locationMatch} />
+          </>
         )}
         {m.project.branch && (
           <span className={styles.projectBranch}>
@@ -349,13 +416,17 @@ export function handleListKey<T>(
 export function ProjectsPage() {
   const projects = useRecent((s) => s.projects);
   const groups = useRecent((s) => s.groups);
+  const collapsedHosts = useRecent((s) => s.collapsedHosts);
   const loaded = useRecent((s) => s.loaded);
   const home = useRecent((s) => s.home);
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
   const search = useRef<HTMLInputElement>(null);
   const baseId = useId();
-  const items = useMemo(() => recentRows(projects, groups, query, home), [projects, groups, query, home]);
+  const items = useMemo(
+    () => recentRows(projects, groups, query, home, collapsedHosts),
+    [projects, groups, query, home, collapsedHosts],
+  );
   const current = Math.max(0, Math.min(active, items.length - 1));
 
   if (!loaded) return null;
@@ -369,10 +440,17 @@ export function ProjectsPage() {
       !input || (input.selectionStart === input.value.length && input.selectionEnd === input.value.length);
     const row = items[current];
     // A group folds with ← / → (and Enter, below), like a tree node.
-    if (row?.kind === "group" && !input && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
-      e.preventDefault();
-      void setGroupExpanded(row.group.name, e.key === "ArrowRight");
-      return;
+    if ((!input || !input.value) && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+      if (row?.kind === "group") {
+        e.preventDefault();
+        void setGroupExpanded(row.group.name, e.key === "ArrowRight");
+        return;
+      }
+      if (row?.kind === "host") {
+        e.preventDefault();
+        setHostGroupExpanded(row.host.id, e.key === "ArrowRight");
+        return;
+      }
     }
     const r = handleListKey(e, { items, current, caretAtEnd });
     if (!r) {
@@ -399,7 +477,11 @@ export function ProjectsPage() {
       }
       return;
     }
-    if (r.kind === "open") void openRecent(match.m.project);
+    if (match.kind === "host") {
+      if (r.kind === "open") setHostGroupExpanded(match.host.id, !match.host.expanded);
+      return;
+    }
+    if (r.kind === "open") void openRecent(match.m.project, projectWindowOverride(e));
     else if (r.kind === "remove") void askRemoveRecent(match.m.project);
     else {
       const el = document.getElementById(optionId(current))?.getBoundingClientRect();
@@ -447,15 +529,25 @@ export function ProjectsPage() {
               selected={i === current}
               onSelect={() => setActive(i)}
             />
+          ) : row.kind === "host" ? (
+            <HostGroupRow
+              key={`host:${row.host.id}`}
+              host={row.host}
+              count={row.count}
+              id={optionId(i)}
+              selected={i === current}
+              onSelect={() => setActive(i)}
+            />
           ) : (
             <ProjectRow
               key={row.m.project.path}
               m={row.m}
               id={optionId(i)}
               selected={i === current}
-              nested={row.group !== null}
+              nested={row.group !== null || row.hostGroup != null}
+              hideHost={row.hostGroup != null}
               onSelect={() => setActive(i)}
-              onOpen={() => void openRecent(row.m.project)}
+              onOpen={(e) => void openRecent(row.m.project, projectWindowOverride(e))}
             />
           ),
         )}

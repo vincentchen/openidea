@@ -1,6 +1,6 @@
 import type { EditorView } from "@codemirror/view";
 import type { Locator } from "@playwright/test";
-import { expect, test } from "./fixtures";
+import { expect, stubDesktop, stubSettingsWrites, test } from "./fixtures";
 
 function codeStart(line: Locator) {
   return line.evaluate((element) => {
@@ -19,6 +19,8 @@ function codeStart(line: Locator) {
 }
 
 test("Sticky Lines follows editor text, line numbers and the viewport below Find", async ({ workbench: page }) => {
+  await stubDesktop(page);
+  await stubSettingsWrites(page);
   await page.setViewportSize({ width: 1200, height: 760 });
   const header = "for (const value of entries)";
   const path = "/dev/acme-api/sticky-layout.ts";
@@ -89,6 +91,8 @@ test("Sticky Lines follows editor text, line numbers and the viewport below Find
   expect(pinnedGutter!.width).toBeCloseTo(liveGutter!.width, 0);
   expect(await codeStart(text)).toBeCloseTo(liveX, 0);
   await expect(sticky).toHaveCSS("font-size", "16px");
+  await expect(sticky.locator(".cm-openidea-stickyNumber").first()).toHaveCSS("font-size", "15px");
+  await expect(editor.locator(".cm-lineNumbers .cm-gutterElement").first()).toHaveCSS("font-size", "15px");
   await expect(sticky).toHaveCSS("tab-size", await content.evaluate((element) => getComputedStyle(element).tabSize));
   await scroller.evaluate((element) => {
     element.scrollLeft = 32;
@@ -124,4 +128,17 @@ test("Sticky Lines follows editor text, line numbers and the viewport below Find
   await find.press("Escape");
   await pinned.locator(".cm-openidea-stickyText").click({ position: { x: 32, y: 4 } });
   await expect(content.locator(".cm-activeLine")).toContainText(header);
+
+  await page.evaluate(async () => {
+    const actionsModule = "/src/platform/actions.ts";
+    const { executeAction } = await import(/* @vite-ignore */ actionsModule);
+    await executeAction("editor.disableStickyLinesForLanguage");
+  });
+  await expect(sticky).toHaveCount(0);
+  const disabled = await page.evaluate(async () => {
+    const projectModule = "/src/platform/project.ts";
+    const { useProject } = await import(/* @vite-ignore */ projectModule);
+    return useProject.getState().settings?.editor?.codeEditing?.stickyLinesDisabledLanguages;
+  });
+  expect(disabled).toContain("typescript");
 });

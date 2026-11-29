@@ -1,19 +1,23 @@
 /** Actions of the project view (Find Action, keymap, other features via `executeAction`). */
-import { activeEditor } from "@/editor/api";
-import { getAction, registerActions, type Action } from "@/platform/actions";
+import { activeEditor, focusedCellEditor } from "@/editor/api";
+import { executeAction, getAction, registerActions, type Action } from "@/platform/actions";
 import { getContext } from "@/platform/context";
+import { FILE_COLOR_NAMES } from "@/platform/fileColors";
 import { canRevealInFileManager, revealInFileManagerLabel } from "@/platform/fileManager";
 import { dirname, useProject } from "@/platform/project";
+import { isUntitledUri } from "@/platform/virtualDocs";
 import { showContextMenu, type MenuItem } from "@/ui";
 import { maybeEditorService, menuGroupItems, toolWindowService } from "@/workbench/contributions";
-import { OPTION_LABELS, SORT_LABELS } from "./HeaderActions";
-import { compareTarget, newMenuItems, revealLabel } from "./contextMenu";
+import { OPTION_LABELS, SORT_LABELS, flipToggle, isToggled } from "./HeaderActions";
+import { compareTarget, isModuleNode, newMenuItems, revealLabel } from "./contextMenu";
+import { LABELS, setFileColor } from "./fileColor";
 import { openNewPopup } from "./newPopupModel";
 import type { ProjectNode } from "./model";
 import {
   beginNew,
   beginRename,
   copyPaths,
+  copyReferences,
   copySelection,
   delegate,
   deleteSelection,
@@ -37,13 +41,16 @@ import {
 import { nameOf, parentOf } from "./paths";
 import { showFilePathPopup } from "./filePath";
 import { canDownload, downloadTo } from "./download";
-import { showNewPopup, treeHandle } from "./ProjectView";
+import { showNewPopup, showQuickPreview, treeHandle } from "./ProjectView";
 import { lastFileRefactoring, undoFileRefactoring } from "./fileRefactor";
 import {
   VIEW_MODES,
+  canRevealInProjectTree,
   collapseAll,
   currentModel,
   expandAll,
+  expandSelected,
+  hasVisibleSelection,
   modeShows,
   reloadAll,
   revealPath,
@@ -51,7 +58,7 @@ import {
   setViewOption,
   useProjectTree,
 } from "./store";
-import { tx } from "@/platform/i18n";
+import { tx, txPart } from "@/platform/i18n";
 
 const FOCUS = "projectViewFocus";
 const OPEN = "projectOpen";
@@ -105,12 +112,14 @@ function showProjectView(focus: boolean) {
 }
 
 /** Selects `path` (default: the active editor's file) in the project view. */
-export function selectInProjectView(path?: string | null, focus = true) {
+export function selectInProjectView(path?: string | null, focus = true, expand = false) {
   const target = path ?? maybeEditorService()?.activePath() ?? null;
   if (!target) return false;
-  if (!modeShows(target)) setViewMode("project");
+  // Hidden from the Project pane (Show Scratches and Consoles off), a scratch shows in its own pane.
+  if (!modeShows(target))
+    setViewMode(modeShows(target, "project") || !modeShows(target, "scratches") ? "project" : "scratches");
   showProjectView(focus);
-  return revealPath(target, focus, true);
+  return revealPath(target, focus, true, expand);
 }
 
 /**
@@ -187,17 +196,17 @@ export function registerProjectActions(): () => void {
 
   const toggles: Action[] = OPTION_LABELS.map(([key, label]) => ({
     id: `project.option.${key}`,
-    title: tx`Project View: ${label}`,
+    title: tx`Project View: ${txPart(label)}`,
     category: "View",
     // IDEA's former name of Always Select Opened File.
     keywords: ["project", "tree", "toggle", ...(key === "autoscrollFromSource" ? ["autoscroll from source"] : [])],
-    toggled: () => useProjectTree.getState().options[key],
-    run: () => setViewOption(key, !useProjectTree.getState().options[key]),
+    toggled: () => isToggled(key),
+    run: () => flipToggle(key),
   }));
 
   const modes: Action[] = VIEW_MODES.map(([mode, label]) => ({
     id: `project.viewMode.${mode}`,
-    title: tx`Project View: Show ${label}`,
+    title: tx`Project View: Show ${txPart(label)}`,
     category: "View",
     when: OPEN,
     keywords: ["project", "pane", "scope", "view as"],
@@ -209,7 +218,7 @@ export function registerProjectActions(): () => void {
 
   const sorts: Action[] = SORT_LABELS.map(([sortBy, label]) => ({
     id: `project.sortBy.${sortBy}`,
-    title: tx`Project View: ${label}`,
+    title: tx`Project View: ${txPart(label)}`,
     category: "View",
     keywords: ["project", "tree", "sort", "order"],
     toggled: () => useProjectTree.getState().options.sortBy === sortBy,
@@ -226,7 +235,12 @@ export function registerProjectActions(): () => void {
       keywords: ["locate", "reveal", "show in"],
       run: ({ arg }) => {
         const path = typeof arg === "string" ? arg : (arg as { path?: string } | undefined)?.path;
-        if (path) return void selectInProjectView(path);
+        const opts =
+          typeof arg === "object" && arg ? (arg as { expand?: boolean; revealOutside?: boolean }) : undefined;
+        if (path) {
+          if (opts?.revealOutside && !canRevealInProjectTree(path)) return revealInFinder(nodesFrom(path));
+          return void selectInProjectView(path, true, !!opts?.expand);
+        }
         const target = maybeEditorService()?.activePath() ?? leadNode()?.path;
         if (target) showSelectIn(target);
       },
@@ -308,7 +322,27 @@ export function registerProjectActions(): () => void {
       title: "Jump to Source",
       category: "Project View",
       when: FOCUS,
-      run: openSelection,
+      run: () => {
+        // F4 / ⌘↓ on a module folder opens its settings instead.
+        const nodes = selectedNodes();
+        const only = nodes.length === 1 ? nodes[0]! : null;
+        if (only && isModuleNode(only)) void executeAction("project.openModuleSettings", only.path);
+        else openSelection();
+      },
+    },
+    {
+      id: "project.quickPreview",
+      title: "Quick Preview",
+      category: "Project View",
+      icon: "eye",
+      when: FOCUS,
+      keyWhen: "!popupOpen",
+      keywords: ["preview", "read", "peek", "space"],
+      enabled: ({ arg }) =>
+        typeof arg === "string" ? !!nodesFrom(arg).find((n) => !n.dir && !n.member) : selectedFiles().length === 1,
+      run: ({ arg }) => {
+        showQuickPreview(typeof arg === "string" ? arg : undefined);
+      },
     },
     {
       id: "project.openInRightSplit",
@@ -389,6 +423,21 @@ export function registerProjectActions(): () => void {
       },
     },
     {
+      id: "file.saveAs",
+      title: "Save As…",
+      category: "File",
+      keywords: ["save", "copy file"],
+      when: "textEditorActive",
+      enabled: () => {
+        const editor = activeEditor();
+        return !!editor && !editor.ctx.virtual && !isUntitledUri(editor.ctx.path) && !focusedCellEditor();
+      },
+      run: () => {
+        const path = activeEditor()?.ctx.path;
+        if (path) openCopyDialog(nodesFrom(path), { forceOpenInEditor: true });
+      },
+    },
+    {
       id: "navigate.showFilePath",
       title: "File Path",
       category: "Navigate",
@@ -418,6 +467,15 @@ export function registerProjectActions(): () => void {
     copyPath("relative", "project.copyRelativePath", "Copy Path From Content Root"),
     copyPath("name", "project.copyFileName", "Copy File Name"),
     copyPath("source", "project.copySourceRootPath", "Copy Path From Source Root"),
+    {
+      id: "project.copyReference",
+      title: "Copy Reference",
+      category: "Project View",
+      when: OPEN,
+      keyWhen: FOCUS,
+      keywords: ["fqn", "qualified name", "clipboard"],
+      run: ({ arg }) => copyReferences(nodesFrom(arg)),
+    },
     {
       id: "project.revealInFinder",
       title: revealInFileManagerLabel(),
@@ -546,6 +604,16 @@ export function registerProjectActions(): () => void {
       },
     },
     {
+      id: "project.expandSelected",
+      title: "Expand Selected",
+      category: "Project View",
+      icon: "expand-all",
+      when: OPEN,
+      keyWhen: FOCUS,
+      enabled: () => hasVisibleSelection(),
+      run: expandSelected,
+    },
+    {
       id: "project.collapseAll",
       title: "Collapse All",
       category: "Project View",
@@ -569,5 +637,28 @@ export function registerProjectActions(): () => void {
     ...toggles,
     ...modes,
     ...sorts,
+    // File Color of a single path (the project view's submenu; the editor tab menu references
+    // these ids with a path argument instead of importing this feature).
+    ...FILE_COLOR_NAMES.map((name): Action => ({
+      id: `file.${name}`,
+      title: LABELS[name],
+      category: "Project View",
+      hidden: true,
+      run: ({ arg }) => void setFileColor(String(arg), false, name),
+    })),
+    {
+      id: "file.clearColor",
+      title: "Clear File Color",
+      category: "Project View",
+      hidden: true,
+      run: ({ arg }) => void setFileColor(String(arg), false, null),
+    },
+    {
+      id: "file.editColors",
+      title: "Edit File Colors…",
+      category: "Project View",
+      hidden: true,
+      run: () => void executeAction("file.settings", "fileColors"),
+    },
   ]);
 }

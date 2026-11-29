@@ -40,7 +40,8 @@ async fn create_schemas(db: &DbManager) {
             format!("DROP DATABASE IF EXISTS `{s}`"),
             format!("CREATE DATABASE `{s}` CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"),
             format!(
-                "CREATE TABLE `{s}`.`用户` (id INT PRIMARY KEY, name VARCHAR(20) COLLATE utf8mb4_bin, raw VARBINARY(4))"
+                "CREATE TABLE `{s}`.`用户` (id INT PRIMARY KEY, name VARCHAR(20) COLLATE utf8mb4_bin COMMENT '名字', \
+                 raw VARBINARY(4)) COMMENT = '用户表'"
             ),
             format!("CREATE INDEX `名字` ON `{s}`.`用户` (name)"),
             format!("INSERT INTO `{s}`.`用户` VALUES (1, 'ann', 0xCAFE)"),
@@ -56,9 +57,13 @@ async fn assert_metadata_is_text(db: &DbManager) -> IdeResult<()> {
         assert!(schemas.iter().any(|n| n == s), "{s} missing from {schemas:?}");
         let tables = db.tables("m", s).await?;
         assert_eq!(tables.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["用户"], "tables of {s}");
+        assert_eq!(tables[0].comment.as_deref(), Some("用户表"));
         let d = db.table_details("m", s, "用户").await?;
         let cols: Vec<_> = d.columns.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(cols, ["id", "name", "raw"]);
+        assert_eq!(d.comment.as_deref(), Some("用户表"));
+        let comments: Vec<_> = d.columns.iter().map(|c| c.comment.as_deref()).collect();
+        assert_eq!(comments, [None, Some("名字"), None]);
         assert!(d.indexes.iter().any(|i| i.name == "名字"), "{:?}", d.indexes);
         assert!(db.ddl("m", s, "用户").await?.contains("CREATE TABLE `用户`"));
     }
@@ -295,6 +300,66 @@ async fn dumps_and_restores_with_the_client_tools() -> IdeResult<()> {
     assert_eq!(r.rows[0][0].as_deref(), Some("dumped"));
     for stmt in ["DROP DATABASE oi_dump_src", "DROP DATABASE oi_dump_dst"] {
         db.execute("m", stmt, 1, &c).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn later_pages_continue_the_result_where_the_previous_page_stopped() -> IdeResult<()> {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(db) = manager(&tmp, "").await else { return Ok(()) };
+    let c = CancellationToken::new();
+    let query = "WITH RECURSIVE n(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM n WHERE id < 1000) \
+                 SELECT id, REPEAT('x', 10) AS pad FROM n ORDER BY id";
+    // Forward, back, and jumping: every page holds its own rows whichever cursor served it.
+    for page in [0, 1, 2, 3, 1, 7, 8, 9, 4, 0] {
+        let r = db.execute_from("m", query, page * 100, 100, &c, None).await?;
+        let ids: Vec<_> = r.rows.iter().map(|row| row[0].clone().unwrap()).collect();
+        let want: Vec<_> = (page * 100 + 1..=page * 100 + 100).map(|n| n.to_string()).collect();
+        assert_eq!(ids, want, "page {page}");
+        assert_eq!(r.has_more, page < 9, "page {page}");
+    }
+    // A pool of 4 connections: cursors that were left open must not exhaust it.
+    for _ in 0..8 {
+        db.execute_from("m", query, 100, 100, &c, None).await?;
+        db.release_result("m", query, None);
+        assert_eq!(db.execute("m", "SELECT 1", 1, &c).await?.rows[0][0].as_deref(), Some("1"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn table_grants_list_table_privileges() -> IdeResult<()> {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(db) = manager(&tmp, "").await else { return Ok(()) };
+    let c = CancellationToken::new();
+    for stmt in [
+        "DROP DATABASE IF EXISTS oi_grants",
+        "DROP USER IF EXISTS 'oi_grant_reader'@'%', 'oi_grant_writer'@'%'",
+        "CREATE USER 'oi_grant_reader'@'%', 'oi_grant_writer'@'%'",
+        "CREATE DATABASE oi_grants",
+        "CREATE TABLE oi_grants.shared (id INT)",
+        "CREATE TABLE oi_grants.private (id INT)",
+        "GRANT SELECT ON oi_grants.shared TO 'oi_grant_reader'@'%'",
+        "GRANT INSERT, UPDATE ON oi_grants.shared TO 'oi_grant_writer'@'%' WITH GRANT OPTION",
+    ] {
+        db.execute("m", stmt, 10, &c).await?;
+    }
+    let grants = db.table_grants("m", "oi_grants", "shared").await?;
+    let mut rows: Vec<_> =
+        grants.iter().map(|g| (g.grantee.as_str(), g.privilege.as_str(), g.grantable, g.grantor.clone())).collect();
+    rows.sort();
+    assert_eq!(
+        rows,
+        [
+            ("'oi_grant_reader'@'%'", "SELECT", false, None),
+            ("'oi_grant_writer'@'%'", "INSERT", true, None),
+            ("'oi_grant_writer'@'%'", "UPDATE", true, None),
+        ]
+    );
+    assert!(db.table_grants("m", "oi_grants", "private").await?.is_empty());
+    for stmt in ["DROP DATABASE oi_grants", "DROP USER 'oi_grant_reader'@'%', 'oi_grant_writer'@'%'"] {
+        db.execute("m", stmt, 10, &c).await?;
     }
     Ok(())
 }

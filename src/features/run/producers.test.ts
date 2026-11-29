@@ -1,3 +1,5 @@
+import swiftXCTests from "../../../fixtures/swiftpm-app/Tests/TallyTests/TallyXCTests.swift?raw";
+import swiftTesting from "../../../fixtures/swiftpm-app/Tests/TallyTests/TallySwiftTests.swift?raw";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as projectRoots from "@/platform/projectRoots";
 import type { HierarchyItem, RunConfig } from "@/platform/ipc";
@@ -18,6 +20,7 @@ import {
   type ToolEnv,
 } from "./producers";
 import { clearInheritedMain, resolveCandidates, unresolvedCandidates } from "./inheritedMain";
+import { BUILTIN_TYPES, formParams, withParams } from "./types";
 
 afterEach(() => clearInheritedMain());
 
@@ -120,6 +123,38 @@ describe("single-file producers (scratches)", () => {
     expect(produceContext(scratch("hi.js"), env({}))!.missing!.body).toMatch(/Node\.js was not found.*nodejs\.org/);
   });
 
+  it("JavaScript and TypeScript file runs open in the Node.js form and stay editable (#6085)", () => {
+    const node = BUILTIN_TYPES.find((t) => t.id === "node")!;
+    const file = (name: string, e: ToolEnv = ALL) => produceContext(scratch(name), e)!.config!;
+    for (const name of ["hi.js", "hi.mjs", "hi.cjs"]) {
+      const c = file(name);
+      expect(c.kind).toBe("node");
+      expect(formParams(c, node)).toEqual({ interpreter: "/bin/node", nodeOptions: "", file: name, arguments: "" });
+    }
+    const edited = withParams(
+      file("hi.js"),
+      { ...formParams(file("hi.js"), node)!, nodeOptions: "--env-file=.env", arguments: "a 'b c'" },
+      node,
+    );
+    expect(edited).toMatchObject({
+      command: "/bin/node",
+      args: ["--env-file=.env", "hi.js", "a", "b c"],
+      cwd: SCRATCH,
+    });
+    expect(edited.id).toBe(`context:file:${SCRATCH}/hi.js`);
+    // TypeScript through type stripping or tsx keeps its command line in the form.
+    expect(formParams(file("hi.ts", env({ node: "22.6.0" })), node)).toMatchObject({
+      nodeOptions: "--experimental-strip-types",
+      file: "hi.ts",
+    });
+    expect(formParams(file("hi.ts", env({ node: "20.11.0", tsx: null })), node)).toMatchObject({
+      interpreter: "/bin/tsx",
+      file: "hi.ts",
+    });
+    // `npx tsx` (no tool lookup) is edited as a plain command and runs as before.
+    expect(formParams(file("hi.ts", OPTIMISTIC), node)).toBeNull();
+  });
+
   it("type stripping versions", () => {
     expect(nodeTypeStripping("22.5.1")).toBeNull();
     expect(nodeTypeStripping("22.6.0")).toBe("flag");
@@ -207,6 +242,11 @@ describe("single-file producers (scratches)", () => {
       command: "/bin/bash",
       args: ["a.sh"],
     });
+    // Run in a terminal so the script can prompt (`read`) and see a TTY; other interpreters keep pipes.
+    const terminal = (i: ContextInput) => produceContext(i, ALL)!.config!.emulateTerminal;
+    expect(terminal(scratch("a.sh", "#!/usr/bin/env bash\nread x"))).toBe(true);
+    expect(terminal(scratch("a.sh", "read x"))).toBe(true);
+    expect(terminal(scratch("tool", "#!/usr/bin/env ruby\nputs 1"))).toBeFalsy();
     expect(run(scratch("a.sh", "#!/bin/zsh -f\necho"))).toMatchObject({ command: "/bin/zsh", args: ["-f", "a.sh"] });
     expect(run(scratch("a.sh", "echo"))).toMatchObject({ command: "/bin/sh" });
     expect(run(scratch("a.zsh", "echo"))).toMatchObject({ command: "/bin/zsh" });
@@ -482,6 +522,66 @@ describe("single-file producers (scratches)", () => {
     });
   });
 
+  it("SwiftPM tests: XCTest methods, @Test functions and suites run swift test --filter in the package", () => {
+    const input = (path: string, content: string, line?: number): ContextInput => ({
+      path: `${ROOT}/${path}`,
+      root: ROOT,
+      configs: [],
+      content,
+      line,
+    });
+    const xc = "fixtures/swiftpm-app/Tests/TallyTests/TallyXCTests.swift";
+    const st = "fixtures/swiftpm-app/Tests/TallyTests/TallySwiftTests.swift";
+    expect(fileTargets(input(xc, swiftXCTests), swiftXCTests).map((t) => [t.kind, t.name, t.line])).toEqual([
+      ["suite", "TallyXCTests", 3],
+      ["test", "TallyXCTests.testTotalOfNothingIsZero", 4],
+      ["test", "TallyXCTests.testTotalAddsPrices", 8],
+      ["test", "TallyXCTests.testDeliberatelyFails", 13],
+    ]);
+    expect(fileTargets(input(st, swiftTesting), swiftTesting).map((t) => [t.kind, t.name, t.line])).toEqual([
+      ["suite", "TallySuite", 4],
+      ["test", "TallySuite.addsPrices", 5],
+      ["test", "TallySuite.singlePrice", 10],
+      ["test", "TallySuite.deliberatelyFails", 16],
+      ["test", "freeFunctionTest", 21],
+    ]);
+    const e = env({ swift: "6.4" });
+    const one = produceContext(input(xc, swiftXCTests, 9), e)!;
+    expect(one).toMatchObject({ name: "TallyXCTests.testTotalAddsPrices", scope: "element" });
+    expect(one.config).toMatchObject({
+      kind: "swift",
+      args: ["test", "--filter", String.raw`\.TallyXCTests/testTotalAddsPrices\b`],
+      cwd: "fixtures/swiftpm-app",
+      isTest: true,
+    });
+    expect(produceContext(input(st, swiftTesting, 4), e)!.config!.args[2]).toBe(String.raw`\.TallySuite\b`);
+    expect(produceContext(input(st, swiftTesting, 21), e)!.config!.args[2]).toBe(String.raw`\.freeFunctionTest\b`);
+    // Nested types, attributes on their own line, a package at the project root.
+    const nested = [
+      "import Testing",
+      "struct Outer {",
+      "  @Suite(.serialized)",
+      "  struct Inner {",
+      '    @Test("Each", arguments: [1, 2])',
+      "    func each(n: Int) { #expect(n > 0) }",
+      "    func helper() {}",
+      "  }",
+      "}",
+    ].join("\n");
+    expect(fileTargets(input("Tests/AppTests/N.swift", nested), nested).map((t) => t.path)).toEqual([
+      ["Outer"],
+      ["Outer", "Inner"],
+      ["Outer", "Inner", "each"],
+    ]);
+    expect(produceContext(input("Tests/AppTests/N.swift", nested, 5), e)!.config).toMatchObject({
+      args: ["test", "--filter", String.raw`\.Outer/Inner/each\b`],
+      cwd: null,
+    });
+    // Outside a test target (`Sources/`), or without a test framework import: no targets.
+    expect(fileTargets(input("Sources/App/N.swift", nested), nested)).toEqual([]);
+    expect(fileTargets(input("Tests/AppTests/N.swift", "func testX() {}"), "func testX() {}")).toEqual([]);
+  });
+
   it("Rust in a Cargo project: cargo run --bin / --example, not rustc", () => {
     const cargo = [
       cfg({ id: "cargo:run:server", kind: "cargo", command: "cargo", args: ["run", "--bin", "server"] }),
@@ -742,6 +842,8 @@ describe("single-file producers (scratches)", () => {
         "test",
         "-Dtest=demo.Test#works",
         "-Dsurefire.failIfNoSpecifiedTests=false",
+        "-DskipTests=false",
+        "-Dmaven.test.skip=false",
       ]);
       // No `main`: the file-level context runs the class's tests.
       const noMain = "package demo;\npublic class Test {\n  @Test\n  void works() {\n  }\n}\n";
@@ -751,7 +853,13 @@ describe("single-file producers (scratches)", () => {
       )!;
       expect(tests.config).toMatchObject({ kind: "maven", isTest: true });
       // A reactor module without `Test` must not fail the build before the module that has it.
-      expect(tests.config!.args).toEqual(["test", "-Dtest=Test", "-Dsurefire.failIfNoSpecifiedTests=false"]);
+      expect(tests.config!.args).toEqual([
+        "test",
+        "-Dtest=Test",
+        "-Dsurefire.failIfNoSpecifiedTests=false",
+        "-DskipTests=false",
+        "-Dmaven.test.skip=false",
+      ]);
     });
   });
 
@@ -843,6 +951,25 @@ describe("project producers", () => {
     )!;
     expect(p).toMatchObject({ name: "a.test.ts", scope: "file" });
     expect(p.config!.args).toEqual(["run", "test", "--", "src/a.test.ts"]);
+  });
+
+  it("runs a .NET project file with dotnet run --project (#5635)", () => {
+    const p = produceContext({ path: `${ROOT}/src/App/App.csproj`, root: ROOT, configs: [] }, OPTIMISTIC)!;
+    expect(p).toMatchObject({ name: "App", scope: "file" });
+    expect(p.config).toMatchObject({
+      id: "context:dotnet:src/App/App.csproj",
+      kind: "dotnet",
+      command: "dotnet",
+      args: ["run", "--project", "src/App/App.csproj", "--no-launch-profile"],
+      debugAdapter: "netcoredbg",
+      params: { project: "src/App/App.csproj" },
+    });
+    // A `.csproj.user` is not a project, and a source file has no entry-point production.
+    expect(produceContext({ path: `${ROOT}/src/App/App.csproj.user`, root: ROOT, configs: [] }, OPTIMISTIC)).toBeNull();
+    expect(produceContext({ path: `${ROOT}/src/App/Program.cs`, root: ROOT, configs: [] }, OPTIMISTIC)).toBeNull();
+    // Neither is a solution or a shared props file.
+    expect(produceContext({ path: `${ROOT}/src/App/App.sln`, root: ROOT, configs: [] }, OPTIMISTIC)).toBeNull();
+    expect(produceContext({ path: `${ROOT}/Directory.Build.props`, root: ROOT, configs: [] }, OPTIMISTIC)).toBeNull();
   });
 
   it("⌃⇧R picks the innermost context: test > describe > file", () => {
@@ -1244,6 +1371,88 @@ describe("Go test names (GoLand)", () => {
     expect(dir.name).toBe("go test example.com/fixture/internal/tests/...");
     expect(dir.config!.args).toEqual(["test", "./internal/tests/..."]);
     expect(dir.config!.name).toBe(dir.name);
+  });
+
+  describe("any package directory, like GoLand: 'go test <import path>/...'", () => {
+    const dirAt = (rel: string, configs = GO) =>
+      produceDirectory({ path: rel ? `${ROOT}/${rel}` : ROOT, root: ROOT, configs, goModule: modules });
+
+    it("a package and a folder of packages", () => {
+      const cart = dirAt("cart")!;
+      expect(cart.name).toBe("go test example.com/fixture/cart/...");
+      expect(cart.config).toMatchObject({ args: ["test", "./cart/..."], isTest: true, debugAdapter: "delve" });
+      expect(dirAt("internal/pricing")!.config!.args).toEqual(["test", "./internal/pricing/..."]);
+    });
+
+    it("the module root: the whole module", () => {
+      const all = dirAt("")!;
+      expect(all.name).toBe("go test example.com/fixture/...");
+      expect(all.config!.args).toEqual(["test", "./..."]);
+    });
+
+    it("a nested module's folder runs from that module", () => {
+      const nested = [
+        cfg({ id: "go:test:api", kind: "go", command: "go", args: ["test", "./..."], cwd: "api", isTest: true }),
+      ];
+      expect(dirAt("api", nested)!.config).toMatchObject({ args: ["test", "./..."], cwd: "api" });
+      expect(dirAt("api/cart", nested)!.config!.args).toEqual(["test", "./cart/..."]);
+      // Outside the only Go module.
+      expect(dirAt("web", nested)).toBeNull();
+    });
+
+    it("keeps the configuration's flags and program arguments, not its packages", () => {
+      const own = [
+        cfg({
+          id: "go:own",
+          kind: "go",
+          command: "go",
+          args: ["test", "-race", "./cart", "-args", "-v"],
+          isTest: true,
+        }),
+      ];
+      expect(dirAt("pricing", own)!.config!.args).toEqual(["test", "-race", "./pricing/...", "-args", "-v"]);
+    });
+
+    it("a Go Test form configuration gets the directory as its target", () => {
+      const form = [
+        cfg({
+          id: "go:form",
+          kind: "go",
+          command: "go",
+          args: ["test", "./..."],
+          isTest: true,
+          params: { goKind: "test", scope: "package", target: "./...", useTags: "true" },
+        }),
+      ];
+      expect(dirAt("cart", form)!.config!.params).toMatchObject({ scope: "directory", target: "./cart/..." });
+    });
+
+    it("folders go test skips, and folders of a closer non-Go test configuration, get nothing", () => {
+      for (const rel of ["testdata", "cart/testdata", ".github", "_tools", "vendor/example.com/lib"])
+        expect(dirAt(rel), rel).toBeNull();
+      const web = cfg({ id: "npm:test", kind: "npm", command: "npm", args: ["run", "test"], cwd: "web", isTest: true });
+      expect(dirAt("web/src", [...GO, web])).toBeNull();
+      // Without a Go test configuration, a plain folder still gets nothing.
+      expect(dirAt("cart", [GO[0]!])).toBeNull();
+    });
+
+    it("folders as close to other tests, and folders outside the project, get nothing", () => {
+      const npm = cfg({ id: "npm:test", kind: "npm", command: "npm", args: ["run", "test"], isTest: true });
+      const pytest = cfg({ id: "pytest", kind: "pytest", command: "pytest", isTest: true });
+      expect(dirAt("src", [...GO, npm])).toBeNull();
+      expect(dirAt("scripts", [...GO, pytest])).toBeNull();
+      const attached = { root: ROOT, configs: GO, goModule: modules, contentRoots: ["/work/web"] };
+      expect(produceDirectory({ ...attached, path: "/work/web" })).toBeNull();
+      expect(produceDirectory({ ...attached, path: "/work/web/src" })).toBeNull();
+    });
+
+    it("skipped names count inside the module only", () => {
+      const tools = [
+        cfg({ id: "go:test:tools", kind: "go", command: "go", args: ["test", "./..."], cwd: "_tools", isTest: true }),
+      ];
+      expect(dirAt("_tools/lint", tools)!.config).toMatchObject({ args: ["test", "./lint/..."], cwd: "_tools" });
+      expect(dirAt("_tools/testdata", tools)).toBeNull();
+    });
   });
 
   it("without go.mod read yet: the package clause", () => {

@@ -89,11 +89,117 @@ describe("color schemes", () => {
     expect(css).toContain("--syn-constant: #224466 !important");
   });
 
+  it("offers a JavaScript and TypeScript page whose Decorator leaves other languages' Metadata alone (#4059)", () => {
+    const page = ATTRIBUTES.filter((a) => a.path[0] === "JavaScript and TypeScript").map((a) => a.id);
+    expect(page).toEqual(
+      expect.arrayContaining(["javascript.decorator", "javascript.globalVariable", "javascript.globalFunction"]),
+    );
+    expect(page).not.toContain("javascript.metadata");
+    const css = schemeCss("dark", {
+      dark: { "javascript.decorator": { foreground: "#224466" }, "javascript.globalFunction": { italic: true } },
+    });
+    for (const editor of ["JavaScript", "JSX", "TypeScript", "TSX", "Angular TypeScript"])
+      expect(css).toContain(`.cm-editor[data-language="${editor}"]`);
+    expect(css).not.toContain('data-language="Kotlin"');
+    expect(css).toContain("--syn-decorator: #224466 !important");
+    expect(css).toContain("--syn-global-function-italic: italic !important");
+    expect(css).not.toMatch(/:root \{[^}]*--syn-decorator/);
+  });
+
+  it("splits Predefined symbol into types and functions and keeps literals apart from Constant (#4059)", () => {
+    for (const [child, parent] of [
+      ["predefinedType", "predefined"],
+      ["predefinedFunction", "predefined"],
+      ["literalKeyword", "keyword"],
+      ["kotlin.predefinedType", "kotlin.predefined"],
+      ["kotlin.literalKeyword", "kotlin.keyword"],
+    ] as const)
+      expect(resolvedAttribute("dark", child)).toEqual(resolvedAttribute("dark", parent));
+    expect(resolvedAttribute("dark", "kotlin.literalKeyword")).not.toEqual(
+      resolvedAttribute("dark", "kotlin.constant"),
+    );
+    // A language's Predefined symbol still reaches unset types and functions: they are not set on :root.
+    const css = schemeCss("dark", { dark: { "kotlin.predefined": { foreground: "#224466" } } });
+    expect(css).not.toContain("--syn-builtin-type");
+    const split = schemeCss("dark", {
+      dark: {
+        "kotlin.predefinedType": { foreground: "#bcbec4" },
+        "kotlin.predefinedFunction": { foreground: "#56a8f5" },
+      },
+    });
+    expect(split).toContain("--syn-builtin-type: #bcbec4 !important");
+    expect(split).toContain("--syn-builtin-function: #56a8f5 !important");
+  });
+
+  it("offers TypeScript's interface, type alias and type parameter, in the class name's style until set (#5619)", () => {
+    const page = ATTRIBUTES.filter((a) => a.path[0] === "JavaScript and TypeScript").map((a) => a.id);
+    expect(page).toEqual(
+      expect.arrayContaining(["javascript.interface", "javascript.typeAlias", "javascript.typeParameter"]),
+    );
+    const customs = {
+      "custom-t": {
+        name: "T",
+        parent: "dark" as const,
+        attributes: { "javascript.className": { foreground: "#123456" } },
+      },
+    };
+    for (const id of ["javascript.interface", "javascript.typeAlias", "javascript.typeParameter"])
+      expect(resolvedAttribute("custom-t", id, customs)?.foreground).toBe("#123456");
+    const css = schemeCss("dark", { dark: { "javascript.interface": { foreground: "#4ec9b0" } } });
+    expect(css).toContain("--syn-javascript-interface: #4ec9b0 !important");
+    expect(css).not.toMatch(/:root \{[^}]*--syn-javascript-interface/);
+  });
+
+  it("offers Java's interface, abstract class, enum and type parameter, in the class name's style until set (#6415)", () => {
+    const ids = ["java.interface", "java.abstractClass", "java.enum", "java.typeParameter"];
+    const page = ATTRIBUTES.filter((a) => a.path[0] === "Java").map((a) => a.id);
+    expect(page).toEqual(expect.arrayContaining(ids));
+    const customs = {
+      "custom-j": { name: "J", parent: "dark" as const, attributes: { "java.className": { foreground: "#123456" } } },
+    };
+    for (const id of ids) expect(resolvedAttribute("custom-j", id, customs)?.foreground).toBe("#123456");
+    const css = schemeCss("dark", { dark: { "java.enum": { foreground: "#4ec9b0" } } });
+    expect(css).toContain("--syn-java-enum: #4ec9b0 !important");
+    expect(css).not.toMatch(/:root \{[^}]*--syn-java-enum/);
+  });
+
+  it("shows an unset Global function in the function declaration style, then its own (#4059)", () => {
+    const fn = resolvedAttribute("dark", "functionDeclaration");
+    expect(resolvedAttribute("dark", "javascript.globalFunction")).toEqual(fn);
+    const customs = {
+      "custom-g": {
+        name: "G",
+        parent: "dark" as const,
+        attributes: { functionDeclaration: { foreground: "#123456" }, "javascript.globalFunction": { italic: true } },
+      },
+    };
+    expect(resolvedAttribute("custom-g", "javascript.globalFunction", customs)).toMatchObject({
+      foreground: "#123456",
+      italic: true,
+    });
+  });
+
   it("offers a C# scheme page and scopes its overrides to C# editors", () => {
     expect(ATTRIBUTES.find((a) => a.id === "csharp.className")?.path).toEqual(["C#"]);
     const css = schemeCss("dark", { dark: { "csharp.keyword": { foreground: "#224466" } } });
     expect(css).toContain('.cm-editor[data-language="C#"]');
     expect(css).toContain("--syn-keyword: #224466 !important");
+  });
+
+  it("offers a C/C++ scheme page and scopes its overrides to C and C++ editors only", () => {
+    expect(ATTRIBUTES.find((a) => a.id === "cpp.packageReference")?.path).toEqual(["C/C++"]);
+    expect(ATTRIBUTES.find((a) => a.id === "cpp.predefined")?.language).toBe("C/C++");
+    const css = schemeCss("dark", {
+      dark: { "cpp.packageReference": { foreground: "#224466" }, "cpp.predefined": { italic: true } },
+    });
+    const block = css.slice(css.indexOf('.cm-editor[data-language="C"]'));
+    expect(block).toContain('.cm-editor [data-language="C"]');
+    expect(block).toContain('.cm-editor[data-language="C++"]');
+    expect(block).toContain('.cm-editor [data-language="C++"]');
+    expect(block).toContain("--syn-namespace: #224466 !important");
+    expect(block).toContain("--syn-builtin-italic: italic !important");
+    expect(css).not.toContain('data-language="Java"]');
+    expect(css.indexOf('.cm-editor[data-language="C"]')).toBeGreaterThan(css.indexOf(":root"));
   });
 
   it("offers a Julia scheme page and scopes Julia overrides to Julia editors", () => {

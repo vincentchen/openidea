@@ -1,8 +1,9 @@
-import type { AgentChange, AgentCommit, AgentConfigOption, AgentEntry, AgentTask } from "@/bindings";
+import type { AgentChange, AgentCommit, AgentConfigOption, AgentEntry, AgentQueued, AgentTask } from "@/bindings";
 import { executeAction } from "@/platform/actions";
 import { tx, useTx } from "@/platform/i18n";
+import { isErrorKind } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
-import { Icon, IconButton, T, type IconName } from "@/ui";
+import { Button, Icon, IconButton, Select, T, type IconName, type SelectOption } from "@/ui";
 import { notifications, useEditorShown } from "@/workbench/contributions";
 import clsx from "clsx";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
@@ -15,19 +16,23 @@ import styles from "../Session.module.css";
 import { SessionAssets } from "../SessionAssets";
 import { SubmitButton } from "../SubmitButton";
 import { useAgentSettings } from "../agentSettings";
-import { canSend, emptyDraft } from "../composerModel";
+import { canSend, emptyDraft, retryParts } from "../composerModel";
+import { formatDuration } from "../conversation";
 import { useEffortFocus } from "../effortFocus";
-import { isBusy } from "../model";
+import { age, interruptionBannerText, isBusy, isInterrupted, isWaitingForNetwork } from "../model";
 import { asksInCard, type PermissionEntry } from "../permission";
 import {
+  dismissInterruptedTask,
   stopTask,
   editQueued,
   refreshTaskModels,
   removeQueued,
+  resumeTask,
   sendMessage,
   sendQueuedNow,
   setTaskConfig,
   setTaskMcpOverrides,
+  setTaskRecoveryWindow,
   setTaskSkillOverrides,
   stopBackgroundTask,
   useAgentCommands,
@@ -36,7 +41,125 @@ import {
 import { PermissionLine } from "./QuestionForm";
 import { SessionStatus } from "./SessionStatus";
 import { Elapsed } from "./WorkingRow";
+import { useNow } from "./shared";
 import { WorkingSubagents } from "./toolEntries";
+
+const SESSION_WINDOW_OPTIONS: readonly SelectOption<string>[] = [
+  { value: "default", label: "Default window" },
+  { value: "0", label: "Off (ask)" },
+  { value: "15", label: "15m window" },
+  { value: "60", label: "1h window" },
+  { value: "240", label: "4h window" },
+  { value: "1440", label: "24h window" },
+];
+
+function RecoveryWindowPicker({ task }: { task: AgentTask }) {
+  const tx = useTx();
+  const value = task.recoveryWindowMins == null ? "default" : String(task.recoveryWindowMins);
+  return (
+    <Select
+      variant="chip"
+      aria-label={tx("Session recovery window")}
+      title="Auto-retry window on network drop"
+      value={value}
+      options={SESSION_WINDOW_OPTIONS}
+      onChange={(next) => {
+        const mins = next === "default" ? null : Number(next);
+        void setTaskRecoveryWindow(task.id, mins).catch((e: unknown) =>
+          notifications().notify({
+            level: "error",
+            title: tx("Couldn't change the setting"),
+            body: String(e),
+          }),
+        );
+      }}
+    />
+  );
+}
+
+function InterruptedBanner({ task }: { task: AgentTask }) {
+  const tx = useTx();
+  const [resuming, setResuming] = useState(false);
+  const intr = task.interrupted!;
+  return (
+    <div className={styles.banner} role="status">
+      <Icon name="pause" size={14} className={styles.bannerIcon} />
+      <span className={styles.bannerText}>
+        {tx(interruptionBannerText(intr.reason, intr.wasWaitingForInput))}{" "}
+        <span className={styles.bannerMeta}>{age(intr.atMs ?? 0)}</span>
+      </span>
+      <div className={styles.bannerActions}>
+        <RecoveryWindowPicker task={task} />
+        <Button
+          size="small"
+          variant="primary"
+          icon="resume"
+          disabled={resuming}
+          onClick={() => {
+            setResuming(true);
+            void resumeTask(task.id)
+              .catch((e: unknown) =>
+                notifications().notify({
+                  level: "error",
+                  title: tx("Couldn't resume agent tasks"),
+                  body: String(e),
+                }),
+              )
+              .finally(() => setResuming(false));
+          }}
+        >
+          <T>Resume</T>
+        </Button>
+        <IconButton
+          icon="close"
+          size="small"
+          title="Dismiss"
+          onClick={() => void dismissInterruptedTask(task.id).catch(() => {})}
+        />
+      </div>
+    </div>
+  );
+}
+
+function WaitingForNetworkBanner({ task }: { task: AgentTask }) {
+  const tx = useTx();
+  const now = useNow(1000);
+  const retry = task.retry!;
+  const { wait } = retryParts(retry, now);
+  const remaining = formatDuration(Math.max(0, (retry.deadlineMs ?? now) - now));
+  return (
+    <div className={styles.banner} role="status">
+      <Icon name="clock" size={14} className={styles.bannerIcon} />
+      <span className={styles.bannerText} title={retry.error ?? undefined}>
+        {wait > 0
+          ? tx`Connection lost — probing in ${wait}s (auto-retry window: ${remaining})`
+          : tx`Connection lost — checking connectivity (auto-retry window: ${remaining})`}
+      </span>
+      <div className={styles.bannerActions}>
+        <RecoveryWindowPicker task={task} />
+        <Button
+          size="small"
+          variant="primary"
+          icon="resume"
+          onClick={() =>
+            void resumeTask(task.id).catch((e: unknown) =>
+              notifications().notify({
+                level: "error",
+                title: tx("Couldn't resume agent tasks"),
+                body: String(e),
+              }),
+            )
+          }
+        >
+          <T>Resume Now</T>
+        </Button>
+        <Button size="small" icon="stop" onClick={() => void stopTask(task.id).catch(() => {})}>
+          <T>Stop</T>
+        </Button>
+      </div>
+    </div>
+  );
+}
 
 /**
  * What needs the user or tells where the agent is, above the composer: an approval it
@@ -70,6 +193,7 @@ function Tray({ task, entries, children }: { task: AgentTask; entries: AgentEntr
         <div className={styles.trayPlan}>
           {plan.items.map((item, i) => (
             <div
+              // oxlint-disable-next-line react/no-array-index-key -- plan items can repeat; position is the identity
               key={i}
               className={clsx(
                 styles.planItem,
@@ -141,8 +265,7 @@ export function SessionComposer({
   head,
   changes,
   commits,
-  changesOpen,
-  onToggleChanges,
+  onOpenChanges,
   onOpenSubagent,
 }: {
   task: AgentTask;
@@ -152,8 +275,7 @@ export function SessionComposer({
   head: string | null;
   changes: AgentChange[] | null;
   commits: readonly AgentCommit[];
-  changesOpen: boolean;
-  onToggleChanges: () => void;
+  onOpenChanges: () => void;
   onOpenSubagent: (id: string) => void;
 }) {
   const { sendWith, whileRunning } = useAgentSettings();
@@ -204,9 +326,9 @@ export function SessionComposer({
   const agentCommands = useAgentCommands(task.provider, task.id, task.commands);
   const busy = isBusy(task.status);
   const shellRunning = useAgents((s) => s.shellRunning.has(task.id));
-  // ↑ recalls this conversation's messages, newest first.
+  // ↑ recalls this conversation's messages, newest first (excluding synthetic recovery turns).
   const history = useMemo(
-    () => (entries ?? []).flatMap((e) => (e.type === "user" && e.text ? [e.text] : [])).reverse(),
+    () => (entries ?? []).flatMap((e) => (e.type === "user" && !e.recovery && e.text ? [e.text] : [])).reverse(),
     [entries],
   );
   // Only a running turn of an agent that takes messages mid-turn can be steered: otherwise
@@ -272,6 +394,8 @@ export function SessionComposer({
           />
         </div>
       )}
+      {isInterrupted(task) && <InterruptedBanner task={task} />}
+      {isWaitingForNetwork(task) && <WaitingForNetworkBanner task={task} />}
       <Tray task={task} entries={entries}>
         <WorkingSubagents entries={entries} onOpen={onOpenSubagent} />
         <BackgroundTasks task={task} />
@@ -376,12 +500,10 @@ export function SessionComposer({
       />
       <SessionStatus
         task={task}
-        entries={entries}
         head={head}
         changes={changes}
         commits={commits}
-        changesOpen={changesOpen}
-        onToggleChanges={onToggleChanges}
+        onOpenChanges={onOpenChanges}
         effortAnnouncement={effortAnnouncement}
       />
     </div>
@@ -429,25 +551,39 @@ function BackgroundTasks({ task }: { task: AgentTask }) {
 }
 
 function Queue({ task }: { task: AgentTask }) {
-  const fail = (e: unknown) =>
-    notifications().notify({
-      level: "error",
-      title: "Couldn't update the queue",
-      body: String(e),
-    });
   return (
     <div className={styles.queue} aria-label={tx("Queued messages")}>
       {task.queue.map((q) => (
-        <div key={q.id} className={styles.queued}>
-          <Icon name="pause" size={12} className={styles.muted} />
-          <span className={styles.queuedText} title={q.prompt.text}>
-            {q.prompt.text || <T>Image</T>}
-          </span>
-          <IconButton icon="arrow-up" title="Send now" onClick={() => void sendQueuedNow(task.id, q.id).catch(fail)} />
-          <IconButton icon="edit" title="Edit" onClick={() => void editQueued(task.id, q.id).catch(fail)} />
-          <IconButton icon="close" title="Remove" onClick={() => void removeQueued(task.id, q.id).catch(fail)} />
-        </div>
+        <QueueRow key={q.id} task={task.id} item={q} />
       ))}
+    </div>
+  );
+}
+
+function QueueRow({ task, item }: { task: string; item: AgentQueued }) {
+  const [pending, setPending] = useState(false);
+  async function run(action: (task: string, queued: string) => Promise<unknown>) {
+    if (pending) return;
+    setPending(true);
+    try {
+      await action(task, item.id);
+    } catch (e) {
+      // The backend already published the current queue when it found the item gone.
+      if (!isErrorKind(e, "outOfSync"))
+        notifications().notify({ level: "error", title: "Couldn't update the queue", body: String(e) });
+    } finally {
+      setPending(false);
+    }
+  }
+  return (
+    <div className={styles.queued}>
+      <Icon name="pause" size={12} className={styles.muted} />
+      <span className={styles.queuedText} title={item.prompt.text}>
+        {item.prompt.text || <T>Image</T>}
+      </span>
+      <IconButton icon="arrow-up" title="Send now" disabled={pending} onClick={() => void run(sendQueuedNow)} />
+      <IconButton icon="edit" title="Edit" disabled={pending} onClick={() => void run(editQueued)} />
+      <IconButton icon="close" title="Remove" disabled={pending} onClick={() => void run(removeQueued)} />
     </div>
   );
 }

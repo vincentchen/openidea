@@ -31,6 +31,36 @@ pub(crate) fn status(r: &Repo) -> IdeResult<Vec<FileStatus>> {
     Ok(collect(r, &ignored, map, conflicts))
 }
 
+/// Git-ignored working-tree entries, with ignored directories reported as one entry each.
+pub(crate) fn ignored_files(r: &Repo) -> IdeResult<Vec<FileStatus>> {
+    let ignored = r.ignored.read().unwrap_or_else(|p| p.into_inner()).clone();
+    let overrides = crate::cli::filter_overrides(r.root(), &ide_core::CancellationToken::new())?;
+    let mut args: Vec<&str> = overrides.iter().map(String::as_str).collect();
+    args.extend([
+        "status",
+        "--porcelain=v2",
+        "-z",
+        "--untracked-files=normal",
+        "--ignored=matching",
+        "--no-renames",
+        "--ignore-submodules=all",
+    ]);
+    let output = crate::cli::run_env(r.root(), &args, None, &read_only())?;
+    Ok(output
+        .stdout
+        .split(|b| *b == 0)
+        .filter_map(|record| std::str::from_utf8(record.strip_prefix(b"! ")?).ok())
+        .filter(|rel| !rel.is_empty() && !ignored.is_ignored_path(rel))
+        .map(|rel| FileStatus {
+            path: r.abs_path(rel).into(),
+            rel_path: rel.into(),
+            staged: None,
+            unstaged: Some(ChangeKind::Ignored),
+            renamed_from: None,
+        })
+        .collect())
+}
+
 /// Status of `paths` only (repository-relative, `/`-separated): the dirty-scope refresh.
 ///
 /// A watcher batch touches a few files, and the full status walks the whole tree; git's own
@@ -127,8 +157,32 @@ impl DiskSpelling {
 
 type Entries = (BTreeMap<String, Entry>, HashSet<String>);
 
+/// Stat checks for a work tree on a network share: mtime and size only.
+///
+/// A share's index is usually written by git on the server too, whose inode, owner and change
+/// time never match what Windows reports for the same file (inode 0, creation time). Every
+/// tracked file would then fail the stat check and be read in full to compare its content,
+/// over the network, on each status; and the index written back would fail the same way for
+/// git on the server.
+const NETWORK_STAT_CONFIG: [(&str, &str); 2] = [("core.checkStat", "minimal"), ("core.trustCTime", "false")];
+
+fn on_network(r: &Repo) -> bool {
+    ide_core::network_path::is_network_path(r.root())
+}
+
 fn gix_status(r: &Repo, ignored: &IgnoredNames) -> IdeResult<Entries> {
-    let repo = r.gix()?;
+    let mut repo = r.gix()?;
+    if on_network(r) {
+        use gix::config::tree::{Core, Key};
+        let mut config = repo.config_snapshot_mut();
+        let keys: [&'static dyn Key; 2] = [&Core::CHECK_STAT, &Core::TRUST_C_TIME];
+        for (key, (_, value)) in keys.into_iter().zip(NETWORK_STAT_CONFIG) {
+            if let Err(e) = config.set_value(key, value) {
+                tracing::debug!("{}: {e}", key.logical_name());
+            }
+        }
+        config.commit().map_err(gx)?;
+    }
     let mut map: BTreeMap<String, Entry> = BTreeMap::new();
     let mut conflicts: HashSet<String> = HashSet::new();
 
@@ -210,9 +264,11 @@ fn gix_status(r: &Repo, ignored: &IgnoredNames) -> IdeResult<Entries> {
             }
         }
     }
+    // Gitoxide's index writer omits resolve-undo data. Keep those saved conflicts.
     // Serialize write-back and identity capture with watcher queries.
     if let Some(mut outcome) = iter.into_outcome()
         && outcome.has_changes()
+        && outcome.worktree_index.resolve_undo().is_none()
     {
         let mut writes = crate::index_writes::lock();
         // Another process rewrote the index while this status run was reading it
@@ -241,12 +297,22 @@ fn read_only() -> [(&'static str, &'static std::ffi::OsStr); 1] {
     [("GIT_OPTIONAL_LOCKS", std::ffi::OsStr::new("0"))]
 }
 
+/// `-c` options for [`NETWORK_STAT_CONFIG`] when the work tree is on a network share.
+fn network_args(r: &Repo) -> Vec<String> {
+    if !on_network(r) {
+        return Vec::new();
+    }
+    NETWORK_STAT_CONFIG.iter().flat_map(|(key, value)| ["-c".to_owned(), format!("{key}={value}")]).collect()
+}
+
 /// `git status --porcelain=v2`: what git lists, unreadable directories skipped.
 /// In Restricted Mode git compares content without the repository's clean/process
 /// filters and doesn't ask submodules for their own status (which runs their config).
 fn cli_status(r: &Repo, ignored: &IgnoredNames) -> IdeResult<Entries> {
     let overrides = crate::cli::filter_overrides(r.root(), &ide_core::CancellationToken::new())?;
     let mut args: Vec<&str> = overrides.iter().map(String::as_str).collect();
+    let network = network_args(r);
+    args.extend(network.iter().map(String::as_str));
     args.extend(["status", "--porcelain=v2", "-z", "--untracked-files=all"]);
     if !crate::execution_allowed() {
         args.push("--ignore-submodules=dirty");
@@ -260,6 +326,8 @@ fn cli_status(r: &Repo, ignored: &IgnoredNames) -> IdeResult<Entries> {
 fn cli_status_paths(r: &Repo, ignored: &IgnoredNames, paths: &[String]) -> IdeResult<Entries> {
     let overrides = crate::cli::filter_overrides(r.root(), &ide_core::CancellationToken::new())?;
     let mut args: Vec<&str> = overrides.iter().map(String::as_str).collect();
+    let network = network_args(r);
+    args.extend(network.iter().map(String::as_str));
     args.extend(["--literal-pathspecs", "status", "--porcelain=v2", "-z", "--untracked-files=all"]);
     if !crate::execution_allowed() {
         args.push("--ignore-submodules=dirty");
@@ -549,6 +617,62 @@ mod tests {
         // Control: a trusted run does use the filter, so the fixture is live.
         let _scope = crate::ExecutionScope::enter(true);
         cli_status(&repo, &IgnoredNames::default()).unwrap();
+        assert!(marker.exists(), "control: git status did not run the filter");
+    }
+
+    fn committed_repo(dir: &Path) {
+        git(dir, &["init", "-q"]);
+        git(dir, &["config", "user.name", "Test User"]);
+        git(dir, &["config", "user.email", "test@example.com"]);
+        git(dir, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.join("a.txt"), "same\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "same\n").unwrap();
+        commit_all(dir, "base");
+    }
+
+    /// The dirty-scope refresh in Restricted Mode reads the named paths only: it used to answer
+    /// with the full status, which walks the whole tree for one saved file.
+    #[test]
+    fn restricted_status_paths_reads_only_the_named_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        committed_repo(dir);
+        std::fs::write(dir.join("a.txt"), "changed\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "changed\n").unwrap();
+
+        let repo = Repo::discover(dir).unwrap().expect("repository found");
+        let one = repo.status_paths(&[repo.root().join("a.txt")]).unwrap();
+        assert_eq!(one.iter().map(|s| s.rel_path.as_str()).collect::<Vec<_>>(), ["a.txt"]);
+        assert_eq!(repo.status().unwrap().len(), 2, "the full status still lists both");
+    }
+
+    /// The scoped read is `git status`, which applies the repository's clean filters to compare
+    /// content: Restricted Mode must empty them there as it does for the full read.
+    #[cfg(unix)]
+    #[test]
+    fn restricted_status_paths_does_not_run_repository_filters() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        committed_repo(dir);
+        let marker = dir.join(".git/executed");
+        let script = dir.join(".git/marker.sh");
+        std::fs::write(&script, format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git(dir, &["config", "filter.marker.clean", script.to_str().unwrap()]);
+        std::fs::write(dir.join(".gitattributes"), "*.txt filter=marker\n").unwrap();
+        // Same size, new mtime: git has to read (and clean) the file to tell whether it changed.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::fs::write(dir.join("a.txt"), "diff\n").unwrap();
+
+        let repo = Repo::discover(dir).unwrap().expect("repository found");
+        let paths = [repo.root().join("a.txt")];
+        let listed = repo.status_paths(&paths).unwrap();
+        assert_eq!(listed.len(), 1, "the change is still listed");
+        assert!(!marker.exists(), "Restricted Mode ran the repository's clean filter");
+        // Control: a trusted run does use the filter, so the fixture is live.
+        repo.set_execution_allowed(true);
+        repo.status_paths(&paths).unwrap();
         assert!(marker.exists(), "control: git status did not run the filter");
     }
 }

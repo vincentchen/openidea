@@ -4,6 +4,7 @@
  * merge UI), rename and delete.
  */
 import { writeClipboardText } from "@/platform/clipboard";
+import { choosePaths } from "@/platform/choosePath";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import clsx from "clsx";
 import { create } from "zustand";
@@ -17,7 +18,8 @@ import type {
 } from "@/bindings";
 import { setContext } from "@/platform/context";
 import { shortcutLabel } from "@/platform/keymap";
-import { openDiff, openVcsDiff, withChain, type DiffData } from "./diffInput";
+import { openDiff, openVcsDiff, withChain, workingDiffData, type DiffData } from "./diffInput";
+import { useDiffSource } from "./diffSource";
 import { showCreatePatchForShelf } from "./patches";
 import { executeAction } from "@/platform/actions";
 import { call, commands } from "@/platform/ipc";
@@ -151,8 +153,8 @@ export async function shelveSilently(paths?: readonly string[]) {
 
 async function shelveFiles(name: string, paths: string[]): Promise<ShelvedChangeList | undefined> {
   const entry = await runOp(tx`Shelve changes “${name}”`, () => call(commands.vcsShelve(name, paths)));
-  if (!entry) return undefined;
   void loadShelves().catch(() => undefined);
+  if (!entry) return undefined;
   notifications().notify({
     group: "vcs",
     level: "info",
@@ -173,7 +175,9 @@ function filesBelow<F>(node: FileTreeNode<F>, out: F[] = []): F[] {
 /**
  * A checkable tree of changed files under the repository's node, grouped by directory (Shelve,
  * Unshelve, Create Patch), as IDEA's changes tree: a directory's box checks or clears every file
- * below it and shows a dash when only some are included.
+ * below it and shows a dash when only some are included. With `diffOf`, double-click, Enter and
+ * Show Diff open a file's diff (the tree's files as the chain) and Space toggles the selected rows,
+ * as in IDEA's changes browsers.
  */
 function ChangeChecklist<F>({
   files,
@@ -186,6 +190,7 @@ function ChangeChecklist<F>({
   onChange,
   label,
   className,
+  diffOf,
 }: {
   files: readonly F[];
   keyOf: (f: F) => string;
@@ -198,13 +203,54 @@ function ChangeChecklist<F>({
   onChange: (next: Set<string>) => void;
   label: string;
   className?: string;
+  diffOf?: (file: F) => DiffData;
 }) {
   const tree: FileTreeNode<F>[] = [
     { key: "r:", name: rootName, file: null, children: buildFileTree(files, relPath), count: files.length },
   ];
   const [expanded, setExpanded] = useState<ReadonlySet<string> | null>(null);
-  const toggle = (node: FileTreeNode<F>) => {
-    const below = filesBelow(node);
+  const [rows, setRows] = useState<ReadonlySet<string>>(new Set());
+  const content = useRef<HTMLDivElement>(null);
+  const showDiff =
+    diffOf &&
+    ((file: F) => {
+      const chain = filesBelow(tree[0]!);
+      const items = chain.map(diffOf);
+      void import("./diffDialog").then(({ openDiffDialog }) => {
+        if (content.current?.isConnected) openDiffDialog(withChain(items, chain.indexOf(file)));
+      });
+    });
+  const selectedNodes = () => {
+    const out: FileTreeNode<F>[] = [];
+    const walk = (list: readonly FileTreeNode<F>[]) => {
+      for (const n of list) {
+        if (rows.has(n.key)) out.push(n);
+        walk(n.children);
+      }
+    };
+    walk(tree);
+    return out;
+  };
+  const lead = () => [...selectedNodes(), tree[0]!].flatMap((n) => filesBelow(n))[0];
+  useDiffSource(
+    content,
+    diffOf
+      ? {
+          diff: () => {
+            const file = lead();
+            if (!file) return null;
+            const chain = filesBelow(tree[0]!);
+            return withChain(chain.map(diffOf), chain.indexOf(file));
+          },
+          show: () => {
+            const file = lead();
+            if (file) showDiff?.(file);
+          },
+        }
+      : null,
+  );
+  const toggle = (...nodes: FileTreeNode<F>[]) => {
+    const below = nodes.flatMap((n) => filesBelow(n));
     const include = !below.every((f) => selected.has(keyOf(f)));
     const next = new Set(selected);
     for (const f of below) {
@@ -214,7 +260,18 @@ function ChangeChecklist<F>({
     onChange(next);
   };
   return (
-    <div className={clsx(styles.fileTree, className)}>
+    <div
+      ref={content}
+      className={clsx(styles.fileTree, className)}
+      onKeyDownCapture={(e) => {
+        if (!showDiff || e.key !== " " || e.metaKey || e.ctrlKey || e.altKey) return;
+        const nodes = selectedNodes();
+        if (!nodes.length) return;
+        e.preventDefault();
+        e.stopPropagation();
+        toggle(...nodes);
+      }}
+    >
       <Tree<FileTreeNode<F>>
         roots={tree}
         getKey={(n) => n.key}
@@ -223,7 +280,13 @@ function ChangeChecklist<F>({
         isExpandable={(n) => !n.file}
         expanded={expanded ?? new Set(dirKeys(tree))}
         onExpandedChange={setExpanded}
-        onActivate={toggle}
+        selected={rows}
+        onSelectionChange={setRows}
+        onActivate={(n, e) => {
+          if (!showDiff) toggle(n);
+          // A double-click on the box only toggles it, through its own clicks.
+          else if (n.file && !(e.target instanceof Element && e.target.closest("label"))) showDiff(n.file);
+        }}
         aria-label={label}
         className={styles.fileTreeView}
         renderNode={(n) => {
@@ -259,12 +322,15 @@ export function FileChecklist({
   onChange,
   label,
   className,
+  diffSide,
 }: {
   files: readonly FileStatus[];
   selected: ReadonlySet<string>;
   onChange: (next: Set<string>) => void;
   label: string;
   className?: string;
+  /** The side a file's diff shows: Rollback Unstaged Changes compares the index with the working copy. */
+  diffSide?: "unstaged";
 }) {
   const root = useVcs((s) => s.root) ?? "";
   return (
@@ -278,6 +344,7 @@ export function FileChecklist({
       onChange={onChange}
       label={label}
       className={className}
+      diffOf={(f) => workingDiffData(f.path, undefined, diffSide, f)}
     />
   );
 }
@@ -332,17 +399,25 @@ function ShelveDialog({
 }
 
 /** Opens the merge UI for conflicts an apply left, or reports success. */
-export async function reportApply(outcome: ApplyOutcome, what: string) {
+export async function reportApply(
+  outcome: ApplyOutcome,
+  what: string,
+  repositories?: string[],
+  afterRefresh?: () => Promise<void>,
+) {
   await refreshNow();
-  if (outcome.conflicts.length || conflictedFiles().length) {
+  await afterRefresh?.();
+  if (outcome.conflicts.length || (!repositories && conflictedFiles().length)) {
+    const resolve = () =>
+      repositories ? executeAction("vcs.resolveConflicts", { repositories }) : executeAction("vcs.resolveConflicts");
     notifications().notify({
       group: "vcs",
       level: "warning",
       title: `${what}: ${outcome.conflicts.length} file${outcome.conflicts.length === 1 ? "" : "s"} with conflicts`,
       body: outcome.conflicts.slice(0, 3).join(", "),
-      actions: [{ label: "Resolve…", run: () => void executeAction("vcs.resolveConflicts") }],
+      actions: [{ label: "Resolve…", run: () => void resolve() }],
     });
-    void executeAction("vcs.resolveConflicts");
+    void resolve();
     return;
   }
   const n = outcome.applied.length;
@@ -358,6 +433,7 @@ async function unshelveFiles(entry: ShelvedChangeList, paths: readonly string[],
   if (paths.length === entry.files.length) return call(commands.vcsUnshelve(entry.id, remove, null));
   const outcome: ApplyOutcome = { applied: [], conflicts: [] };
   for (const path of paths) {
+    // oxlint-disable-next-line no-await-in-loop -- results accumulate in path order and each unshelve mutates the same shelf and worktree
     const one = await call(commands.vcsUnshelve(entry.id, remove, path));
     outcome.applied.push(...one.applied);
     outcome.conflicts.push(...one.conflicts);
@@ -370,12 +446,12 @@ async function applyShelf(entry: ShelvedChangeList, paths: readonly string[], re
   const outcome = await runOp(tx`Unshelve “${entry.name}”`, () => unshelveFiles(entry, paths, remove), {
     refresh: false,
   });
-  if (!outcome) return;
   await refreshNow();
-  const repo = shelfRepository(entry);
-  const rels = [...outcome.applied, ...outcome.conflicts].map((p) => relOf(repositoryPath(repo, p)));
-  updateChangelists((s) => moveFiles(s, rels, target));
   void loadShelves().catch(() => undefined);
+  if (!outcome) return;
+  const base = shelfPathBase(entry);
+  const rels = [...outcome.applied, ...outcome.conflicts].map((p) => relOf(repositoryPath(base, p)));
+  updateChangelists((s) => moveFiles(s, rels, target));
   await reportApply(outcome, `Unshelved “${entry.name}”`);
 }
 
@@ -396,7 +472,7 @@ function UnshelveDialog({ entry, path, onClose }: { entry: ShelvedChangeList; pa
   const lists = useChangelists((s) => s.state);
   const [target, setTarget] = useState(lists.active);
   const [remove, setRemove] = useState(() => workflowSettings().vcs.shelf.removeApplied);
-  const repo = shelfRepository(entry);
+  const base = shelfPathBase(entry);
   const files = useMemo<ChangedFile[]>(() => {
     if (path === undefined) return entry.files;
     const own = entry.files.filter((f) => f.path === path);
@@ -404,7 +480,7 @@ function UnshelveDialog({ entry, path, onClose }: { entry: ShelvedChangeList; pa
   }, [entry, path]);
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set(files.map((f) => f.path)));
   const projectRoot = useVcs((s) => s.root);
-  const root = repo ?? projectRoot ?? "";
+  const root = base ?? projectRoot ?? "";
   const run = async () => {
     const chosen = files.filter((f) => selected.has(f.path)).map((f) => f.path);
     if (!chosen.length) return;
@@ -482,7 +558,7 @@ export async function renameShelf(entry: ShelvedChangeList) {
 
 export async function copyShelfPatch(entry: ShelvedChangeList, path?: string) {
   try {
-    await writeClipboardText(await call(commands.vcsShelfPatch(entry.id, path ?? null)));
+    await writeClipboardText(await call(commands.vcsShelfPatch(entry.id, path ?? null, null)));
     notifications().notify({ group: "vcs", level: "info", title: "Patch copied to the clipboard" });
   } catch (e) {
     logConsole("err", errorMessage(e));
@@ -516,14 +592,14 @@ export function shelfTarget(arg?: unknown): { entry: ShelvedChangeList; path?: s
 }
 
 /** Legacy shelves were created in the primary repository, regardless of the selected one. */
-function shelfRepository(entry?: ShelvedChangeList): string | null {
+function shelfPathBase(entry?: ShelvedChangeList): string | null {
   const state = useVcs.getState();
   return entry?.repo ?? state.roots[0] ?? state.root;
 }
 
 export function shelfDiffs(target: ShelfTarget, local = false): DiffData[] {
   const state = useShelf.getState();
-  const root = shelfRepository(state.shelves.find((entry) => entry.id === target.id));
+  const root = shelfPathBase(state.shelves.find((entry) => entry.id === target.id));
   if (!root) return [];
   return (state.diffs[target.id] ?? [])
     .filter((f) => (!target.path || f.path === target.path) && f.before !== null && f.after !== null)
@@ -541,13 +617,14 @@ export function shelfDiffs(target: ShelfTarget, local = false): DiffData[] {
     }));
 }
 
-export async function showShelfDiff(arg?: unknown, local = false, newTab = false) {
+/** The shelved diff of `arg` (the shelf's selection when omitted), its files as the chain. */
+async function shelfDiffData(arg?: unknown, local = false): Promise<DiffData | null> {
   const target = shelfTarget(arg);
-  if (!target) return;
+  if (!target) return null;
   if (!useShelf.getState().diffs[target.entry.id]) {
     const root = useVcs.getState().root;
     const files = await call(commands.vcsShelfDiff(target.entry.id));
-    if (useVcs.getState().root !== root) return;
+    if (useVcs.getState().root !== root) return null;
     useShelf.setState((s) => ({ diffs: { ...s.diffs, [target.entry.id]: files } }));
   }
   let items = shelfDiffs({ id: target.entry.id, path: target.path }, local);
@@ -564,21 +641,23 @@ export async function showShelfDiff(arg?: unknown, local = false, newTab = false
     );
     items = items.filter((_, i) => supported[i]);
   }
-  if (!items.length) return;
+  return items.length ? withChain(items, 0) : null;
+}
+
+export async function showShelfDiff(arg?: unknown, local = false, newTab = false) {
+  const data = await shelfDiffData(arg, local);
+  if (!data) return;
   // "Show Diff in a New Tab" asks for an editor tab whatever the commit interface.
-  if (newTab) await openDiff(withChain(items, 0), { preview: false });
-  else await openVcsDiff(withChain(items, 0), { preview: true });
+  if (newTab) await openDiff(data, { preview: false });
+  else await openVcsDiff(data, { preview: true });
 }
 
 export async function importShelfPatches(paths?: string[]) {
   const repo = currentRepo();
   const picked =
-    paths ??
-    (await import("@/platform/dialog").then(({ open }) =>
-      open({ multiple: true, directory: false, filters: [{ name: "Patch", extensions: ["patch", "diff"] }] }),
-    ));
-  if (!picked) return;
-  for (const path of typeof picked === "string" ? [picked] : picked) {
+    paths ?? (await choosePaths({ directory: false, filters: [{ name: "Patch", extensions: ["patch", "diff"] }] }));
+  for (const path of picked) {
+    // oxlint-disable-next-line no-await-in-loop -- each patch is its own operation with shared progress and notification state
     await runOp(
       tx("Import patches"),
       async () => call(commands.vcsShelfImport(repo, baseName(path), await call(commands.fsReadText(path)))),
@@ -725,6 +804,7 @@ export function ShelfPanel() {
     void loadShelves().catch(() => undefined);
     return () => setContext("shelfFocus", false);
   }, [root]);
+  useDiffSource(panelRef, { diff: () => shelfDiffData(), show: () => showShelfDiff() });
   const selectedId = selectedShelf?.split("\u0000", 1)[0];
   const entry = shelves.find((s) => s.id === selectedId);
   const patches = useMemo<ShelfNode[]>(() => shelves.map((s) => ({ key: s.id, entry: s })), [shelves]);

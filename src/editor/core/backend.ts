@@ -49,6 +49,8 @@ export interface DocBackend {
   openUntitled(name: string | null): Promise<DocumentInfo>;
   /** Save As for an untitled buffer: writes it to `path` and re-keys the document. */
   saveAs(doc: DocId, path: string): Promise<DocumentInfo>;
+  /** Copies a real file's current buffer to `path`; `false` when it already names the source. */
+  copyAs(doc: DocId, path: string): Promise<boolean>;
   close(doc: DocId): Promise<void>;
   edit(doc: DocId, baseVersion: number, changes: TextChange[]): Promise<number>;
   save(doc: DocId): Promise<void>;
@@ -60,6 +62,8 @@ export interface DocBackend {
   setLineEnding(doc: DocId, lineEnding: LineEnding): Promise<void>;
   /** "Reload with Encoding" (`reload`) or "Convert to Encoding"; resolves to the new encoding and BOM state. */
   setEncoding(doc: DocId, encoding: string, reload: boolean): Promise<DocumentEncoding>;
+  /** Keeps the encoding the user chose for a project file in the project's settings, for the next time it opens. */
+  rememberEncoding?(doc: DocId): Promise<void>;
   /** Adds or removes the BOM on a UTF-8 document; the change is written on save. */
   setBom(doc: DocId, hasBom: boolean): Promise<DocumentEncoding>;
   outline(doc: DocId): Promise<OutlineItem[]>;
@@ -98,6 +102,7 @@ export const ipcBackend: DocBackend = {
   openVirtual: (uri) => call(commands.docOpenVirtual(uri)),
   openUntitled: (name) => call(commands.docOpenUntitled(name)),
   saveAs: (doc, path) => call(commands.docSaveAs(doc, path)),
+  copyAs: (doc, path) => call(commands.docCopyAs(doc, path)),
   close: async (doc) => void (await call(commands.docClose(doc))),
   edit: (doc, baseVersion, changes) => call(commands.docEdit(doc, baseVersion, { changes })),
   save: async (doc) => void (await call(commands.docSave(doc))),
@@ -106,6 +111,7 @@ export const ipcBackend: DocBackend = {
   snapshot: (doc) => call(commands.docSnapshot(doc)),
   setLineEnding: async (doc, le) => void (await call(commands.docSetLineEnding(doc, le))),
   setEncoding: (doc, encoding, reload) => call(commands.docSetEncoding(doc, encoding, reload)),
+  rememberEncoding: async (doc) => void (await call(commands.docRememberEncoding(doc))),
   setBom: (doc, hasBom) => call(commands.docSetBom(doc, hasBom)),
   outline: (doc) => call(commands.docOutline(doc)),
   folding: (doc) => call(commands.docFolding(doc)),
@@ -309,6 +315,15 @@ const MEM_LANGUAGES: LanguageInfo[] = [
     uiMode: "Batch",
     lineComment: "@REM",
     blockComment: null,
+    indent: { tabSize: 4, insertSpaces: true },
+  },
+  {
+    id: "sql",
+    name: "SQL",
+    extensions: ["sql", "ddl", "dml", "psql", "pgsql", "mysql"],
+    uiMode: "SQL",
+    lineComment: "--",
+    blockComment: ["/*", "*/"],
     indent: { tabSize: 4, insertSpaces: true },
   },
   ...["xml", "html", "vue", "css"].map((id): LanguageInfo => ({
@@ -575,6 +590,16 @@ export function createMemoryBackend(files: Record<string, string> = {}): MemoryB
       d.language = EXT_LANG[path.slice(path.lastIndexOf(".") + 1).toLowerCase()] ?? "plaintext";
       setDirty(d, before);
       return info(d);
+    },
+    async copyAs(doc, path) {
+      const d = get(doc);
+      if (d.uri)
+        throw new IpcError({ kind: "invalidInput", message: "only a file document can be copied to a new path" });
+      if (byPath.get(path) === doc) return false;
+      if (byPath.has(path)) throw new IpcError({ kind: "invalidInput", message: `${path} is already open` });
+      store.set(path, d.text);
+      savedBoms.set(path, d.hasBom);
+      return true;
     },
     edit(doc, baseVersion, changes) {
       return delay(() => {

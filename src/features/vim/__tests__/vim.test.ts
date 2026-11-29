@@ -21,7 +21,10 @@ import { updateVimSettings, useVimSettings, VIM_SETTINGS_KEY } from "../settings
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 const until = async (cond: () => boolean) => {
-  for (let i = 0; i < 50 && !cond(); i++) await tick();
+  for (let i = 0; i < 50 && !cond(); i++) {
+    // oxlint-disable-next-line no-await-in-loop -- polls one tick at a time until the condition holds
+    await tick();
+  }
   expect(cond()).toBe(true);
 };
 
@@ -421,10 +424,12 @@ describe("Vim engine", () => {
       for (const beforeCleanup of [false, true]) {
         const view = makeView();
         composeKorean(view);
+        // oxlint-disable-next-line no-await-in-loop -- the tick must finish before dispatching this case's keydown
         if (!beforeCleanup) await tick();
         view.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: "j", bubbles: true }));
         expect(view.state.selection.main.head).toBe(0);
         typeText(view, "j");
+        // oxlint-disable-next-line no-await-in-loop -- assertions depend on this tick before the next case starts
         await tick();
         expect(view.state.doc.toString()).toBe("one two\nthree");
         expect(view.state.selection.main.head).toBe(8);
@@ -513,7 +518,7 @@ describe("Vim engine", () => {
     view.destroy();
   });
 
-  it("publishes the mode and lets the editor's Escape bindings (popups) go first", () => {
+  it("publishes the mode and leaves Insert mode on the Escape that closes a popup", () => {
     let popupOpen = true;
     const closePopup = Prec.highest(
       keymap.of([{ key: "Escape", run: () => (popupOpen ? !(popupOpen = false) : false) }]),
@@ -539,14 +544,38 @@ describe("Vim engine", () => {
       );
     escape();
     expect(popupOpen).toBe(false);
-    expect(cm.state.vim?.insertMode).toBe(true);
-    escape();
     expect(cm.state.vim?.insertMode).toBe(false);
     Vim.handleKey(cm as never, "v", "user");
     expect(useVimMode.getState().mode).toBe("visual");
     expect(getContext()["vim.mode"]).toBe("visual");
     expect(modes).toEqual(expect.arrayContaining(["insert", "normal", "visual"]));
     offModes();
+    view.destroy();
+  });
+
+  it("runs the editor's Escape bindings once when Insert mode ends", () => {
+    let runs = 0;
+    const countEscape = Prec.lowest(
+      keymap.of([
+        {
+          key: "Escape",
+          run: () => {
+            runs++;
+            return false;
+          },
+        },
+      ]),
+    );
+    const view = makeView([vimExtension(), countEscape]);
+    view.focus();
+    const cm = getCM(view)!;
+    Vim.handleKey(cm as never, "i", "user");
+    view.contentDOM.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }),
+    );
+    // Vim prevents the default on Escape, so CodeMirror does not replay the keymap.
+    expect(cm.state.vim?.insertMode).toBe(false);
+    expect(runs).toBe(1);
     view.destroy();
   });
 });

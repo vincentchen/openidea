@@ -13,13 +13,34 @@ use std::sync::Arc;
 
 /// What a built-in MCP tool asks the project window for. `AgentRun` runs `command` (a shell
 /// line) in the Run tool window's agent tab `name`, on pipes, answered once the process
-/// started or failed to.
+/// started or failed to. `RunConfiguration` starts a run configuration (a serialized
+/// `RunConfig`, its before launch tasks already done) in the Run tool window as the user's
+/// Run would, answered the same way.
 #[derive(Clone, Debug, Serialize, Deserialize, Type)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum McpUiRequest {
-    Confirm { client: String, tool: String, subject: String, project: String, detail: Option<String> },
-    OpenFile { path: crate::IpcPath, line: Option<u32>, column: Option<u32> },
-    AgentRun { name: String, command: String, cwd: crate::IpcPath, env: BTreeMap<String, String> },
+    Confirm {
+        client: String,
+        tool: String,
+        subject: String,
+        project: String,
+        detail: Option<String>,
+    },
+    OpenFile {
+        path: crate::IpcPath,
+        line: Option<u32>,
+        column: Option<u32>,
+    },
+    AgentRun {
+        name: String,
+        command: String,
+        cwd: crate::IpcPath,
+        env: BTreeMap<String, String>,
+    },
+    RunConfiguration {
+        #[specta(type = specta_typescript::Unknown)]
+        config: serde_json::Value,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Type)]
@@ -27,6 +48,10 @@ pub enum McpUiRequest {
 pub enum IdeEvent {
     /// Project data source settings changed; reload the Database tree.
     DbSourcesChanged,
+    /// A Python run saved a matplotlib figure for the Plots tool window (a PNG file).
+    PlotAdded {
+        path: String,
+    },
     McpRequest {
         id: u32,
         request: McpUiRequest,
@@ -40,10 +65,11 @@ pub enum IdeEvent {
     McpBackgroundProjectsChanged,
     /// A window entered or left full screen, itself or as a member of a full-screen window group.
     WindowFullscreenChanged,
-    /// This remote window's connection to its host ended on its own (network loss, the host or
-    /// its server went away); the window's project is unreachable until it reconnects.
+    /// This remote window's connection ended or another window took over the session.
     RemoteConnectionLost {
         host: String,
+        #[serde(default)]
+        taken_over: bool,
     },
     ProjectTrustChanged {
         root: crate::IpcPath,
@@ -263,6 +289,20 @@ pub struct FlutterDevice {
     pub emulator: bool,
     /// The adb state keeping it from being used (`unauthorized`, `offline`, …).
     pub unavailable: Option<String>,
+    /// The [`FlutterEmulator`] it runs on: an AVD name, or `apple_ios_simulator`.
+    #[serde(default)]
+    #[specta(optional)]
+    pub emulator_id: Option<String>,
+}
+
+/// An Android emulator (AVD) or the iOS Simulator that `flutter emulators --launch` can start.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct FlutterEmulator {
+    pub id: String,
+    pub name: String,
+    /// `android` or `ios`.
+    pub platform_type: Option<String>,
 }
 
 /// See [`FlutterDeviceList`].
@@ -288,6 +328,10 @@ pub enum FlutterDaemonStatus {
 pub struct FlutterDeviceList {
     pub status: FlutterDaemonStatus,
     pub devices: Vec<FlutterDevice>,
+    /// The emulators that no listed device runs on.
+    #[serde(default)]
+    #[specta(optional)]
+    pub emulators: Vec<FlutterEmulator>,
 }
 
 /// See [`IdeEvent::Direnv`].
@@ -324,6 +368,8 @@ pub enum LspRefreshKind {
     InlayHints,
     SemanticTokens,
     CodeLens,
+    /// An import or classpath update may have changed inheritance search results.
+    Inheritance,
     /// The Dart server published a document's Flutter outline.
     FlutterOutline,
 }

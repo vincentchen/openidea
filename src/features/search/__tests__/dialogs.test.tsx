@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { registerAction } from "@/platform/actions";
 import { clearContext, getContext, setContext, type ContextKeys } from "@/platform/context";
+import { useProject } from "@/platform/project";
+import { projectKey } from "@/platform/search";
 import type { SeDeps } from "../everywhere/controller";
 
 const defaultFindFiles: SeDeps["findFiles"] = async (q) =>
@@ -168,7 +170,7 @@ describe("Search Everywhere dialog", () => {
   });
 
   it("⌥↑ / ⌥↓ browse the tab's search history and restore the draft", async () => {
-    localStorage.removeItem("openidea.search.everywhereHistory.v1");
+    localStorage.removeItem(projectKey("openidea.search.everywhereHistory.v1"));
     pushSearchHistory("all", "older");
     pushSearchHistory("all", "newer");
     pushSearchHistory("files", "other tab");
@@ -186,6 +188,21 @@ describe("Search Everywhere dialog", () => {
     key("ArrowDown");
     expect(useSearchEverywhere.getState().query).toBe("draft");
     expect(searchHistory("all")).toEqual(["newer", "older"]);
+  });
+
+  it("keeps each project's Search Everywhere history apart (#5758)", () => {
+    const before = useProject.getState().project;
+    const open = (root: string) => useProject.setState({ project: { root, name: "p", isGit: false } as never });
+    try {
+      open("/work/a");
+      pushSearchHistory("all", "FooService");
+      open("/work/b");
+      expect(searchHistory("all")).toEqual([]);
+      open("/work/a");
+      expect(searchHistory("all")).toEqual(["FooService"]);
+    } finally {
+      useProject.setState({ project: before });
+    }
   });
 
   it("⇥ cycles scopes and repeating the scope action toggles non-project items", async () => {
@@ -362,6 +379,37 @@ describe("Search Everywhere multi-selection", () => {
     expect(screen.getByRole("listbox", { name: "Results" })).toHaveAttribute("aria-multiselectable", "true");
   });
 
+  it.each(["macos", "windows", "linux"] as const)(
+    "moves with Ctrl+N / Ctrl+P like the arrows on macOS only (%s)",
+    async (os) => {
+      const previous = usePlatform.getState().os;
+      usePlatform.setState({ os });
+      try {
+        const input = await showDuplicateFiles();
+        const ctrl = (key: string) => fireEvent.keyDown(input, { key, ctrlKey: true });
+        const at = () => resultOptions().indexOf(selectedOptions()[0]!);
+        expect(at()).toBe(0);
+        ctrl("n");
+        ctrl("n");
+        expect(at()).toBe(os === "macos" ? 2 : 0);
+        if (os !== "macos") return;
+        // At the end it wraps around, as ↓ does; the query and focus stay put.
+        ctrl("n");
+        expect(at()).toBe(0);
+        ctrl("p");
+        expect(at()).toBe(2);
+        expect(input).toHaveValue("index");
+        expect(input).toHaveFocus();
+        // Cmd+N or Ctrl+Shift+N are other keys.
+        fireEvent.keyDown(input, { key: "n", ctrlKey: true, metaKey: true });
+        fireEvent.keyDown(input, { key: "N", ctrlKey: true, shiftKey: true });
+        expect(at()).toBe(2);
+      } finally {
+        usePlatform.setState({ os: previous });
+      }
+    },
+  );
+
   it("Shift-click selects a range without opening; an ordinary click opens just that file", async () => {
     await showDuplicateFiles();
     clickOption(2, { shiftKey: true });
@@ -514,6 +562,78 @@ describe("Search Everywhere multi-selection", () => {
   });
 });
 
+describe("Search Everywhere preview clicks", () => {
+  afterEach(() => act(() => useSearchEverywhere.setState({ preview: false })));
+
+  async function showFiles(preview: boolean) {
+    act(() => useSearchEverywhere.setState({ preview }));
+    return showDuplicateFiles();
+  }
+
+  it("selects a previewable row on single click without opening it", async () => {
+    await showFiles(true);
+    clickOption(1, { detail: 1 });
+    await tick();
+    expect(selectedOptions()).toEqual([resultOptions()[1]]);
+    expect(screen.getByRole("region", { name: "Preview" })).toBeInTheDocument();
+    expect(openLocation).not.toHaveBeenCalled();
+    expect(useSearchEverywhere.getState().open).toBe(true);
+  });
+
+  it("opens a previewable row on double click", async () => {
+    await showFiles(true);
+    clickOption(0, { detail: 1 });
+    expect(openLocation).not.toHaveBeenCalled();
+    clickOption(0, { detail: 2 });
+    await tick();
+    expect(openLocation).toHaveBeenCalledExactlyOnceWith("/p/one/index.ts", null, { side: false });
+    expect(useSearchEverywhere.getState().open).toBe(false);
+  });
+
+  it("opens a previewable row on single click when preview is off", async () => {
+    await showFiles(false);
+    clickOption(0, { detail: 1 });
+    await tick();
+    expect(openLocation).toHaveBeenCalledExactlyOnceWith("/p/one/index.ts", null, { side: false });
+    expect(useSearchEverywhere.getState().open).toBe(false);
+  });
+
+  it.each([
+    { shiftKey: false, side: false },
+    { shiftKey: true, side: true },
+  ])("opens the inspected result with Enter (shiftKey: $shiftKey)", async ({ shiftKey, side }) => {
+    const input = await showFiles(true);
+    clickOption(1, { detail: 1 });
+    expect(openLocation).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: "Enter", shiftKey });
+    await tick();
+    expect(openLocation).toHaveBeenCalledExactlyOnceWith("/p/two/index.ts", null, { side });
+    expect(useSearchEverywhere.getState().open).toBe(false);
+  });
+
+  it("opens a non-preview action row on single click even when preview is active", async () => {
+    const run = vi.fn();
+    const dispose = registerAction({ id: "test.previewClick", title: "Preview Click Action", category: "Test", run });
+    try {
+      render(<SearchEverywhereOverlay />);
+      act(() => {
+        useSearchEverywhere.setState({ preview: true });
+        showSearchEverywhere("actions", { query: "preview click" });
+      });
+      await tick();
+      const row = screen.getByRole("option", { name: /Preview Click Action/ });
+      fireEvent.mouseDown(row, { detail: 1 });
+      fireEvent.click(row, { detail: 1 });
+      await tick();
+      expect(run).toHaveBeenCalledOnce();
+      expect(openLocation).not.toHaveBeenCalled();
+      expect(useSearchEverywhere.getState().open).toBe(false);
+    } finally {
+      dispose();
+    }
+  });
+});
+
 describe("Recent Files multi-selection", () => {
   async function showFiles() {
     vi.spyOn(commands, "recentFiles").mockResolvedValue({ status: "ok", data: duplicateFiles.map((f) => f.path) });
@@ -584,6 +704,28 @@ describe("Recent Files multi-selection", () => {
     click(1, {});
     await tick();
     expect(openLocation).toHaveBeenCalledExactlyOnceWith("/p/two/index.ts", null, { side: false });
+  });
+});
+
+describe("Recent Files database consoles", () => {
+  afterEach(() => {
+    act(() => contributions.setFileDecorations("database", new Map()));
+    vi.restoreAllMocks();
+  });
+
+  it("uses the console's decorated title and data source icon", async () => {
+    const path = "/data/scratches/consoles/db/pg/console.sql";
+    vi.spyOn(commands, "recentFiles").mockResolvedValue({ status: "ok", data: [path] });
+    act(() =>
+      contributions.setFileDecorations(
+        "database",
+        new Map([[path, { tabTitle: "console [Orders]", tabIcon: "postgres" }]]),
+      ),
+    );
+    render(<RecentPopupsOverlay />);
+    act(() => showRecentPopup("files"));
+    await tick();
+    expect(screen.getByText("console [Orders]")).toBeInTheDocument();
   });
 });
 

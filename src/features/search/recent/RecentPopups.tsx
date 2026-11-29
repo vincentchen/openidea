@@ -15,6 +15,7 @@ import { call, commands, type OutlineItem } from "@/platform/ipc";
 import { monoFontFamily } from "@/platform/fonts";
 import { shortcutLabel } from "@/platform/keymap";
 import { useProject } from "@/platform/project";
+import { isVirtualUri, virtualContainer } from "@/platform/virtualDocs";
 import {
   Checkbox,
   Dialog,
@@ -40,7 +41,7 @@ import {
   type ToolWindowContribution,
 } from "@/workbench/contributions";
 import { highlightTokens, languageForPath, type CodeToken } from "@/editor/lsp/markdown";
-import { basename, openInListOrder, openLocation } from "../common/open";
+import { basename, openInListOrder, openLocation, relDir } from "../common/open";
 import { outlinePathAt } from "../structure/outline";
 import { fromNavigationHistory, isDismissed, mergeLocations, type RecentLocation } from "../common/locations";
 import { dismissLocation, useTracking } from "../common/tracking";
@@ -454,14 +455,16 @@ function ToolRow({ tw, title, indices }: { tw: ToolWindowContribution; title: st
 function RecentFileRow({ item, current }: { item: RecentFileItem; current: boolean }) {
   const deco = useFileDecoration(item.editor ? "" : item.path);
   const { icon } = useFilePresentation(item.editor ? "" : item.path);
+  const title = item.editor ? item.name : (deco.tabTitle ?? item.name);
+  const indices = title === item.name ? item.indices : [];
   return (
     <>
-      <Icon name={item.editor?.icon ?? icon} size={16} className={styles.icon} />
+      <Icon name={item.editor?.icon ?? deco.tabIcon ?? icon} size={16} className={styles.icon} />
       <span
         className={clsx(styles.name, styles.fileName, current && styles.current)}
         style={deco.color ? { color: deco.color } : undefined}
       >
-        <HighlightedText text={item.name} indices={item.indices} tone="strong" />
+        <HighlightedText text={title} indices={indices} tone="strong" />
       </span>
       {item.dir && <span className={styles.dir}>{item.dir}</span>}
     </>
@@ -559,15 +562,17 @@ function SnippetCode({
     };
   }, [key, language, text, tokens]);
   const segments = useMemo(() => lineSegments(lines, tokens ?? []), [lines, tokens]);
+  const rows = segments.map((segs, i) => ({ segs, no: first + i }));
   return (
     <pre className={styles.snippet} style={style}>
-      {segments.map((segs, i) => (
-        <div key={i} className={clsx(styles.snippetLine, first + i === caret && styles.caretLine)}>
-          <span className={styles.lineNo}>{first + i + 1}</span>
+      {rows.map(({ segs, no }) => (
+        <div key={no} className={clsx(styles.snippetLine, no === caret && styles.caretLine)}>
+          <span className={styles.lineNo}>{no + 1}</span>
           <span className={styles.code}>
             {segs.length
               ? segs.map((seg, j) =>
                   seg.cls ? (
+                    // oxlint-disable-next-line react/no-array-index-key -- highlighted segments repeat; position is the identity
                     <span key={j} className={seg.cls}>
                       {seg.text}
                     </span>
@@ -688,33 +693,39 @@ function RecentLocationsDialog() {
           rowHeight={rowHeight}
           aria-label="Recent locations"
           empty={<span>{changedOnly ? tx("No changed locations") : tx("No recent locations")}</span>}
-          renderItem={(l) => (
-            <div className={styles.location}>
-              <div className={styles.locationHeader}>
-                <Icon name={fileIconName(basename(l.rel), l.rel)} size={14} className={styles.icon} />
-                <HighlightedText
-                  className={clsx(styles.name, styles.locationName)}
-                  text={basename(l.rel)}
-                  indices={l.nameIndices}
-                  tone="strong"
+          renderItem={(l) => {
+            const name = basename(l.rel);
+            const breadcrumb = breadcrumbOf(outlines.get(l.path), l);
+            const directory = isVirtualUri(l.path) ? virtualContainer(l.path) : relDir(l.rel);
+            const context = breadcrumb && breadcrumb !== name ? breadcrumb : directory;
+            return (
+              <div className={styles.location}>
+                <div className={styles.locationHeader} title={l.rel}>
+                  <Icon name={fileIconName(name, l.rel)} size={14} className={styles.icon} />
+                  <HighlightedText
+                    className={clsx(styles.name, styles.locationName)}
+                    text={name}
+                    indices={l.nameIndices}
+                    tone="strong"
+                  />
+                  {context && <span className={styles.dir}>{context}</span>}
+                  {l.changed && (
+                    <span className={styles.changed}>
+                      <T>changed</T>
+                    </span>
+                  )}
+                  <span className={styles.time}>{locationTime(l.time, now)}</span>
+                </div>
+                <SnippetCode
+                  path={l.path}
+                  lines={dedent(l.snippet)}
+                  first={l.snippetStart}
+                  caret={l.line}
+                  style={snippetStyle}
                 />
-                <span className={styles.dir}>{breadcrumbOf(outlines.get(l.path), l) || l.rel}</span>
-                {l.changed && (
-                  <span className={styles.changed}>
-                    <T>changed</T>
-                  </span>
-                )}
-                <span className={styles.time}>{locationTime(l.time, now)}</span>
               </div>
-              <SnippetCode
-                path={l.path}
-                lines={dedent(l.snippet)}
-                first={l.snippetStart}
-                caret={l.line}
-                style={snippetStyle}
-              />
-            </div>
-          )}
+            );
+          }}
         />
       </div>
     </Dialog>

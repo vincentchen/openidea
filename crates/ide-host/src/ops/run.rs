@@ -3,8 +3,8 @@ use crate::Host;
 use ide_command::command;
 use ide_core::remote_settings::RunTargetKind;
 use ide_core::{IdeError, IdeResult, RunId};
-use ide_run::{OutputChunk, RunConfig, RunInfo, StartOptions};
-use std::path::Path;
+use ide_run::{OutputChunk, RunAttach, RunConfig, RunInfo, StartOptions};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,7 +13,7 @@ use std::time::Duration;
 pub async fn run_configs(host: &Arc<Host>, window: &str) -> IdeResult<Vec<RunConfig>> {
     // Detection reads build files (and Spring Boot sources): off the command thread.
     let (host, window) = (host.clone(), window.to_owned());
-    super::doc::blocking(move || configs(&host, &window)).await
+    super::blocking(move || configs(&host, &window)).await
 }
 
 #[command(trust = trusted)]
@@ -25,7 +25,7 @@ pub async fn run_save_configs(
 ) -> IdeResult<()> {
     let (host, window) = (host.clone(), window.to_owned());
     let removed = removed_detected_ids.unwrap_or_default();
-    super::doc::blocking(move || save_configs(&host, &window, &configs, &removed)).await
+    super::blocking(move || save_configs(&host, &window, &configs, &removed)).await
 }
 
 /// Detected configs followed by user-defined ones (user ids win on conflict).
@@ -242,7 +242,10 @@ fn settings_only(
             .cloned()
     });
     if workspace.as_ref().is_some_and(|w| w.is_container(&project.root)) || member.is_some() {
-        if config.extras.module.is_none() && !matches!(config.kind.as_str(), "application" | "spring-boot") {
+        let jvm = matches!(config.kind.as_str(), "application" | "spring-boot");
+        if jvm && member.is_some() && config.cwd.is_none() {
+            config.cwd = Some(owner.into());
+        } else if config.extras.module.is_none() && !jvm {
             config.extras.module = config.cwd.as_deref().map(ide_core::ipc_path::to_ipc);
         }
         ide_run::scope::rebase(config, &project.root, None);
@@ -260,7 +263,7 @@ fn settings_only(
 #[command(trust = trusted)]
 pub async fn run_without_derived(host: &Arc<Host>, window: &str, configs: Vec<RunConfig>) -> IdeResult<Vec<RunConfig>> {
     let (host, window) = (host.clone(), window.to_owned());
-    super::doc::blocking(move || without_derived(&host, &window, configs)).await
+    super::blocking(move || without_derived(&host, &window, configs)).await
 }
 
 /// Without what settings derived (toolchain commands, Maven options, `JAVA_HOME`…), so they
@@ -284,7 +287,7 @@ fn without_derived(host: &Host, window: &str, configs: Vec<RunConfig>) -> IdeRes
 #[command(trust = trusted)]
 pub async fn run_apply_settings(host: &Arc<Host>, window: &str, configs: Vec<RunConfig>) -> IdeResult<Vec<RunConfig>> {
     let (host, window) = (host.clone(), window.to_owned());
-    super::doc::blocking(move || apply_settings(&host, &window, configs)).await
+    super::blocking(move || apply_settings(&host, &window, configs)).await
 }
 
 /// Today's settings applied, as [`configs`] lists the others.
@@ -316,6 +319,7 @@ pub async fn run_start(
     on_output: Channel<OutputChunk>,
     request: Option<ide_core::RequestId>,
 ) -> IdeResult<RunInfo> {
+    super::term::apply_output_rate(host, window);
     let on_output: Emit<OutputChunk> = Arc::new(move |chunk| {
         let _ = on_output.send(chunk);
     });
@@ -330,9 +334,18 @@ pub async fn run_start(
         Some(agent) => agent.wrap_output(on_output),
         None => on_output,
     };
+    // `execute_run_configuration` asked the Run tool window to start it.
+    let mcp = crate::mcp::run::configs::config_run_launch(&config);
+    let on_output = match &mcp {
+        Some(mcp) => mcp.wrap_output(on_output),
+        None => on_output,
+    };
     let result = start_inner(host, window, config, on_output, agent.as_ref(), &cancel).await;
     if let Some(agent) = &agent {
         agent.started(&result);
+    }
+    if let Some(mcp) = &mcp {
+        mcp.started(&result);
     }
     if let Some(id) = request {
         host.end_request(id);
@@ -388,8 +401,10 @@ async fn start_inner(
     if config.command.is_empty() {
         return Err(IdeError::invalid("run configuration has no command"));
     }
-    let on_target = config.extras.target.as_deref().is_some_and(|t| !t.is_empty());
-    add_java_agents(&mut config, &on_output, !on_target);
+    // A JVM on a run target gets no plugin agents; a local one gets them once its JDK is resolved.
+    if config.extras.target.as_deref().is_some_and(|t| !t.is_empty()) {
+        add_java_agents(&mut config, &on_output, None);
+    }
     // Settings › Run Targets: over SSH, or in a container.
     if config.kind == "tomcat" && config.extras.target.as_deref().is_some_and(|t| !t.is_empty()) {
         return Err(IdeError::invalid("Tomcat Local requires the local machine"));
@@ -423,6 +438,9 @@ async fn start_inner(
                     encoding: Some(settings.console.encoding).filter(|e| !e.trim().is_empty()),
                     python_paths: Vec::new(),
                     ruby_reporter: None,
+                    plots: None,
+                    capture_junit_reports: false,
+                    conda_prefix: None,
                 },
                 sink,
                 Box::new(move |c| on_output(c)),
@@ -432,6 +450,10 @@ async fn start_inner(
         if target.kind != RunTargetKind::Ssh {
             // A local run of the docker CLI: the command is resolved in the container, and
             // this machine's toolchains and `PYTHONPATH` don't apply.
+            let mut config = config;
+            if ide_run::is_python_kind(&config.kind) {
+                container_python_path(&mut config.env, &super::python::paths(&project), &project.root);
+            }
             let config = container::prepare(host, &project.root, target, config).await?;
             let encoding = settings.console.encoding;
             let options = StartOptions {
@@ -439,6 +461,9 @@ async fn start_inner(
                 python_paths: Vec::new(),
                 // A folder on this machine: not in the container.
                 ruby_reporter: None,
+                plots: None,
+                capture_junit_reports: false,
+                conda_prefix: None,
             };
             project.require_trust()?;
             return host.processes.start(
@@ -450,7 +475,11 @@ async fn start_inner(
             );
         }
         let out = on_output.clone();
-        return host.remote.run(&settings, &project.root, &config, sink.clone(), Box::new(move |c| out(c))).await;
+        let debugpy = container::ide_debugpy(&host.data_dir);
+        return host
+            .remote
+            .run(&settings, &project.root, &config, debugpy.as_deref(), sink.clone(), Box::new(move |c| out(c)))
+            .await;
     }
     let mut config = config;
     let (root, settings, fallback) = settings_for(host, &project, &mut config)?;
@@ -480,19 +509,24 @@ async fn start_inner(
         );
         ide_sdk::go::apply_to_run(&mut config, &settings.languages.go.build_tags);
     }
+    let run_dir = project.root.join(config.cwd.as_deref().unwrap_or(Path::new("")));
+    add_java_agents(&mut config, &on_output, Some(&run_dir));
     if config.command == ide_sdk::godot::COMMAND {
         return Err(IdeError::unavailable(ide_sdk::godot::NOT_FOUND));
     }
     // A Python configuration pointing at a missing interpreter fails in the depth of
     // process spawn otherwise; name the cause and the fix like PyCharm's "Invalid SDK".
-    if matches!(config.kind.as_str(), "python" | "pytest" | "django-test")
-        && !Path::new(&config.command).is_file()
-        && Path::new(&config.command).components().count() > 1
-    {
-        return Err(IdeError::invalid(format!(
-            "The configured Python interpreter does not exist: {}\nSelect a working interpreter in Settings › Languages & Frameworks › Python Interpreter.",
-            config.command
-        )));
+    let is_python = ide_run::is_python_kind(&config.kind);
+    if is_python && Path::new(&config.command).components().count() > 1 {
+        let cwd = project.root.join(config.cwd.as_deref().unwrap_or(Path::new("")));
+        let executable = ide_core::project_roots::resolve(&cwd, Path::new(&config.command));
+        if !executable.is_file() {
+            return Err(IdeError::invalid(format!(
+                "The configured Python interpreter does not exist: {}\nSelect a working interpreter in Settings › Languages & Frameworks › Python Interpreter.",
+                config.command
+            )));
+        }
+        config.command = ide_core::ipc_path::to_ipc(&executable);
     }
     if config.kind == "tomcat" {
         if host.processes.list().iter().any(|r| r.running && r.config_id == config.id) {
@@ -506,6 +540,15 @@ async fn start_inner(
         .await
         .map_err(|e| IdeError::internal(e.to_string()))??;
     }
+    if config.kind == "xcode" {
+        let (dir, cache) = (run_dir.clone(), project.cache_dir.clone());
+        config = host
+            .blocking(move || {
+                ide_run::xcode::prepare(&dir, &cache, &mut config)?;
+                Ok(config)
+            })
+            .await?;
+    }
     if config.kind == "go" && config.extras.params.get("scope").is_some_and(|s| s == "file") {
         let root = project.root.clone();
         config = host
@@ -515,11 +558,36 @@ async fn start_inner(
             })
             .await?;
     }
+    if config.kind == "xcode-test" {
+        let bundles = project.cache_dir.join("xcresult");
+        config = host
+            .blocking(move || {
+                ide_run::xcode::prepare_test(&mut config, &bundles)?;
+                Ok(config)
+            })
+            .await?;
+    }
+    let mut python_paths = if *root != project.root { vec![root.clone()] } else { super::python::paths(&project) };
+    let mut conda_prefix = None;
+    if is_python {
+        let near = ide_run::scope::owner(&project.root, &config);
+        python_paths = super::python::with_user_paths(
+            python_paths,
+            &host.config_dir,
+            &project,
+            Some(&config.command),
+            Some(&near),
+        );
+        conda_prefix = super::python::conda_prefix(&host.config_dir, &project, Some(&config.command), Some(&near));
+    }
     let encoding = settings.console.encoding;
     let options = StartOptions {
         encoding: Some(encoding).filter(|e| !e.trim().is_empty()),
-        python_paths: if *root != project.root { vec![root.clone()] } else { super::python::paths(&project) },
+        python_paths,
         ruby_reporter: ruby_reporter_dir(host, &config),
+        plots: if is_python { super::plots::prepare(host, &project).await } else { None },
+        capture_junit_reports: config.is_test && config.extras.test_runner.as_deref() == Some("jvm"),
+        conda_prefix,
     };
     project.require_trust()?;
     if config.kind == "go" && matches!(config.args.first().map(String::as_str), Some("mod" | "work")) {
@@ -537,15 +605,26 @@ async fn start_inner(
 
 /// Plugins' Java agents (`[[contributes.javaAgents]]`, granted `java.agent`) for the JVM of an
 /// Application, Spring Boot or JAR Application configuration started on this machine. A JVM on a
-/// run target gets none; the console says so, and why an approved agent was left out.
-fn add_java_agents(config: &mut RunConfig, on_output: &Emit<OutputChunk>, local: bool) {
+/// run target gets none; the console says so, and why an approved agent was left out. A launch
+/// through a plugin executor (`extras.executor`) also gets that plugin's executor-bound agent.
+fn add_java_agents(config: &mut RunConfig, on_output: &Emit<OutputChunk>, run_dir: Option<&Path>) {
     if !ide_run::java_agent::applies(&config.kind) {
         return;
     }
-    let java = std::path::Path::new(&config.command);
-    let agents = ide_run::java_agent::current_for(Some(java));
+    // The JVM the launch starts: a bare `java` (what generated configurations name) is looked
+    // up the way the process start finds it, so the `jdk` filter of `vmOptions` sees that JDK.
+    let java = run_dir.and_then(|dir| {
+        let search = ide_run::wrap::search_path_in(config, dir);
+        let home = config
+            .env
+            .get("JAVA_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("JAVA_HOME").map(std::path::PathBuf::from));
+        ide_run::java_agent::launched_java(&config.command, &search, home.as_deref())
+    });
+    let agents = ide_run::java_agent::current_for_executor(java.as_deref(), config.extras.executor.as_deref());
     let say = |text: &str| on_output(OutputChunk::System { text: format!("{text}\n") });
-    if !local {
+    if run_dir.is_none() {
         if !agents.options.is_empty() {
             say(
                 "Plugin Java agents were not added: they load only into JVMs started on this machine, not on a run target.",
@@ -627,6 +706,19 @@ pub fn run_list(host: &Host) -> Vec<RunInfo> {
     runs
 }
 
+/// Reattaches to a running process `id` on this host, returning its buffered output
+/// and configuration while streaming subsequent chunks to `on_output`.
+#[command(trust = always)]
+pub async fn run_attach(host: &Host, window: &str, id: RunId, on_output: Channel<OutputChunk>) -> IdeResult<RunAttach> {
+    host.processes.reattach(
+        id,
+        host.window_sink(window),
+        Box::new(move |chunk| {
+            let _ = on_output.send(chunk);
+        }),
+    )
+}
+
 pub mod commands;
 pub(crate) mod container;
 pub use commands::*;
@@ -634,6 +726,18 @@ pub use commands::*;
 #[cfg(test)]
 mod ownership_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn source_roots_go_on_the_container_pythonpath() {
+        let root = Path::new("/p");
+        let mut env = std::collections::BTreeMap::from([("PYTHONPATH".to_owned(), "/opt/extra".to_owned())]);
+        container_python_path(&mut env, &[root.into(), root.join("src"), "/home/u/lib".into()], root);
+        assert_eq!(env["PYTHONPATH"], "/p:/p/src:/opt/extra", "outside the project: not mounted");
+        let mut none = std::collections::BTreeMap::new();
+        container_python_path(&mut none, &["/elsewhere".into()], root);
+        assert!(none.is_empty());
+    }
     #[test]
     fn unlinked_builds_do_not_reappear_as_detected_application_configs() {
         let temp = tempfile::tempdir().unwrap();
@@ -796,11 +900,63 @@ mod ownership_tests {
     }
 }
 
+/// The file here of a path a run in a container of `target` printed (`/app/main.py`, a
+/// `site-packages` module in a traceback): in a folder of the project the container mounts,
+/// or, when `target` is the project interpreter's, in the copy of its libraries. `None`: no
+/// such file.
+#[command(trust = trusted)]
+pub async fn run_container_path(
+    host: &Host,
+    window: &str,
+    path: String,
+    target: String,
+) -> IdeResult<Option<ide_core::IpcPath>> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    let settings = project.settings.effective();
+    let Some(run_target) =
+        settings.run_targets.iter().find(|t| t.id == target && t.kind != RunTargetKind::Ssh).cloned()
+    else {
+        return Ok(None);
+    };
+    let snapshots = crate::ops::sdk::container_python::snapshots_of(host, &project.root, &settings, &target);
+    let (root, data_dir) = (project.root.clone(), host.data_dir.clone());
+    host.blocking(move || {
+        if !path.starts_with('/') {
+            return Ok(None);
+        }
+        let library = snapshots
+            .and_then(|dir| ide_sdk::container_python::current(&dir))
+            .and_then(|(dir, snapshot)| ide_sdk::container_python::snapshot_file(&dir, &snapshot, &path));
+        let file = library.filter(|f| f.is_file()).or_else(|| {
+            let mounts = container::mounts(&data_dir, &root, &run_target).ok()?;
+            ide_remote::docker::mounted_file(&path, &mounts).filter(|f| f.is_file())
+        });
+        Ok(file.map(Into::into))
+    })
+    .await
+}
+
+/// The project's source roots on `PYTHONPATH` in a container, as a local run gets them:
+/// they are mounted with the project, and `container::prepare` maps their paths. The
+/// container's separator is `:`, whatever this machine's is.
+fn container_python_path(env: &mut std::collections::BTreeMap<String, String>, roots: &[PathBuf], root: &Path) {
+    let mut paths: Vec<String> =
+        roots.iter().filter(|p| p.starts_with(root)).map(|p| p.to_string_lossy().into_owned()).collect();
+    if paths.is_empty() {
+        return;
+    }
+    paths.extend(env.get("PYTHONPATH").cloned());
+    env.insert("PYTHONPATH".into(), paths.join(":"));
+}
+
 ide_command::domain!(
     run:
     run_apply_settings,
+    run_attach,
     run_close_stdin,
     run_configs,
+    run_container_path,
     run_list,
     run_resize,
     run_save_configs,

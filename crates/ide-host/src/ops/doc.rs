@@ -1,3 +1,4 @@
+use super::blocking;
 use crate::Host;
 use ide_command::command;
 use ide_core::{ChangeSet, DocId, IdeResult};
@@ -55,6 +56,20 @@ pub async fn doc_save_as(host: &Host, window: &str, doc: DocId, path: PathBuf) -
     .await
 }
 
+/// Copies the current buffer, including unsaved edits, without changing the source; false for the source itself.
+#[command(trust = always)]
+pub async fn doc_copy_as(host: &Host, window: &str, doc: DocId, path: PathBuf) -> IdeResult<bool> {
+    let project = host.project(window)?;
+    host.blocking(move || {
+        let copied = project.documents.copy_as(doc, &path)?;
+        if let Some(dir) = path.parent().filter(|_| project.light) {
+            project.watch_light_dir(dir);
+        }
+        Ok(copied)
+    })
+    .await
+}
+
 /// Applies a CodeMirror change set; returns the new version. Rejects with
 /// `outOfSync` when `base_version` is stale; the UI then calls `doc_snapshot`.
 #[command(trust = always, desktop_body = async)]
@@ -66,7 +81,12 @@ pub async fn doc_edit(host: &Host, window: &str, doc: DocId, base_version: u32, 
 #[command(trust = always)]
 pub async fn doc_save(host: &Host, window: &str, doc: DocId) -> IdeResult<()> {
     let project = host.project(window)?;
-    host.blocking(move || project.documents.save(doc)).await?;
+    host.blocking(move || {
+        project.documents.save(doc)?;
+        remember_saved_encodings(&project);
+        Ok(())
+    })
+    .await?;
     host.debugger.refresh_source_mirrors(host.owner_window(window)).await
 }
 
@@ -82,7 +102,13 @@ pub async fn doc_reload_from_disk(host: &Host, window: &str, doc: DocId) -> IdeR
 #[command(trust = always)]
 pub async fn doc_autosave(host: &Host, window: &str, doc: DocId) -> IdeResult<bool> {
     let project = host.project(window)?;
-    let saved = host.blocking(move || project.documents.autosave(doc)).await?;
+    let saved = host
+        .blocking(move || {
+            let saved = project.documents.autosave(doc)?;
+            remember_saved_encodings(&project);
+            Ok(saved)
+        })
+        .await?;
     if saved {
         host.debugger.refresh_source_mirrors(host.owner_window(window)).await?;
     }
@@ -92,7 +118,12 @@ pub async fn doc_autosave(host: &Host, window: &str, doc: DocId) -> IdeResult<bo
 #[command(trust = always)]
 pub async fn doc_save_all(host: &Host, window: &str) -> IdeResult<()> {
     let project = host.project(window)?;
-    host.blocking(move || project.documents.save_all()).await?;
+    host.blocking(move || {
+        let saved = project.documents.save_all();
+        remember_saved_encodings(&project);
+        saved
+    })
+    .await?;
     host.debugger.refresh_source_mirrors(host.owner_window(window)).await
 }
 
@@ -124,6 +155,7 @@ mod tests;
 ide_command::domain!(
     doc:
     doc_close,
+    doc_copy_as,
     doc_edit,
     doc_open,
     doc_open_untitled,

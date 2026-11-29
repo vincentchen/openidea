@@ -18,6 +18,8 @@ import { editorContext } from "./editorContext";
 import { iconThemeKey, selectedIconTheme, selectIconTheme } from "./iconThemes";
 
 export const SETTINGS_PAGE_ID = "plugins";
+/** `plugins#permissions:<id>`: the Plugins page selects that plugin with its permissions in view. */
+export const PERMISSIONS_FOCUS = "permissions:";
 
 interface PluginsState {
   plugins: PluginInfo[];
@@ -102,21 +104,33 @@ function askConsent(req: ConsentRequest): Promise<Consent | null> {
 // --- loading ------------------------------------------------------------------
 
 let generation = 0;
+/** Bumped whenever the active theme arrives on its own (a theme event, a theme choice). */
+let themeStamp = 0;
+
+/**
+ * Sets the active plugin theme from a `themeChanged` event or a theme choice. A plugin list
+ * requested before it carries the older theme, so its snapshot no longer overrides this one.
+ */
+export function setActivePluginTheme(activeTheme: ActiveTheme | null) {
+  themeStamp++;
+  usePlugins.setState({ activeTheme });
+}
 
 export async function refreshPlugins(): Promise<void> {
   const gen = ++generation;
+  const stamp = themeStamp;
   usePlugins.setState({ loading: true });
   try {
     const snapshot = await pluginsBackend().list();
     if (gen !== generation) return;
-    usePlugins.setState({
+    usePlugins.setState((s) => ({
       plugins: snapshot.plugins,
       ui: snapshot.ui,
-      activeTheme: snapshot.activeTheme,
+      activeTheme: stamp === themeStamp ? snapshot.activeTheme : s.activeTheme,
       loaded: true,
       loading: false,
       error: null,
-    });
+    }));
   } catch (e) {
     if (gen !== generation) return;
     usePlugins.setState({ loading: false, loaded: true, error: errorText(e) });
@@ -199,6 +213,20 @@ export function revokePluginNetHost(id: string, host: string): Promise<boolean> 
   return withBusy(id, tx`Could not revoke ${host} for ${name}`, () => pluginsBackend().revokeNetHost(id, host));
 }
 
+export function approvePluginNetSetting(id: string, setting: string, http: boolean, host: string): Promise<boolean> {
+  const name = nameOf(id);
+  return withBusy(id, tx`Could not approve the host of the ${setting} setting for ${name}`, () =>
+    pluginsBackend().approveNetSetting(id, setting, http, host),
+  );
+}
+
+export function forgetPluginNetSetting(id: string, setting: string, http: boolean): Promise<boolean> {
+  const name = nameOf(id);
+  return withBusy(id, tx`Could not revoke the host of the ${setting} setting for ${name}`, () =>
+    pluginsBackend().forgetNetSetting(id, setting, http),
+  );
+}
+
 export async function refreshCatalog(): Promise<void> {
   try {
     usePlugins.setState({ catalog: await pluginsBackend().catalog(), catalogError: null });
@@ -249,6 +277,11 @@ export async function installFromMarket(id: string, options: InstallOptions = {}
   const installed = await installFromDisk(dir, false, options);
   void refreshMarket(false);
   return installed;
+}
+
+/** `plugins.installFromMarket`: the id or ids in `ids`, one install page after another. */
+export async function installAllFromMarket(ids: unknown, install = installFromMarket): Promise<void> {
+  for (const id of Array.isArray(ids) ? ids : [ids]) if (typeof id === "string") await install(id);
 }
 
 /**
@@ -383,8 +416,7 @@ export async function installFromDisk(
 
 export async function selectPluginTheme(pluginId: string | null, themeId: string | null): Promise<void> {
   try {
-    const activeTheme = await pluginsBackend().setTheme(pluginId, themeId);
-    usePlugins.setState({ activeTheme });
+    setActivePluginTheme(await pluginsBackend().setTheme(pluginId, themeId));
   } catch (e) {
     notifications().notify({ group: "plugins", level: "error", title: "Could not apply theme", body: errorText(e) });
   }

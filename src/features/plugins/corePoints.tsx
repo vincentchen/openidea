@@ -18,6 +18,7 @@ import { SecretsDetails, type SecretDecl } from "./secrets";
 import { pluginSettingsPageId } from "./settings";
 import { pluginsBackend } from "./backend";
 import { isLive, runPluginCommand, usePlugins } from "./store";
+import { focusedViewItem } from "./views/PluginView";
 import styles from "./PluginsPage.module.css";
 
 /** Unpacks an action argument: a bare path, or a menu's `{ path, paths }`. */
@@ -190,8 +191,11 @@ function providePluginEndpoints(pluginId: string): () => void {
 /** Registers the editor-free UI points (commands, themes, icon themes, secrets, endpoints, search categories). */
 export function defineCoreUiPoints(): () => void {
   const disposers = [
+    // Read by the backend (or straight from the store) only: defined so their items aren't reported as unknown.
     defineUiPoint("mcpTools", {}),
     defineUiPoint("serverCommands", {}),
+    defineUiPoint("runConfigurations", {}),
+    defineUiPoint("locales", {}),
     defineUiPoint<{ id: string; title: string }>("searchCategories", {
       project: ({ pluginId, decl }) => {
         let active = true;
@@ -244,7 +248,8 @@ export function defineCoreUiPoints(): () => void {
           keywords: ["plugin", plugin.name, pluginId],
           description: tx`From plugin ${plugin.name}`,
           run: async ({ arg }: { arg?: unknown }) => {
-            const [path, paths] = commandArgs(arg);
+            // A shortcut passes nothing: the plugin's focused view supplies its selected item.
+            const [path, paths] = commandArgs(arg ?? focusedViewItem(pluginId, action.id));
             await runPluginCommand(pluginId, decl.id, path, paths);
           },
         };

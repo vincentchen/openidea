@@ -102,9 +102,7 @@ This is useful to detect all repositories in a multi-repository project.
 In OpenIDEA each root also tells its current `branch` (absent when HEAD is detached), `headCommit` and a merge, \
 rebase or cherry-pick in progress (`operationInProgress`).",
         |call| async move {
-            let host = call.host();
-            let window = call.window.clone();
-            let roots = call.host.blocking(move || crate::ops::vcs::vcs_roots(&host, &window)).await?;
+            let roots = crate::ops::vcs::vcs_roots(&call.host(), &call.window).await?;
             let list: Vec<Value> = roots
                 .into_iter()
                 .map(|r| {
@@ -253,14 +251,12 @@ fn git_status() -> Tool {
 Returns porcelain-style index/worktree status codes and summary counters.
 By default all Git repositories are returned.",
         |call| async move {
+            call.host.ensure_git_enabled(&call.window)?;
             let include_untracked = call.flag("includeUntracked", true)?;
             let include_ignored = call.flag("includeIgnored", false)?;
             let page = Page::of(&call, STATUS_DEFAULT_LIMIT)?;
             let host = call.host();
-            let h = host.clone();
-            let w = call.window.clone();
-            let repos: Vec<(PathBuf, Option<String>)> = host
-                .blocking(move || crate::ops::vcs::vcs_roots(&h, &w))
+            let repos: Vec<(PathBuf, Option<String>)> = crate::ops::vcs::vcs_roots(&host, &call.window)
                 .await?
                 .into_iter()
                 .map(|r| (r.root.into_path_buf(), r.head))
@@ -365,6 +361,7 @@ By default all Git repositories are returned.",
 
 fn git_diff() -> Tool {
     Tool::new("git_diff", "Read a Git diff for a file or the working tree. staged=true compares the index with HEAD; otherwise compares disk with the index. Unsaved editor text is not part of this diff.", |call| async move {
+        call.host.ensure_git_enabled(&call.window)?;
         let wanted = call.opt_str("repositoryPathRelativeToProject")?;
         let path = wanted.as_deref().map(|p| call.resolve_inside(p)).transpose()?.unwrap_or_else(|| call.root().to_path_buf());
         let root = find_git_root(call.root(), &path).ok_or_else(|| IdeError::not_found("No git repository found"))?;
