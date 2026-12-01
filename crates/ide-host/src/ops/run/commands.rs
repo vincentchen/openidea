@@ -22,6 +22,23 @@ pub async fn run_dotnet_resolve(host: &Host, window: &str, config: RunConfig, de
     Ok(config)
 }
 
+/// The tests of an `xcodebuild test` result bundle, as `xcresulttool` reports them (JSON).
+#[command(trust = trusted)]
+pub async fn run_xcode_test_results(host: &Host, window: &str, bundle: std::path::PathBuf) -> IdeResult<String> {
+    host.require_trust(window)?;
+    if bundle.extension().is_none_or(|e| e != "xcresult") {
+        return Err(IdeError::invalid("Not an Xcode result bundle"));
+    }
+    let mut cmd = tokio::process::Command::new("xcrun");
+    cmd.args(["xcresulttool", "get", "test-results", "tests", "--compact", "--path"]).arg(&bundle);
+    ide_core::process::prepare(cmd.as_std_mut());
+    let out = cmd.output().await?;
+    if !out.status.success() {
+        return Err(IdeError::internal(String::from_utf8_lossy(&out.stderr).trim().to_owned()));
+    }
+    String::from_utf8(out.stdout).map_err(|e| IdeError::internal(e.to_string()))
+}
+
 fn application_cache(project: &crate::project::Project, id: &str) -> std::path::PathBuf {
     use std::hash::{Hash, Hasher};
     let mut hash = std::collections::hash_map::DefaultHasher::new();
@@ -100,20 +117,20 @@ pub async fn run_application_publish(
 #[command(trust = trusted)]
 pub async fn run_templates(host: &Host, window: &str) -> IdeResult<Vec<RunConfig>> {
     let root = host.project(window)?.root.clone();
-    crate::ops::doc::blocking(move || ide_run::load_templates(&root)).await
+    crate::ops::blocking(move || ide_run::load_templates(&root)).await
 }
 
 #[command(trust = trusted)]
 pub async fn run_save_templates(host: &Host, window: &str, templates: Vec<RunConfig>) -> IdeResult<()> {
     let root = host.project(window)?.root.clone();
-    crate::ops::doc::blocking(move || ide_run::save_templates(&root, &templates)).await
+    crate::ops::blocking(move || ide_run::save_templates(&root, &templates)).await
 }
 
 /// Project files run configurations can be imported from (`.vscode/launch.json`).
 #[command(trust = trusted)]
 pub async fn run_import_sources(host: &Host, window: &str) -> IdeResult<Vec<RunImportSource>> {
     let root = host.project(window)?.root.clone();
-    crate::ops::doc::blocking(move || Ok(ide_run::import::available(&root))).await
+    crate::ops::blocking(move || Ok(ide_run::import::available(&root))).await
 }
 
 /// Configurations read from `source`, not saved; names already in `existing` are skipped.
@@ -127,7 +144,7 @@ pub async fn run_import_configs(
     // `existing`: the configurations being edited.
     host.require_trust(window)?;
     let root = host.project(window)?.root.clone();
-    crate::ops::doc::blocking(move || ide_run::import_configs(&root, source, &existing)).await
+    crate::ops::blocking(move || ide_run::import_configs(&root, source, &existing)).await
 }
 
 /// The environment runs inherit when "Include system environment variables" is on.
@@ -141,7 +158,7 @@ pub fn run_system_env() -> std::collections::BTreeMap<String, String> {
 pub async fn run_env_files(files: Vec<std::path::PathBuf>) -> IdeResult<std::collections::BTreeMap<String, String>> {
     // In order (later files win): the same files a run loads, over the system environment
     // debug adapters inherit.
-    crate::ops::doc::blocking(move || {
+    crate::ops::blocking(move || {
         ide_run::envfile::load(&files, &ide_run::system_env())
             .map_err(|e| IdeError::not_found(format!("cannot read .env file: {e}")))
     })
@@ -177,18 +194,23 @@ pub async fn run_gradle_init_script(name: String, text: String) -> IdeResult<Str
     .map_err(|e| IdeError::internal(e.to_string()))?
 }
 
-/// Results from the JUnit XML reports (Surefire, Failsafe, Gradle) of the module at
-/// `module` (relative to the project root) written since `since_ms` (Unix epoch, ms).
+/// Results from the JUnit XML reports (Surefire, Failsafe, Gradle) changed by `run`.
+/// Without a run id, read reports in `module` written since `since_ms` (Unix epoch, ms).
 #[command(trust = trusted)]
 pub async fn run_test_reports(
     host: &Host,
     window: &str,
     module: Option<std::path::PathBuf>,
     since_ms: f64,
+    run: Option<ide_core::RunId>,
 ) -> IdeResult<Vec<ide_run::junit::TestCaseReport>> {
     let root = host.project(window)?.root.clone();
-    let dir = module.map(|m| root.join(m)).unwrap_or(root);
     let since = std::time::UNIX_EPOCH + std::time::Duration::from_millis(since_ms.max(0.0) as u64);
+    if let Some(run) = run {
+        let processes = host.processes.clone();
+        return crate::ops::blocking_value(move || processes.test_reports(run, &root, since)).await;
+    }
+    let dir = module.map(|m| root.join(m)).unwrap_or(root);
     tokio::task::spawn_blocking(move || ide_run::junit::read_reports(&ide_run::junit::report_dirs(&dir), since))
         .await
         .map_err(|e| IdeError::internal(e.to_string()))
@@ -317,7 +339,9 @@ pub async fn run_tomcat_build(host: &Host, window: &str, config: RunConfig) -> I
             .filter(|s| !s.is_empty())
             .or_else(|| artifacts.first().map(|a| &a.id))
             .ok_or_else(|| IdeError::invalid("Choose a WAR artifact"))?;
+        // One deployment of the config (`ide_run::tomcat::deployment_configs`); its build records go to its own directory.
         let base = ide_run::tomcat::effective_base_dir(&project.root, &project.cache_dir, &config)?;
+        let base = ide_run::tomcat::state_dir(&base, &config);
         if let Some(name) = id.strip_prefix(PROJECT_ARTIFACT) {
             let settings = project.settings.effective();
             let detected = project.detected_roots.read().clone();
@@ -340,7 +364,10 @@ pub async fn run_tomcat_build(host: &Host, window: &str, config: RunConfig) -> I
         let mut plan = ide_build::web::build(&project.root, &model, id, &base)?;
         plan.env.extend(config.env.clone());
         let mut build = RunConfig {
-            id: format!("tomcat-build:{}", config.id),
+            id: match config.extras.params.get("deploymentIndex") {
+                Some(i) => format!("tomcat-build:{}:{i}", config.id),
+                None => format!("tomcat-build:{}", config.id),
+            },
             name: format!("Build {}", config.name),
             kind: if id.starts_with("maven:") { "maven" } else { "gradle" }.into(),
             command: plan.command.clone(),
@@ -405,7 +432,12 @@ pub async fn run_tomcat_sync(
         let class_paths: Vec<_> =
             class_paths.iter().filter_map(|p| dunce::canonicalize(project.root.join(p)).ok()).collect();
         let base = ide_run::tomcat::effective_base_dir(&project.root, &project.cache_dir, &config)?;
-        ide_run::tomcat::sync_outputs(&base, &module, &class_paths, resources_only)
+        ide_run::tomcat::sync_outputs(
+            &ide_run::tomcat::state_dir(&base, &config),
+            &module,
+            &class_paths,
+            resources_only,
+        )
     })
     .await
     .map_err(|e| IdeError::internal(e.to_string()))?
@@ -416,6 +448,7 @@ ide_command::domain!(
     run_application_build,
     run_application_publish,
     run_dotnet_resolve,
+    run_xcode_test_results,
     run_env_files,
     run_gradle_init_script,
     run_gradle_jvm_args_script,

@@ -52,6 +52,100 @@ fn npm_scripts_with_lockfile_package_manager() {
 }
 
 #[test]
+fn playwright_scripts_and_configs() {
+    let dir = project(&[
+        ("package.json", r#"{"scripts":{"e2e":"cross-env CI=1 playwright test --project=chromium","test":"vitest"}}"#),
+        ("playwright.config.ts", ""),
+        ("site/package.json", r#"{"devDependencies":{"@playwright/test":"^1.56.0"}}"#),
+        ("site/playwright.config.ts", ""),
+    ]);
+    let c = detect(dir.path());
+    let e2e = find(&c, "npm:e2e");
+    assert!(e2e.is_test);
+    assert_eq!(e2e.extras.test_runner.as_deref(), Some("playwright"));
+    assert_eq!(find(&c, "npm:test").extras.test_runner, None);
+    // The root's script runs Playwright already; the nested package has none.
+    assert!(!ids(&c).contains(&"playwright"));
+    let site = find(&c, "playwright:site");
+    assert_eq!(cmdline(site), "npx playwright test");
+    assert_eq!(site.name, "site: playwright test");
+    assert!(site.is_test && site.detected);
+    assert_eq!(site.kind, "node");
+    assert_eq!(site.cwd.as_deref(), Some(Path::new("site")));
+    assert_eq!(site.extras.test_runner.as_deref(), Some("playwright"));
+    assert_eq!(site.debug_adapter.as_deref(), Some("js-debug"));
+}
+
+#[test]
+fn cypress_scripts_dependencies_and_configs() {
+    let dir = project(&[
+        ("package.json", r#"{"scripts":{"cy:run":"cypress run --browser chrome","cy:open":"cypress open"}}"#),
+        ("cypress.config.ts", ""),
+        ("web/package.json", r#"{"devDependencies":{"cypress":"^15.0.0"}}"#),
+        ("docs/package.json", r#"{"scripts":{"build":"vite build"}}"#),
+        ("docs/cypress.config.js", ""),
+    ]);
+    let c = detect(dir.path());
+    let run = find(&c, "npm:cy:run");
+    assert!(run.is_test);
+    assert_eq!(run.extras.test_runner.as_deref(), Some("cypress"));
+    assert!(!find(&c, "npm:cy:open").is_test);
+    // The root's script runs Cypress already.
+    assert!(!ids(&c).contains(&"cypress"));
+    let web = find(&c, "cypress:web");
+    assert_eq!(cmdline(web), "npx cypress run");
+    assert_eq!(web.name, "web: cypress run");
+    assert!(web.is_test && web.detected);
+    assert_eq!(web.kind, "cypress");
+    assert_eq!(web.cwd.as_deref(), Some(Path::new("web")));
+    assert_eq!(find(&c, "cypress:docs").kind, "cypress");
+}
+
+#[test]
+fn node_test_scripts() {
+    let dir = project(&[(
+        "package.json",
+        r#"{"scripts":{"test":"node --import tsx --test","check":"tsx --test src/","tap":"node --test --test-reporter=tap","start":"node server.js --test"}}"#,
+    )]);
+    let c = detect(dir.path());
+    assert_eq!(find(&c, "npm:test").extras.test_runner.as_deref(), Some("node-test"));
+    let check = find(&c, "npm:check");
+    assert!(check.is_test);
+    assert_eq!(check.extras.test_runner.as_deref(), Some("node-test"));
+    // A reporter of its own: run as written, without the IDE's.
+    assert_eq!(find(&c, "npm:tap").extras.test_runner, None);
+    assert_eq!(find(&c, "npm:start").extras.test_runner, None);
+}
+
+#[test]
+fn mocha_scripts() {
+    let dir = project(&[(
+        "package.json",
+        r#"{"scripts":{"spec":"mocha --recursive","test":"nyc ./node_modules/.bin/mocha","lint":"eslint mocha.config.js"}}"#,
+    )]);
+    let c = detect(dir.path());
+    let spec = find(&c, "npm:spec");
+    assert!(spec.is_test);
+    assert_eq!(spec.extras.test_runner.as_deref(), Some("mocha"));
+    assert_eq!(find(&c, "npm:test").extras.test_runner.as_deref(), Some("mocha"));
+    assert!(!find(&c, "npm:lint").is_test);
+}
+
+#[test]
+fn jasmine_scripts() {
+    let dir = project(&[(
+        "package.json",
+        r#"{"scripts":{"spec":"jasmine --config=spec/support/jasmine.json","test":"tsc && node node_modules/jasmine/bin/jasmine.js","browser":"jasmine-browser-runner runSpecs"}}"#,
+    )]);
+    let c = detect(dir.path());
+    let spec = find(&c, "npm:spec");
+    assert!(spec.is_test);
+    assert_eq!(spec.extras.test_runner.as_deref(), Some("jasmine"));
+    assert_eq!(find(&c, "npm:test").extras.test_runner.as_deref(), Some("jasmine"));
+    assert!(!find(&c, "npm:browser").is_test);
+}
+
+#[test]
 fn package_manager_selection() {
     for (lock, pm) in [("yarn.lock", "yarn"), ("bun.lockb", "bun"), ("bun.lock", "bun"), ("package-lock.json", "npm")] {
         let dir = project(&[("package.json", r#"{"scripts":{"start":"node ."}}"#), (lock, "")]);
@@ -582,6 +676,77 @@ fn python_projects() {
     assert_eq!(ids(&c), ["python:module:app"]);
 }
 
+#[test]
+fn flask_and_fastapi_apps() {
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let dir =
+        project(&[("requirements.txt", "flask\n"), ("app.py", "from flask import Flask\n\napp = Flask(__name__)\n")]);
+    let c = detect(dir.path());
+    let flask = find(&c, "flask:app");
+    // `FLASK_APP` / `FLASK_DEBUG` rather than `--app` / `--debug`, which Flask before 2.2 rejects.
+    assert_eq!(cmdline(flask), format!("{python} -m flask run"));
+    assert_eq!(flask.env.get("FLASK_APP").map(String::as_str), Some("app"));
+    assert_eq!(flask.env.get("FLASK_DEBUG").map(String::as_str), Some("1"));
+    assert_eq!(flask.kind, "flask");
+    assert_eq!(flask.debug_adapter.as_deref(), Some("debugpy"));
+
+    // `flask.Flask(…)` and a src layout.
+    let dir = project(&[("requirements.txt", ""), ("src/main.py", "import flask\nserver = flask.Flask(__name__)\n")]);
+    let c = detect(dir.path());
+    let flask = find(&c, "flask:src/main.py:server");
+    assert_eq!(flask.env.get("FLASK_APP").map(String::as_str), Some("src/main.py:server"));
+    let dir = project(&[("requirements.txt", ""), ("src/main.py", "import fastapi\napp = fastapi.FastAPI()\n")]);
+    let c = detect(dir.path());
+    let api = find(&c, "fastapi:src/main:app");
+    assert_eq!(cmdline(api), format!("{python} -m uvicorn main:app --reload --app-dir src"));
+
+    let dir = project(&[
+        ("pyproject.toml", "[project]\nname = 'api'\n"),
+        ("uv.lock", ""),
+        ("app/main.py", "from fastapi import FastAPI\n\napi: FastAPI = FastAPI(title='x')\n"),
+    ]);
+    let c = detect(dir.path());
+    let api = find(&c, "fastapi:app.main:api");
+    assert_eq!(cmdline(api), "uv run python -m uvicorn app.main:api --reload");
+    assert_eq!(api.kind, "fastapi");
+
+    // An app made inside a factory, or a module that only imports Flask, is left to the user.
+    let dir = project(&[
+        ("requirements.txt", ""),
+        ("app.py", "from flask import Flask\n\ndef create_app():\n    app = Flask(__name__)\n    return app\n"),
+        ("main.py", "import flask\nFlaskApp = 1\n"),
+    ]);
+    assert!(detect(dir.path()).iter().all(|c| c.kind != "flask"));
+}
+
+#[test]
+fn python_unittest_projects() {
+    const UNITTEST: &str = "import unittest\n\nclass T(unittest.TestCase):\n    pass\n";
+    // The standard library's unittest and no pytest: `python -m unittest`.
+    let dir = project(&[("pyproject.toml", "[project]\nname = 'x'\n"), ("tests/test_x.py", UNITTEST)]);
+    let c = detect(dir.path());
+    assert_eq!(ids(&c), ["unittest"]);
+    let unittest = find(&c, "unittest");
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    assert_eq!(cmdline(unittest), format!("{python} -m unittest"));
+    assert!(unittest.is_test);
+    assert_eq!(unittest.debug_adapter.as_deref(), Some("debugpy"));
+    let dir = project(&[("requirements.txt", ""), ("test_app.py", UNITTEST)]);
+    assert_eq!(ids(&detect(dir.path())), ["unittest"]);
+    // A module that imports pytest, a `tests` folder of pytest-style tests, or Django: as before.
+    let dir = project(&[
+        ("pyproject.toml", "[project]\nname = 'x'\n"),
+        ("tests/test_x.py", UNITTEST),
+        ("tests/test_y.py", "import pytest\n"),
+    ]);
+    assert_eq!(ids(&detect(dir.path())), ["pytest"]);
+    let dir =
+        project(&[("pyproject.toml", "[project]\nname = 'x'\n"), ("tests/test_x.py", "def test_x():\n    assert 1\n")]);
+    assert_eq!(ids(&detect(dir.path())), ["pytest"]);
+    let dir = project(&[("manage.py", ""), ("shop/tests.py", UNITTEST), ("test_x.py", UNITTEST)]);
+    assert_eq!(ids(&detect(dir.path())), ["django:runserver", "django:test"]);
+}
+
 #[cfg(unix)]
 #[test]
 fn python_virtualenv() {
@@ -908,6 +1073,26 @@ fn cmake_configures_before_the_first_build() {
 }
 
 #[test]
+fn cmake_builds_ask_for_one_job_per_logical_cpu() {
+    let default = ide_core::build_jobs::default_jobs().to_string();
+    let jobs = |args: &[String]| {
+        let tail = &args[args.len() - 2..];
+        assert_eq!(tail[0], "-j", "{args:?}");
+        tail[1].clone()
+    };
+    let dir = project(&[("CMakeLists.txt", "project(demo)")]);
+    cmake_reply(dir.path(), "build", &[("Debug", &["hello"])]);
+    let configs = detect(dir.path());
+    assert_eq!(jobs(&find(&configs, "cmake:build:build").args), default);
+    let target = find(&configs, "cmake:build:Debug:hello:build");
+    assert_eq!(jobs(&target.args), default);
+    assert!(
+        !find(&configs, "cmake:build:test").args.iter().any(|arg| arg == "-j"),
+        "CTest runs the build itself; it is not a compiler build"
+    );
+}
+
+#[test]
 fn cmake_ignores_malformed_file_api_replies() {
     let dir = project(&[
         ("CMakeLists.txt", "project(demo)"),
@@ -955,7 +1140,7 @@ fn go_work_external_member_has_a_plain_absolute_working_directory() {
 
 #[test]
 fn go_work_parser_ignores_other_directives_comments_and_malformed_groups() {
-    use ide_run::go::work_modules;
+    use ide_core::go::work_modules;
     assert_eq!(
         work_modules("replace use => ./not-a-member\n// use ./also-not\nuse ./real\n"),
         vec![std::path::PathBuf::from("./real")]
@@ -966,7 +1151,7 @@ fn go_work_parser_ignores_other_directives_comments_and_malformed_groups() {
 
 #[test]
 fn go_work_paths_decode_go_string_escapes() {
-    use ide_run::go::work_modules;
+    use ide_core::go::work_modules;
     for path in [r#""./\u0061pp""#, r#""./\x61pp""#, r#""./\141pp""#, "`./app`"] {
         assert_eq!(work_modules(&format!("use {path}\n")), vec![std::path::PathBuf::from("./app")]);
     }
@@ -1322,4 +1507,41 @@ fn sbt_projects() {
     if !cfg!(windows) {
         assert_eq!(cmdline(&detect(dir.path())[1]), "./sbt test");
     }
+}
+
+/// UE writes a `.sln` listing the engine's own tool projects; expanding it buries the run menu.
+#[test]
+fn a_solution_in_a_unreal_project_is_not_expanded_into_dotnet_configurations() {
+    let dir = project(&[
+        ("Game.uproject", r#"{"FileVersion":3,"EngineAssociation":"5.8"}"#),
+        (
+            "Game.sln",
+            r#"Microsoft Visual Studio Solution File, Format Version 12.00
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "Game", "Source\Game\Game.csproj", "{00000000-0000-0000-0000-000000000000}"
+EndProject
+"#,
+        ),
+        (
+            "Source/Game/Game.csproj",
+            r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType></PropertyGroup></Project>"#,
+        ),
+    ]);
+    let c = detect(dir.path());
+    assert!(c.iter().all(|c| !c.kind.starts_with("dotnet")), "{:?}", ids(&c));
+}
+
+/// The engine keeps copies of its tool projects under the generated trees, which hold no code
+/// anyone runs from here — and on a real project they are deep enough to slow detection down.
+#[test]
+fn csproj_under_unreal_generated_directories_is_not_detected() {
+    let exe =
+        r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType></PropertyGroup></Project>"#;
+    let dir = project(&[
+        ("Intermediate/ProjectFiles/UnrealBuildTool/UnrealBuildTool.csproj", exe),
+        ("Binaries/Win64/ShaderCopy/ShaderCopy.csproj", exe),
+        ("Saved/Tools/Helper/Helper.csproj", exe),
+        ("DerivedDataCache/Worker/Worker.csproj", exe),
+    ]);
+    let c = detect(dir.path());
+    assert!(c.is_empty(), "{:?}", ids(&c));
 }

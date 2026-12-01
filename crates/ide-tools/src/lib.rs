@@ -17,6 +17,7 @@
 
 pub mod archive;
 mod bundled;
+mod dotnet;
 pub mod formatter;
 pub mod jdk;
 pub mod mirror;
@@ -36,11 +37,11 @@ use ide_language::LanguageConfig;
 use parking_lot::Mutex;
 use platform::{Os, Platform};
 pub use process::progress_event;
-use process::run_collect;
 pub use process::{
     Emit, Http, PUBLIC_NPM_REGISTRY, is_npm_registry_miss, npm_public_registry_args, run_npm_with_public_fallback,
     run_quiet, run_streamed,
 };
+use process::{run_collect, run_streamed_picking};
 pub use registry::{Method, ReleaseSource, TOOLS, ToolKind, ToolSpec};
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -451,6 +452,26 @@ pub fn managed_bundle(app_data: &Path, name: &str) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+/// The `location` of the npm tsserver plugin `name` (the folder holding its `node_modules`),
+/// when the package is installed at the registry's pinned version.
+pub fn managed_npm_plugin(app_data: &Path, name: &str) -> Option<PathBuf> {
+    let spec = registry::find(name)?;
+    let root = tools_dir(app_data);
+    npm_plugin_version(&root, spec)?.1.then_some(root)
+}
+
+/// The installed version of an npm plugin's package, and whether it is the pinned one
+/// (any version when unpinned). `None` for other tools or when it is not installed.
+fn npm_plugin_version(root: &Path, spec: &ToolSpec) -> Option<(String, bool)> {
+    let (ToolKind::Plugin, Method::Npm { packages }) = (spec.kind, spec.method) else { return None };
+    let pkg = npm_name(packages[0]);
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("node_modules").join(pkg).join("package.json")).ok()?).ok()?;
+    let version = json.get("version")?.as_str()?.to_string();
+    let pinned = packages[0].get(pkg.len() + 1..).is_none_or(|pin| pin == version);
+    Some((version, pinned))
+}
+
 /// Installer and detector over one tools directory.
 #[derive(Clone)]
 pub struct Tools {
@@ -554,6 +575,10 @@ impl Tools {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub(crate) fn http(&self) -> IdeResult<Http> {
+        Ok(Http::new(&self.system_path)?.with_gh_from(&self.child_path))
     }
 
     /// [`Tools::command`] in the project directory.
@@ -840,6 +865,16 @@ impl Tools {
                 Err(_) => (ToolStatus::Missing, None, None),
             };
         }
+        if let (ToolKind::Plugin, Method::Npm { packages }) = (spec.kind, spec.method) {
+            return match npm_plugin_version(&self.root, spec) {
+                Some((version, true)) => (
+                    ToolStatus::Installed,
+                    Some(self.root.join("node_modules").join(npm_name(packages[0]))),
+                    Some(version),
+                ),
+                _ => (ToolStatus::Missing, None, None),
+            };
+        }
         let main = spec.commands[0];
         let managed = managed_bin_dir(&self.root, spec, self.platform).and_then(|d| self.exe_in(&d, main));
         if let Some(path) = managed {
@@ -901,7 +936,7 @@ impl Tools {
                     _ => (ToolStatus::Missing, None, None),
                 }
             }
-            _ => match self.which(main) {
+            _ => match self.which(main).or_else(|| self.found.get(main).cloned()) {
                 Some(path) => {
                     let version = self.query_version(spec, &path);
                     (ToolStatus::OnPath, Some(path), version)
@@ -1077,6 +1112,7 @@ impl Tools {
             },
             &specs,
             pnpm,
+            !self.downloads.configured_registries_only,
             cancel,
             emit,
         )
@@ -1190,9 +1226,13 @@ impl Tools {
         let tool = dir.join("tool");
         std::fs::create_dir_all(&tool)?;
         let dotnet = self.which("dotnet").expect("checked");
+        let version = self.dotnet_tool_version(spec, package, &dotnet, cancel, emit)?;
         let mut c = self.command(&dotnet);
-        c.args(["tool", "install", package, "--tool-path"]).arg(&tool);
-        let result = run_streamed(c, cancel, emit).and_then(|_| {
+        c.args(["tool", "install", package, "--tool-path"]).arg(&tool).args(["--verbosity", "normal"]);
+        if let Some(version) = &version {
+            c.args(["--version", version]);
+        }
+        let result = run_streamed_picking(c, cancel, emit, dotnet::nuget_errors).and_then(|_| {
             // The tool's apphost looks for .NET in the default location only; a
             // Homebrew / user-local SDK must be named through DOTNET_ROOT.
             let root = self.dotnet_root(&dotnet);
@@ -1222,6 +1262,59 @@ impl Tools {
             })
         });
         self.write_manifest(spec.name, &Manifest { version, source: Some(format!("nuget:{package}")) })
+    }
+
+    /// The `--version` to install `package` with: `None` for the latest, or the newest version
+    /// the installed SDK supports. Fails when there is no SDK, or no version runs on it.
+    fn dotnet_tool_version(
+        &self,
+        spec: &ToolSpec,
+        package: &str,
+        dotnet: &Path,
+        cancel: &CancellationToken,
+        emit: Emit,
+    ) -> IdeResult<Option<String>> {
+        let mut c = self.command(dotnet);
+        c.arg("--list-sdks");
+        let Some((true, out)) = run_quiet(c, Duration::from_secs(20)) else { return Ok(None) };
+        let Some(sdk) = dotnet::newest_sdk(&out) else {
+            return Err(IdeError::unavailable(format!(
+                "{} needs the .NET SDK, but `dotnet --list-sdks` lists none. Install it from {}",
+                spec.display,
+                dotnet::SDK_DOWNLOAD_URL
+            )));
+        };
+        let pick = self
+            .http()
+            .and_then(|http| dotnet::pick_tool_version(package, sdk.major, |url| http.get_text(url, cancel)));
+        match pick {
+            Ok(dotnet::ToolPick::Latest) => Ok(None),
+            Ok(dotnet::ToolPick::Older { version, latest, needs }) => {
+                emit(InstallEvent::Line {
+                    text: format!(
+                        "{package} {latest} needs the .NET {needs} SDK, found {}; installing {version}, the newest version that runs on it",
+                        sdk.version
+                    ),
+                });
+                Ok(Some(version))
+            }
+            Ok(dotnet::ToolPick::Incompatible { latest, needs }) => Err(IdeError::unavailable(format!(
+                "{} {latest} requires the .NET {needs} SDK; found {}. Install it from {}",
+                spec.display,
+                sdk.version,
+                dotnet::SDK_DOWNLOAD_URL
+            ))),
+            Err(e) if e.kind == ErrorKind::Cancelled => Err(e),
+            Err(e) => {
+                emit(InstallEvent::Line {
+                    text: format!(
+                        "Could not check which {package} version runs on .NET {}: {}",
+                        sdk.version, e.message
+                    ),
+                });
+                Ok(None)
+            }
+        }
     }
 
     /// The .NET install `dotnet` runs from: `Microsoft.NETCore.App 9.0.1 [<root>/shared/Microsoft.NETCore.App]`.
@@ -1386,26 +1479,10 @@ impl Tools {
                 sha256: Some(sha256.into()),
                 checksum_url: None,
             }),
-            ReleaseSource::GitHub { repo } => match http.get_text(&sources::github_latest_url(repo), cancel) {
-                Ok(json) => sources::github_pick(&json, assets, self.platform),
-                Err(e) if e.kind == ErrorKind::Cancelled => Err(e),
-                // Without a token the API allows 60 requests an hour per IP address, often used
-                // up behind a shared one (403/429); the release's web pages have no such limit.
-                Err(api) => self.resolve_github_web(http, repo, assets, cancel).map_err(|web| {
-                    if web.kind == ErrorKind::Cancelled {
-                        return web;
-                    }
-                    tracing::warn!("GitHub release lookup for {repo} failed: {api}; web pages: {web}");
-                    IdeError::new(
-                        api.kind,
-                        format!(
-                            "{}\nDownload it from {} and set its Path in Settings › Languages & Frameworks › Language Servers.",
-                            api.message,
-                            sources::github_latest_page(repo)
-                        ),
-                    )
-                }),
-            },
+            ReleaseSource::GitHub { repo } => self.resolve_github_release(http, repo, None, assets, cancel),
+            ReleaseSource::GitHubTag { repo, tag } => {
+                self.resolve_github_release(http, repo, Some(tag), assets, cancel)
+            }
             ReleaseSource::HashiCorp { product } => {
                 let json = http.get_text(&sources::hashicorp_latest_url(product), cancel)?;
                 sources::hashicorp_pick(&json, assets, self.platform)
@@ -1426,23 +1503,65 @@ impl Tools {
                 sources::openvsx_pick(&json, assets, self.platform)
             }
             ReleaseSource::MavenCentral { group, artifact } => {
+                if self.downloads.configured_registries_only {
+                    return Err(IdeError::unavailable(format!(
+                        "{group}:{artifact} is downloaded from Maven Central, and Settings › Tools › Download Mirrors \
+                         allows only the configured package registries"
+                    )));
+                }
                 let xml = http.get_text(&sources::maven_metadata_url(group, artifact), cancel)?;
                 sources::maven_pick(group, artifact, &xml)
             }
         }
     }
 
-    /// [`resolve_release`](Self::resolve_release) for a GitHub release, from its web pages.
+    fn resolve_github_release(
+        &self,
+        http: &Http,
+        repo: &str,
+        tag: Option<&str>,
+        assets: &[platform::AssetRule],
+        cancel: &CancellationToken,
+    ) -> IdeResult<sources::Download> {
+        let api_url = tag.map_or_else(|| sources::github_latest_url(repo), |tag| sources::github_tag_url(repo, tag));
+        match http.get_text(&api_url, cancel) {
+            Ok(json) => sources::github_pick(&json, assets, self.platform),
+            Err(e) if e.kind == ErrorKind::Cancelled => Err(e),
+            // Shared IP addresses can run out of unauthenticated API requests (403/429).
+            Err(api) => self.resolve_github_web(http, repo, tag, assets, cancel).map_err(|web| {
+                if web.kind == ErrorKind::Cancelled {
+                    return web;
+                }
+                let page = tag.map_or_else(|| sources::github_latest_page(repo), |tag| sources::github_tag_page(repo, tag));
+                tracing::warn!("GitHub release lookup for {repo} failed: {api}; web pages: {web}");
+                IdeError::new(
+                    api.kind,
+                    format!(
+                        "{}\nDownload it from {page} and set its Path in Settings › Languages & Frameworks › Language Servers.",
+                        api.message
+                    ),
+                )
+            }),
+        }
+    }
+
+    /// Resolve a GitHub release from its web pages when the API is unavailable.
     fn resolve_github_web(
         &self,
         http: &Http,
         repo: &str,
+        tag: Option<&str>,
         assets: &[platform::AssetRule],
         cancel: &CancellationToken,
     ) -> IdeResult<sources::Download> {
-        let page = http.effective_url(&sources::github_latest_page(repo), cancel)?;
-        let tag = sources::github_tag_from_url(&page)
-            .ok_or_else(|| IdeError::unavailable(format!("{repo} has no published release")))?;
+        let tag = match tag {
+            Some(tag) => tag.to_owned(),
+            None => {
+                let page = http.effective_url(&sources::github_latest_page(repo), cancel)?;
+                sources::github_tag_from_url(&page)
+                    .ok_or_else(|| IdeError::unavailable(format!("{repo} has no published release")))?
+            }
+        };
         let list = http.get_text(&sources::github_assets_page(repo, &tag), cancel)?;
         match sources::github_pick_web(repo, &tag, &list, None, assets, self.platform) {
             Err(e) if e.kind == ErrorKind::Unavailable => {
@@ -1462,8 +1581,12 @@ impl Tools {
         cancel: &CancellationToken,
         emit: Emit,
     ) -> IdeResult<()> {
-        let http = Http::new(&self.system_path)?;
-        emit(InstallEvent::Line { text: "Resolving the latest release…".into() });
+        let http = self.http()?;
+        let message = match source {
+            ReleaseSource::GitHubTag { tag, .. } => format!("Resolving release {tag}…"),
+            _ => "Resolving the latest release…".into(),
+        };
+        emit(InstallEvent::Line { text: message });
         let dl = self.resolve_release(&http, source, assets, cancel)?;
         emit(InstallEvent::Line { text: format!("Downloading {} ({})", dl.name, dl.url) });
         let staging = self.root.join(format!(".staging-{}", spec.name));
@@ -1599,7 +1722,7 @@ impl Tools {
     fn latest_version(&self, method: Method, cancel: &CancellationToken) -> IdeResult<Option<String>> {
         match method {
             Method::Release { source, assets, .. } => {
-                let http = Http::new(&self.system_path)?;
+                let http = self.http()?;
                 Ok(Some(self.resolve_release(&http, source, assets, cancel)?.version))
             }
             Method::Npm { packages } => {
@@ -1613,7 +1736,7 @@ impl Tools {
                 // on a slow registry takes several seconds per package, more when run side by side.
                 let out = match view(&[]) {
                     Some((true, out)) => Some(out),
-                    Some((false, out)) if is_npm_registry_miss(&out) => {
+                    Some((false, out)) if !self.downloads.configured_registries_only && is_npm_registry_miss(&out) => {
                         let extra = npm_public_registry_args([packages[0]], pnpm);
                         view(&extra).and_then(|(ok, retry)| ok.then_some(retry))
                     }
@@ -1621,7 +1744,10 @@ impl Tools {
                 };
                 match out {
                     Some(out) => Ok(out.lines().map(str::trim).rfind(|l| !l.is_empty()).map(String::from)),
-                    None => Err(IdeError::unavailable(format!("cannot look up the latest {}", packages[0]))),
+                    None => Err(IdeError::unavailable(format!(
+                        "cannot look up the latest {} with npm (it uses the registry of the npm configuration: `npm config get registry`)",
+                        packages[0]
+                    ))),
                 }
             }
             _ => Ok(None),
@@ -1752,6 +1878,11 @@ fn fetch_verified(
             });
         }
         let attempt = http.download(&candidate.url, &archive, dl.size, cancel, emit);
+        if let Some(mirror) = &candidate.mirror
+            && attempt.as_ref().err().is_none_or(|e| e.kind != ErrorKind::Cancelled)
+        {
+            mirror::report(mirror, attempt.is_ok());
+        }
         match attempt {
             Ok(()) => match check_sha256(&archive, dl, expected.as_deref(), candidate.mirror.is_some(), emit) {
                 Ok(()) => {

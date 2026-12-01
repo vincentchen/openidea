@@ -6,6 +6,7 @@ import { rootOf } from "./model";
 import {
   actionRows,
   defaultFolderOpen,
+  favoritesInAny,
   isFavoriteBranch,
   preferredMatch,
   prefixTreeRows,
@@ -63,6 +64,20 @@ export function widgetShowsRepo(repos: readonly Pick<RepoEntry, "head">[]): bool
   return !first || repos.some((r) => r.head !== first);
 }
 
+export function branchRepositoryRoots(
+  roots: readonly string[],
+  branchRoots: Readonly<Record<string, string>>,
+  current?: string | null,
+): string[] {
+  const repositories = new Map<string, string>();
+  for (const root of roots) {
+    const group = branchRoots[root] ?? root;
+    const previous = repositories.get(group);
+    if (!previous || root === current || (root === group && previous !== current)) repositories.set(group, root);
+  }
+  return [...repositories.values()];
+}
+
 export interface CommonBranch {
   name: string;
   remote: boolean;
@@ -73,25 +88,31 @@ export interface CommonBranch {
   upstream: boolean;
 }
 
+interface CommonBranchMatch extends CommonBranch {
+  /** Each repository's branch, in the input order. */
+  members: readonly Branch[];
+}
+
 /** Branches present in every repository (by name), local and remote, sorted like the single-repository lists. */
 export function commonBranches(
   branchesByRepo: readonly (readonly Branch[])[],
   favorites: readonly string[] | null = null,
-): { local: CommonBranch[]; remote: CommonBranch[] } {
+): { local: CommonBranchMatch[]; remote: CommonBranchMatch[] } {
   if (!branchesByRepo.length) return { local: [], remote: [] };
-  const pick = (sorted: (list: readonly Branch[]) => Branch[]): CommonBranch[] => {
+  const pick = (sorted: (list: readonly Branch[]) => Branch[]): CommonBranchMatch[] => {
     const [first, ...rest] = branchesByRepo;
     const others = rest.map((list) => new Map(list.map((b) => [`${b.remote}:${b.name}`, b])));
     return sorted(first!).flatMap((b) => {
-      const all = others.map((m) => m.get(`${b.remote}:${b.name}`));
-      if (all.some((x) => !x)) return [];
+      const members = [b, ...others.map((m) => m.get(`${b.remote}:${b.name}`)).filter((x) => x !== undefined)];
+      if (members.length !== branchesByRepo.length) return [];
       return [
         {
           name: b.name,
           remote: b.remote,
-          current: b.current && all.every((x) => x!.current),
+          current: members.every((x) => x.current),
           favorite: isFavoriteBranch(b, favorites),
-          upstream: !!b.upstream || all.some((x) => !!x!.upstream),
+          upstream: members.some((x) => !!x.upstream),
+          members,
         },
       ];
     });
@@ -118,7 +139,7 @@ export type RepoRow =
   | {
       type: "common";
       key: string;
-      branch: CommonBranch;
+      branch: CommonBranchMatch;
       /** Shown name: the last segment inside a folder. */
       label: string;
       depth: number;
@@ -146,7 +167,8 @@ export interface MultiRepoInput extends Omit<BranchTreeOptions, "expanded"> {
   actions: readonly PopupAction[];
   /** Groups / folders the user expanded or collapsed (`common:local`, `repo:remote`, `repo:folder:local:feat`…). */
   expanded: ReadonlyMap<string, boolean>;
-  favorites?: readonly string[] | null;
+  /** Root → its favorite branches. */
+  favorites?: (root: string) => readonly string[] | null;
   /** The current repository (of the active file), whose lists are shown when the repositories' branches differ. */
   current?: string | null;
   /** Recently checked-out branches (newest first). */
@@ -172,7 +194,7 @@ export function buildMultiRepoRows({
   query,
   actions,
   expanded,
-  favorites = null,
+  favorites = () => null,
   current = null,
   recent = [],
   tags = [],
@@ -195,6 +217,9 @@ export function buildMultiRepoRows({
     if (m !== false)
       repoRows.push({ type: "repo", key: `repo:${repo.root}`, repo, color: repoColorIndex(i), matches: m });
   });
+  // The repository this window works on comes first; the others keep their order (and colours).
+  const currentRow = repoRows.findIndex((r) => r.type === "repo" && r.repo.root === current);
+  if (currentRow > 0) repoRows.unshift(...repoRows.splice(currentRow, 1));
   blocks.push(repoRows);
 
   /** A group row followed (when expanded) by its children; nothing when it has none. */
@@ -218,11 +243,12 @@ export function buildMultiRepoRows({
     depth: number,
     grouped = groupByPrefix,
   ): RepoRow[] => {
+    const repoFavorites = favorites(repo.root);
     const items = list.flatMap((b): PrefixItem<Branch>[] => {
       const m = match(b.name);
       return m === false
         ? []
-        : [{ item: b, name: b.name, matches: m, pinned: b.current || isFavoriteBranch(b, favorites) }];
+        : [{ item: b, name: b.name, matches: m, pinned: b.current || isFavoriteBranch(b, repoFavorites) }];
     });
     return prefixTreeRows(items, {
       keyPrefix: `repo:folder:${kind}:`,
@@ -249,12 +275,12 @@ export function buildMultiRepoRows({
             label: r.label,
             depth: r.depth,
             matches: r.matches,
-            favorite: isFavoriteBranch(r.item, favorites),
+            favorite: isFavoriteBranch(r.item, repoFavorites),
           },
     );
   };
-  const commonRows = (list: readonly CommonBranch[], kind: "local" | "remote"): RepoRow[] => {
-    const items = list.flatMap((b): PrefixItem<CommonBranch>[] => {
+  const commonRows = (list: readonly CommonBranchMatch[], kind: "local" | "remote"): RepoRow[] => {
+    const items = list.flatMap((b): PrefixItem<CommonBranchMatch>[] => {
       const m = match(b.name);
       return m === false ? [] : [{ item: b, name: b.name, matches: m, pinned: b.current || b.favorite }];
     });
@@ -297,10 +323,14 @@ export function buildMultiRepoRows({
   const currentRepo = repos.find((r) => r.root === current) ?? repos[0];
   if (sync) {
     const loaded = repos.every((r) => branches[r.root]);
+    const lists = repos.map((r) => branches[r.root] ?? []);
     const common = loaded
       ? commonBranches(
-          repos.map((r) => branches[r.root]!),
-          favorites,
+          lists,
+          favoritesInAny(
+            lists.flat(),
+            repos.map((r) => favorites(r.root)),
+          ),
         )
       : { local: [], remote: [] };
     shown = new Set([...common.local, ...common.remote].map((b) => `${b.remote}:${b.name}`));
@@ -308,7 +338,8 @@ export function buildMultiRepoRows({
     group(groups, "common:remote", tx("Common Remote Branches"), commonRows(common.remote, "remote"), false);
   } else if (currentRepo) {
     const list = branches[currentRepo.root] ?? [];
-    const local = sortLocal(list, favorites);
+    const currentFavorites = favorites(currentRepo.root);
+    const local = sortLocal(list, currentFavorites);
     const recentList = q || !showRecent ? [] : recentLocal(local, recent);
     const name = currentRepo.name;
     const recentRows = branchRows(currentRepo, recentList, "recent", 1);
@@ -324,7 +355,7 @@ export function buildMultiRepoRows({
       groups,
       "repo:remote",
       tx`Remote Branches in ${name}`,
-      branchRows(currentRepo, sortRemote(list, favorites), "remote", 1),
+      branchRows(currentRepo, sortRemote(list, currentFavorites), "remote", 1),
       false,
     );
     if (showTags) {
@@ -345,8 +376,8 @@ export function buildMultiRepoRows({
       const list = branches[repo.root] ?? [];
       const own = (l: Branch[]) => l.filter((b) => !shown.has(`${b.remote}:${b.name}`));
       const rows = [
-        ...branchRows(repo, own(sortLocal(list, favorites)), "local", 0, false),
-        ...branchRows(repo, own(sortRemote(list, favorites)), "remote", 0, false),
+        ...branchRows(repo, own(sortLocal(list, favorites(repo.root))), "local", 0, false),
+        ...branchRows(repo, own(sortRemote(list, favorites(repo.root))), "remote", 0, false),
       ];
       if (rows.length) blocks.push([{ type: "section", key: `section:${repo.root}`, label: repo.name }, ...rows]);
     }

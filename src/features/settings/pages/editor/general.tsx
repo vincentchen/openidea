@@ -9,7 +9,7 @@ import { useEffect, useId, useState } from "react";
 import clsx from "clsx";
 import { commands, isTauri } from "@/platform/ipc";
 import { Checkbox, Icon, Radio, type IconName } from "@/ui";
-import { SearchLabel, Select } from "../../components/Form";
+import { Row, SearchLabel, Select } from "../../components/Form";
 import { useLabelMatch, useSearchQuery, useSetting } from "../../components/context";
 import { labelMatches } from "../../model/pages";
 import { editorPage } from "./kit";
@@ -24,10 +24,11 @@ const ms = (key: string, max = 5000) => ({ kind: "number" as const, key, min: 0,
 export function useLanguages(): Array<{ id: string; name: string }> {
   const [langs, setLangs] = useState<Array<{ id: string; name: string }>>([]);
   useEffect(() => {
-    if (!isTauri()) return;
     let live = true;
-    void commands
-      .languages()
+    const languages = isTauri()
+      ? commands.languages()
+      : import("@/editor/core/backend").then(({ docBackend }) => docBackend().languages());
+    void languages
       .then(
         (list) =>
           live && setLangs(list.map((l) => ({ id: l.id, name: l.name })).sort((a, b) => a.name.localeCompare(b.name))),
@@ -76,6 +77,17 @@ function LanguageChecks({ k, label, disabled }: { k: string; label: string; disa
 function BreadcrumbLanguages() {
   const [show] = useSetting<boolean>(`${P}.breadcrumbs.show`);
   return <LanguageChecks k={`${P}.breadcrumbs.disabledLanguages`} label="Show breadcrumbs for:" disabled={!show} />;
+}
+
+function StickyLanguages() {
+  const [show] = useSetting<boolean>(`${P}.stickyScroll`);
+  return (
+    <LanguageChecks
+      k={`${P}.codeEditing.stickyLinesDisabledLanguages`}
+      label="Show sticky lines for:"
+      disabled={!show}
+    />
+  );
 }
 
 function InlayLanguages() {
@@ -174,6 +186,23 @@ const GENERAL = editorPage({
           options: [
             { value: "center", label: "Prefer scrolling editor canvas to keep caret line centered" },
             { value: "minimize", label: "Prefer moving caret line to minimize editor scrolling" },
+          ],
+        },
+      ],
+    },
+    {
+      title: "Gutter",
+      items: [
+        {
+          t: "check",
+          key: `${P}.general.highlightModifiedLines`,
+          label: "Highlight modified lines in the gutter",
+          children: [
+            {
+              t: "check",
+              key: `${P}.general.highlightModifiedLinesInScrollbar`,
+              label: "Highlight modified lines in error stripe on the scrollbar",
+            },
           ],
         },
       ],
@@ -512,6 +541,7 @@ const FOLDING = editorPage({
         { t: "check", key: `${P}.folding.fileHeader`, label: "File header" },
         { t: "check", key: `${P}.folding.imports`, label: "Imports" },
         { t: "check", key: `${P}.folding.docComments`, label: "Documentation comments" },
+        { t: "check", key: `${P}.folding.goShortBlocks`, label: "Short Go error guards and case clauses" },
       ],
     },
   ],
@@ -581,6 +611,7 @@ const TABS = editorPage({
           t: "radio",
           key: `${P}.tabs.closingPolicy`,
           label: "When the tab limit is reached",
+          layout: "stacked",
           options: [
             { value: "unchanged", label: "Close non-modified files first" },
             { value: "lru", label: "Close least recently used files" },
@@ -590,6 +621,7 @@ const TABS = editorPage({
           t: "radio",
           key: `${P}.tabs.activateOnClose`,
           label: "When the current tab is closed, activate",
+          layout: "stacked",
           options: [
             { value: "left", label: "The tab on the left" },
             { value: "right", label: "The tab on the right" },
@@ -607,10 +639,11 @@ function TabRows() {
   const [overflow, setOverflow] = useSetting<string>(`${P}.tabs.oneRowOverflow`);
   const [placement] = useSetting<string>(`${P}.tabs.placement`);
   const matched = useLabelMatch("Show tabs in:");
-  const name = useId();
+  const rowsName = useId();
+  const overflowName = useId();
   // Vertical (left / right) tabs always scroll in one column.
   const disabled = placement === "none" || placement === "left" || placement === "right";
-  const radio = (label: string, checked: boolean, onChange: () => void, off = disabled) => (
+  const radio = (name: string, label: string, checked: boolean, onChange: () => void, off = disabled) => (
     <label className={clsx(styles.radio, off && styles.dim)}>
       <input type="radio" name={name} checked={checked} disabled={off} onChange={onChange} />
       <SearchLabel text={label} />
@@ -618,30 +651,36 @@ function TabRows() {
   );
   return (
     <div
-      className={clsx(styles.radioBlock, matched && styles.matched)}
+      className={clsx(styles.radioBlock, styles.stackedRadioBlock, matched && styles.matched)}
       role="radiogroup"
       aria-label={tx("Show tabs in")}
     >
       <div className={clsx(styles.radioLabel, disabled && styles.dim)}>
         <SearchLabel text="Show tabs in" />:
       </div>
-      <div className={styles.radios}>
-        {radio("One row, and if tabs don't fit:", !multiple, () => setMultiple(false))}
-        <div className={styles.children} role="radiogroup" aria-label={tx("If tabs don't fit")}>
+      <div className={clsx(styles.radios, styles.stackedRadios)}>
+        {radio(rowsName, "One row, and if tabs don't fit:", !multiple, () => setMultiple(false))}
+        <div
+          className={clsx(styles.children, styles.tabOverflowChoices)}
+          role="radiogroup"
+          aria-label={tx("If tabs don't fit")}
+        >
           {radio(
+            overflowName,
             "Scroll the tabs panel",
-            !multiple && overflow !== "squeeze",
+            overflow !== "squeeze",
             () => setOverflow("scroll"),
             disabled || multiple,
           )}
           {radio(
+            overflowName,
             "Squeeze tabs",
-            !multiple && overflow === "squeeze",
+            overflow === "squeeze",
             () => setOverflow("squeeze"),
             disabled || multiple,
           )}
         </div>
-        {radio("Multiple rows", multiple, () => setMultiple(true))}
+        {radio(rowsName, "Multiple rows", multiple, () => setMultiple(true))}
       </div>
     </div>
   );
@@ -657,12 +696,8 @@ const CLOSE_POSITIONS = [
 function CloseButtonPosition() {
   const [show, setShow] = useSetting<boolean>(`${P}.tabs.showCloseButton`);
   const [position, setPosition] = useSetting<string>(`${P}.tabs.closeButtonPosition`);
-  const matched = useLabelMatch("Close button position:");
   return (
-    <div className={clsx(styles.check, matched && styles.matched)}>
-      <span>
-        <SearchLabel text="Close button position:" />
-      </span>
+    <Row label="Close button position">
       <Select
         value={show ? (position === "left" ? "left" : "right") : "none"}
         options={CLOSE_POSITIONS}
@@ -672,7 +707,7 @@ function CloseButtonPosition() {
           if (v !== "none") setPosition(v);
         }}
       />
-    </div>
+    </Row>
   );
 }
 
@@ -771,7 +806,20 @@ const SMART_KEYS = editorPage({
   id: "editor.general.smartKeys",
   title: "Smart Keys",
   order: 9,
-  keywords: ["brackets", "quotes", "home", "camel humps", "paste", "indent"],
+  keywords: [
+    "brackets",
+    "quotes",
+    "home",
+    "camel humps",
+    "copy",
+    "cut",
+    "clipboard",
+    "line",
+    "paste",
+    "whitespace",
+    "indent",
+    "semicolon",
+  ],
   sections: [
     {
       items: [
@@ -791,7 +839,42 @@ const SMART_KEYS = editorPage({
         },
         { t: "check", key: `${P}.smartKeys.surroundSelection`, label: "Surround selection on typing quote or brace" },
         { t: "check", key: `${P}.smartKeys.tabOutOfPair`, label: "Jump outside closing bracket/quote with Tab" },
+        {
+          t: "check",
+          key: `${P}.smartKeys.semicolonAtStatementEnd`,
+          label: "Move ';' typed before ')' to the end of the statement",
+          hint: "In foo(bar|), typing ; gives foo(bar);|. Only when nothing but ) follows the caret; not in for headers, strings or comments.",
+        },
         { t: "check", key: `${P}.smartKeys.simultaneousTagEditing`, label: "Simultaneous <tag></tag> editing" },
+      ],
+    },
+    {
+      title: "Line Copy and Paste",
+      items: [
+        {
+          t: "check",
+          key: `${P}.smartKeys.copyLineWhenNoSelection`,
+          label: "Don't copy/cut the current line when invoking Copy or Cut with no selection",
+          invert: true,
+          children: [
+            {
+              t: "check",
+              key: `${P}.smartKeys.selectCopiedLine`,
+              label: "Don't select the copied line after invoking Copy with no selection",
+              invert: true,
+            },
+          ],
+        },
+        {
+          t: "select",
+          key: `${P}.smartKeys.linePasteMode`,
+          label: "When pasting a line copied with no selection",
+          options: [
+            { value: "above", label: "Paste above the caret line" },
+            { value: "caret", label: "Paste at the caret line" },
+            { value: "trim", label: "Trim if pasted in the middle of a line" },
+          ],
+        },
       ],
     },
     {
@@ -871,7 +954,7 @@ const STICKY = editorPage({
   id: "editor.general.stickyLines",
   title: "Sticky Lines",
   order: 10,
-  keywords: ["sticky scroll"],
+  keywords: ["sticky scroll", "Markdown"],
   sections: [
     {
       items: [
@@ -883,6 +966,7 @@ const STICKY = editorPage({
             { t: "number", key: `${P}.codeEditing.stickyLinesMax`, label: "Maximum number of lines", min: 1, max: 20 },
           ],
         },
+        { t: "custom", label: "Show sticky lines for:", keywords: ["languages"], component: StickyLanguages },
       ],
     },
   ],

@@ -110,7 +110,8 @@ for line in sys.stdin:
         cursor = request['params']['cursor']
         model = 'one' if cursor is None else 'two'
         result = {'data': [{'id': model, 'isDefault': cursor is None,
-            'defaultReasoningEffort': 'low', 'supportedReasoningEfforts': [{'reasoningEffort': 'low'}]}],
+            'defaultReasoningEffort': 'low', 'supportedReasoningEfforts': [{'reasoningEffort': 'low'}],
+            'serviceTiers': [{'id': 'fast', 'name': 'Fast', 'description': ''}] if cursor is None else []}],
             'nextCursor': 'second-page' if cursor is None else None}
     else:
         raise RuntimeError('must not create a thread or prompt: ' + method)
@@ -125,6 +126,7 @@ for line in sys.stdin:
         driver: crate::provider::Driver::Codex,
         command: script.to_string_lossy().into_owned(),
         args: Vec::new(),
+        additional_args_len: 0,
         env: Vec::new(),
         login_hint: String::new(),
         source: crate::AgentSource::Builtin,
@@ -138,6 +140,9 @@ for line in sys.stdin:
         .collect();
     assert_eq!(models, ["one", "two"]);
     assert_eq!(found.levels.keys().map(String::as_str).collect::<Vec<_>>(), ["one", "two"]);
+    assert!(found.config.iter().any(|o| o.id == SERVICE_TIER));
+    assert!(found.levels["one"].iter().any(|o| o.id == SERVICE_TIER));
+    assert!(found.levels["two"].iter().all(|o| o.id != SERVICE_TIER));
     let requests = std::fs::read_to_string(tmp.path().join("requests")).unwrap();
     let requests: Vec<Value> = requests.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
     assert_eq!(
@@ -162,6 +167,72 @@ for line in sys.stdin:
 
 // ---- Pure translations -------------------------------------------------------------
 
+#[test]
+fn fast_is_offered_only_when_the_model_advertises_it() {
+    for capability in [
+        json!({ "additionalSpeedTiers": ["fast"] }),
+        json!({ "serviceTiers": [{ "id": "fast", "name": "Fast", "description": "" }] }),
+        json!({ "serviceTiers": [{ "id": "priority", "name": "Fast", "description": "" }] }),
+    ] {
+        let mut model = json!({ "id": "supported", "isDefault": true });
+        model.as_object_mut().unwrap().extend(capability.as_object().unwrap().clone());
+        let models = models_of(&json!({ "data": [model, { "id": "unsupported" }] }));
+        let mut settings = Settings::of(&json!({}), &models);
+        let options = config_options(&models, &settings);
+        let fast = options.as_array().unwrap().iter().find(|o| o["id"] == "service_tier").expect("Fast option");
+        assert_eq!(fast["category"], "model_config");
+        assert_eq!(fast["currentValue"], "false");
+        assert!(settings.set(&models, "service_tier", "true").is_ok());
+        assert!(settings.set(&models, "service_tier", "invalid").is_err());
+        let selected = settings.service_tier_override(&models).map(str::to_owned);
+        settings.set(&models, "model", "unsupported").unwrap();
+        assert!(config_options(&models, &settings).as_array().unwrap().iter().all(|o| o["id"] != "service_tier"));
+        assert!(settings.set(&models, "service_tier", "true").is_err());
+        assert_eq!(settings.service_tier_override(&models), Some("default"));
+        settings.set(&models, "model", "supported").unwrap();
+        assert_eq!(settings.service_tier_override(&models), selected.as_deref());
+        let options = config_options(&models, &settings);
+        assert_eq!(
+            options.as_array().unwrap().iter().find(|o| o["id"] == SERVICE_TIER).unwrap()["currentValue"],
+            "true"
+        );
+    }
+    for capability in [json!({}), json!({ "additionalSpeedTiers": [] }), json!({ "serviceTiers": [] })] {
+        let mut model = json!({ "id": "old", "isDefault": true });
+        model.as_object_mut().unwrap().extend(capability.as_object().unwrap().clone());
+        let models = models_of(&json!({ "data": [model] }));
+        let settings = Settings::of(&json!({}), &models);
+        assert!(config_options(&models, &settings).as_array().unwrap().iter().all(|o| o["id"] != "service_tier"));
+    }
+}
+
+#[test]
+fn fast_defaults_do_not_become_user_overrides() {
+    let models = models_of(&json!({ "data": [{
+        "id": "m", "isDefault": true, "defaultServiceTier": "fast",
+        "serviceTiers": [{ "id": "fast", "name": "Fast", "description": "" }]
+    }] }));
+    for (reported, current) in [
+        (json!({}), "true"),
+        (json!({ "serviceTier": null }), "false"),
+        (json!({ "serviceTier": "fast" }), "true"),
+        (json!({ "serviceTier": "priority" }), "true"),
+        (json!({ "serviceTier": "default" }), "false"),
+    ] {
+        let mut settings = Settings::of(&reported, &models);
+        let options = config_options(&models, &settings);
+        assert_eq!(
+            options.as_array().unwrap().iter().find(|o| o["id"] == SERVICE_TIER).unwrap()["currentValue"],
+            current
+        );
+        assert_eq!(settings.service_tier_override(&models), None);
+        settings.set(&models, SERVICE_TIER, "true").unwrap();
+        assert_eq!(settings.service_tier_override(&models), Some("fast"));
+        settings.set(&models, SERVICE_TIER, "false").unwrap();
+        assert_eq!(settings.service_tier_override(&models), Some("default"));
+    }
+}
+
 fn models() -> Vec<ModelInfo> {
     models_of(&json!({"data": [
         {"id": "big", "model": "big", "displayName": "Big", "description": "d", "hidden": false, "isDefault": true,
@@ -185,6 +256,8 @@ fn settings_follow_the_thread_and_the_models() {
         Settings {
             model: "big".into(),
             effort: Some("low".into()),
+            service_tier: None,
+            fast_override: None,
             mode: Mode::Ask,
             collaboration_mode: DEFAULT_COLLABORATION_MODE.into(),
             collaboration_mode_override: None,
@@ -383,6 +456,90 @@ fn failures_are_classified() {
 }
 
 #[test]
+fn failed_turns_preserve_codex_error_diagnostics() {
+    let policy = json!({
+        "message": "This content was flagged for possible cybersecurity risk.",
+        "additionalDetails": "Contact support if this is unexpected.",
+        "codexErrorInfo": "cyberPolicy"
+    });
+    let expected = "This content was flagged for possible cybersecurity risk.\nContact support if this is unexpected.\nCodex error: cyberPolicy";
+    for (turn_error, last_error) in [(policy.clone(), None), (Value::Null, Some(policy.clone()))] {
+        let failure = stop_reason(&json!({ "status": "failed", "error": turn_error }), last_error, None).unwrap_err();
+        assert_eq!(failure.code, codes::INTERNAL_ERROR);
+        assert_eq!(failure.message, expected);
+    }
+    // A completed turn's own error wins over an older error notification.
+    let failure = stop_reason(
+        &json!({ "status": "failed", "error": policy }),
+        Some(json!({ "message": "An earlier retry failed.", "codexErrorInfo": "other" })),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(failure.message, expected);
+}
+
+#[test]
+fn failed_turn_diagnostics_include_string_and_structured_error_codes() {
+    for (value, expected) in [
+        (
+            json!({ "message": "Context is full.", "codexErrorInfo": "contextWindowExceeded" }),
+            "Context is full.\nCodex error: contextWindowExceeded",
+        ),
+        (
+            json!({ "message": "The stream disconnected.", "codexErrorInfo": { "responseStreamDisconnected": { "httpStatusCode": 502 } } }),
+            "The stream disconnected.\nCodex error: responseStreamDisconnected (HTTP 502)",
+        ),
+        (
+            json!({ "message": "Failed\nbecause", "additionalDetails": "because", "codexErrorInfo": null }),
+            "Failed\nbecause",
+        ),
+        (
+            json!({ "message": "  ", "additionalDetails": "  Details  ", "codexErrorInfo": "cyberPolicy" }),
+            "Codex failed\nDetails\nCodex error: cyberPolicy",
+        ),
+        (json!({ "message": "Failed", "codexErrorInfo": "" }), "Failed"),
+        (json!({}), "Codex failed"),
+    ] {
+        assert_eq!(error_message(&value), expected);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn policy_failure_is_forwarded_over_acp_with_its_original_diagnostics() {
+    for notification_only in [false, true] {
+        let mut transcript = load(Scenario::UsageLimit.file());
+        let policy = json!({
+            "message": "This content was flagged for possible cybersecurity risk.",
+            "additionalDetails": "Contact support if this is unexpected.",
+            "codexErrorInfo": "cyberPolicy"
+        });
+        for (out, frame) in &mut transcript.frames {
+            if *out {
+                continue;
+            }
+            match frame["method"].as_str() {
+                Some("error") => frame["params"]["error"] = policy.clone(),
+                Some("turn/completed") => {
+                    frame["params"]["turn"]["error"] = if notification_only { Value::Null } else { policy.clone() }
+                }
+                _ => {}
+            }
+        }
+        let (results, _client, _frames, _meta, _codex) = replay_transcript(Scenario::Simple, transcript).await;
+        match result(&results, "prompt") {
+            Err(RpcError::Server { code, message, .. }) => {
+                assert_eq!(*code, codes::INTERNAL_ERROR);
+                assert_eq!(
+                    message,
+                    "This content was flagged for possible cybersecurity risk.\nContact support if this is unexpected.\nCodex error: cyberPolicy"
+                );
+            }
+            response => panic!("the failed turn must reach the task as an error, got {response:?}"),
+        }
+    }
+}
+
+#[test]
 fn approvals_offer_what_codex_offers_and_always_a_decline() {
     let params = json!({"availableDecisions": ["accept",
         {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["/bin/bash", "-lc", "make"]}},
@@ -471,6 +628,39 @@ fn history_replays_turns() {
         ["user_message_chunk", "agent_thought_chunk", "agent_message_chunk", "tool_call", "tool_call_update"]
     );
     assert_eq!(updates[4]["status"], "completed");
+}
+
+#[test]
+fn viewed_generated_and_attached_images_carry_their_pixels() {
+    let dir = tempfile::tempdir().unwrap();
+    let png = dir.path().join("shot.png");
+    std::fs::write(&png, b"\x89PNG\r\n").unwrap();
+    let png_path = png.to_str().unwrap();
+    let encoded = "iVBORw0K";
+    let view = json!({"id": "v", "type": "imageView", "path": png_path});
+    assert!(tool_call(&view, false, None, None).unwrap().get("content").is_none());
+    let image = &tool_call(&view, true, None, None).unwrap()["content"][0]["content"];
+    assert_eq!((image["type"].as_str(), image["data"].as_str()), (Some("image"), Some(encoded)));
+    let missing = json!({"id": "v", "type": "imageView", "path": dir.path().join("gone.png")});
+    assert!(tool_call(&missing, true, None, None).unwrap().get("content").is_none());
+    let inline = json!({"id": "g", "type": "imageGeneration", "status": "completed", "result": encoded});
+    let image = &tool_call(&inline, true, None, None).unwrap()["content"][0]["content"];
+    assert_eq!((image["mimeType"].as_str(), image["data"].as_str()), (Some("image/png"), Some(encoded)));
+    let saved =
+        json!({"id": "g", "type": "imageGeneration", "status": "completed", "fileId": "f", "savedPath": png_path});
+    assert_eq!(tool_call(&saved, true, None, None).unwrap()["content"][0]["content"]["data"], encoded);
+
+    let thread = json!({"turns": [{"items": [{"type": "userMessage", "id": "u", "content": [
+        {"type": "image", "url": "data:image/jpeg;base64,/9j/"},
+        {"type": "image", "url": "https://example.com/a.png"},
+        {"type": "localImage", "path": png_path},
+        {"type": "localImage", "path": "/gone.png"}
+    ]}]}]});
+    let contents: Vec<Value> = history(&thread, None).into_iter().map(|u| u["content"].clone()).collect();
+    assert_eq!(contents[0], json!({"type": "image", "mimeType": "image/jpeg", "data": "/9j/"}));
+    assert_eq!(contents[1]["type"], "resource_link");
+    assert_eq!(contents[2], json!({"type": "image", "mimeType": "image/png", "data": encoded}));
+    assert_eq!(contents[3], json!({"type": "text", "text": "/gone.png"}));
 }
 
 #[test]
@@ -615,6 +805,7 @@ enum Scenario {
     Steer,
     Simple,
     MultiTurn,
+    ServiceTier { first: Option<bool>, second: Option<bool> },
     Approvals,
     UsageLimit,
     Subagent,
@@ -633,6 +824,7 @@ impl Scenario {
             Scenario::Steer => "steer",
             Scenario::Simple => "simple",
             Scenario::MultiTurn => "multi_turn",
+            Scenario::ServiceTier { .. } => "multi_turn",
             Scenario::Approvals => "approvals",
             Scenario::UsageLimit => "usage_limit",
             Scenario::Subagent => "subagent",
@@ -738,6 +930,16 @@ async fn drive(scenario: Scenario, acp: &Peer, client: &Client, cwd: &str, threa
             out.push(("model", request(acp, "session/set_config_option", set(MODEL, "gpt-5.5")).await));
             out.push(("effort", request(acp, "session/set_config_option", set(EFFORT, "high")).await));
             out.push(("second", request(acp, "session/prompt", prompt("Reply with: two")).await));
+        }
+        Scenario::ServiceTier { first, second } => {
+            for (label, choice) in [("first", first), ("second", second)] {
+                if let Some(fast) = choice {
+                    request(acp, "session/set_config_option", set(SERVICE_TIER, if fast { "true" } else { "false" }))
+                        .await
+                        .expect("the model advertises Fast");
+                }
+                out.push((label, request(acp, "session/prompt", prompt("Reply with: hi")).await));
+            }
         }
         Scenario::Approvals => {
             client.answers.lock().extend([Some("accept"), None]);
@@ -1272,6 +1474,44 @@ fn thread_names_are_the_first_line_of_the_reply() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn fast_selection_reaches_the_first_and_next_turn_and_standard_clears_it() {
+    for (first, second, expected) in [
+        (Some(true), Some(false), [Some("fast"), Some("default")]),
+        (Some(false), Some(true), [Some("default"), Some("fast")]),
+        (Some(true), None, [Some("fast"), Some("fast")]),
+        (None, None, [None, None]),
+    ] {
+        let scenario = Scenario::ServiceTier { first, second };
+        let mut transcript = load(scenario.file());
+        for (out, frame) in &mut transcript.frames {
+            if *out {
+                continue;
+            }
+            if let Some(models) = frame.pointer_mut("/result/data").and_then(Value::as_array_mut) {
+                for model in models {
+                    model["serviceTiers"] = json!([{ "id": "fast", "name": "Fast", "description": "" }]);
+                    model["defaultServiceTier"] = json!("fast");
+                }
+            }
+            if frame.pointer("/result/thread").is_some() {
+                frame["result"]["serviceTier"] = json!("fast");
+            }
+        }
+        let (results, _client, frames, _meta, _codex) = replay_transcript(scenario, transcript).await;
+        assert!(result(&results, "first").is_ok());
+        assert!(result(&results, "second").is_ok());
+        let starts = sent(&frames, "turn/start");
+        assert_eq!(starts.len(), 2);
+        for (start, expected) in starts.iter().zip(expected) {
+            assert_eq!(start["params"].get("serviceTier"), expected.map(|value| json!(value)).as_ref());
+            assert!(start["params"].get("serviceTierForTurn").is_none());
+        }
+        assert!(sent(&frames, "turn/settings/update").is_empty());
+        assert!(sent(&frames, "config/value/write").is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn settings_apply_to_the_next_turn() {
     let (results, client, frames, _) = replay(Scenario::MultiTurn).await;
     let session = session_of(&results, "new");
@@ -1452,6 +1692,57 @@ async fn goal_commands_set_pause_resume_and_clear_through_app_server() {
         let mut expected = params;
         expected["threadId"] = json!(session);
         assert_eq!(sent[0]["params"], expected, "{prompt}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn memories_commands_read_toggle_and_reset_through_app_server() {
+    for (prompt, method, has_thread_id, expected_params, result, expected_text) in [
+        (
+            "/memories",
+            "thread/memory/read",
+            true,
+            json!({ "threadId": "s" }),
+            json!({ "summary": "Remembered: run targeted tests first." }),
+            "Remembered: run targeted tests first.",
+        ),
+        (
+            "/memories show",
+            "thread/memory/read",
+            true,
+            json!({ "threadId": "s" }),
+            json!({ "summary": null }),
+            "No consolidated memories for this thread yet.",
+        ),
+        (
+            "/memories on",
+            "thread/memoryMode/set",
+            true,
+            json!({ "threadId": "s", "mode": "enabled" }),
+            json!({}),
+            "Memory generation enabled for this thread.",
+        ),
+        (
+            "/memories off",
+            "thread/memoryMode/set",
+            true,
+            json!({ "threadId": "s", "mode": "disabled" }),
+            json!({}),
+            "Memory generation disabled for this thread.",
+        ),
+        ("/memories reset", "memory/reset", false, Value::Null, json!({}), "Reset local Codex memories."),
+    ] {
+        let (results, client, frames, _meta, _codex) =
+            replay_transcript(Scenario::Command(prompt), command_transcript(&[(method, result)])).await;
+        let session = session_of(&results, "new");
+        let sent = sent(&frames, method);
+        assert_eq!(sent.len(), 1, "{prompt}");
+        let mut expected = expected_params;
+        if has_thread_id {
+            expected["threadId"] = json!(session);
+            assert_eq!(sent[0]["params"], expected, "{prompt}");
+        }
+        assert_eq!(client.text(&session, "agent_message_chunk"), expected_text, "{prompt}");
     }
 }
 
@@ -1844,6 +2135,83 @@ fn skills_become_commands_with_their_invocation_names() {
     let commands = crate::config::commands_of(&update, "codex");
     assert!(commands.iter().all(|c| c.source == crate::AgentCommandSource::Skill));
     assert_eq!(commands[0].name, "$review");
+    let builtins = builtin_commands();
+    let goal = builtins.iter().find(|c| c.name == "goal").unwrap();
+    assert_eq!(goal.choices.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["clear", "pause", "resume"]);
+    let memories = builtins.iter().find(|c| c.name == "memories").unwrap();
+    assert_eq!(memories.choices.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["show", "on", "off", "reset"]);
+    let mcp = builtins.iter().find(|c| c.name == "mcp").unwrap();
+    assert_eq!(mcp.choices.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["reconnect"]);
     assert!(skill_commands(&json!({"data": []})).unwrap()["availableCommands"].as_array().unwrap().is_empty());
     assert!(skill_commands(&json!({})).is_none());
+}
+
+#[test]
+fn workspace_roots_join_the_thread_roots() {
+    let params = json!({ "cwd": "/w/api", "mcpServers": [], "additionalDirectories": ["/w/web"] });
+    let mut request = json!({});
+    apply_thread_config(&params, &mut request);
+    assert_eq!(request["runtimeWorkspaceRoots"], json!(["/w/api", "/w/web"]));
+    let mut request = json!({});
+    apply_thread_config(&json!({ "cwd": "/w/api", "mcpServers": [] }), &mut request);
+    assert!(request.get("runtimeWorkspaceRoots").is_none());
+
+    let mut mem_req = json!({});
+    apply_thread_config(
+        &json!({
+            "cwd": "/w/api",
+            "mcpServers": [],
+            "_meta": {
+                "openidea": {
+                    "skills": { "codexOff": [["noisy", "/repo/.agents/skills/noisy/SKILL.md"]] },
+                    "memory": {
+                        "codexUseMemories": true,
+                        "codexGenerateMemories": false,
+                        "codexDeveloperInstructions": "## Memory (style)\nUse targeted selectors."
+                    }
+                }
+            }
+        }),
+        &mut mem_req,
+    );
+    assert_eq!(mem_req["config"]["memories"], json!({ "use_memories": true, "generate_memories": false }));
+    assert_eq!(mem_req["config"]["developer_instructions"], "## Memory (style)\nUse targeted selectors.");
+    assert_eq!(mem_req["config"]["skills"]["config"][0]["enabled"], false);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ephemeral_session_starts_an_ephemeral_thread() {
+    for ephemeral in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().to_string_lossy().into_owned();
+        let server = Arc::new(TrustServer {
+            cwd: cwd.clone(),
+            disabled: false,
+            other_project: false,
+            write_error: false,
+            overridden: false,
+            calls: Mutex::default(),
+        });
+        let client = Arc::new(Client::default());
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let (read, write) = tokio::io::split(theirs);
+        let native = Peer::connect_framed(read, write, server.clone(), Framing::Lines);
+        let acp = attach(client.clone(), |events| {
+            let (read, write) = tokio::io::split(ours);
+            Ok(Peer::connect_framed(read, write, events, Framing::Lines))
+        })
+        .unwrap();
+        request(&acp, "initialize", json!({})).await.unwrap();
+        let mut params = json!({"cwd": cwd, "mcpServers": []});
+        if ephemeral {
+            params["_meta"] = json!({"openidea": {"ephemeral": true}});
+        }
+        request(&acp, "session/new", params).await.unwrap();
+        let calls = server.calls.lock();
+        let (_, start) = calls.iter().find(|(m, _)| m == "thread/start").unwrap();
+        assert_eq!(start.get("ephemeral"), ephemeral.then_some(&Value::Bool(true)), "{start}");
+        drop(calls);
+        acp.kill();
+        native.kill();
+    }
 }

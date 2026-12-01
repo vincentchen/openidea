@@ -1,6 +1,8 @@
 //! The remote protocol end to end: a server on one side of an in-memory pipe,
 //! a JSON-RPC client on the other.
 
+mod common;
+
 use ide_host::rpc::{self, ChannelMessage, Dispatcher, EventMessage, Invoke, ServerInfo};
 use ide_host::{Host, HostConfig};
 use ide_jsonrpc::{Handler, Peer};
@@ -54,15 +56,8 @@ async fn serves_projects_files_documents_search_and_runs() {
     let peer_slot = Arc::new(OnceLock::new());
     let sink_peer = peer_slot.clone();
     let host = Arc::new(Host::new(HostConfig {
-        config_dir: base.join("config"),
-        data_dir: base.join("data"),
-        local_data_dir: base.join("data"),
-        languages: Arc::new(ide_language::LanguageRegistry::load(None).unwrap()),
-        syntax: Arc::default(),
         sink_for: Box::new(move |w| rpc::event_sink(sink_peer.clone(), Some(w.to_owned()))),
-        owner: |w| w,
-        runtime: tokio::runtime::Handle::current(),
-        project_environment: false,
+        ..common::host_config(&base)
     }));
     let (client_io, server_io) = tokio::io::duplex(1 << 20);
     let (sr, sw) = tokio::io::split(server_io);
@@ -74,18 +69,34 @@ async fn serves_projects_files_documents_search_and_runs() {
     let info: ServerInfo = peer.request("initialize", json!({ "version": rpc::PROTOCOL_VERSION }), None).await.unwrap();
     assert_eq!(info.protocol, rpc::PROTOCOL_VERSION);
 
+    let scratch_path = base.join("data/scratches");
+    assert!(!scratch_path.exists());
+    let expected = serde_json::to_value(ide_core::IpcPath::from(scratch_path.clone())).unwrap();
+    assert_eq!(invoke(&peer, "fs_scratches_dir", json!({})).await.unwrap(), expected);
+    assert!(scratch_path.is_dir());
+    assert_eq!(invoke(&peer, "fs_scratches_dir", json!({})).await.unwrap(), expected);
+
     let opened = invoke(&peer, "open_project", json!({ "path": project })).await.unwrap();
     assert_eq!(opened["name"], "demo");
     assert_eq!(opened["trusted"], false);
     invoke(&peer, "index_status", json!({})).await.unwrap();
+    let metrics = invoke(&peer, "host_metrics", json!({ "includeProcesses": true })).await.unwrap();
+    assert!(metrics["cpuCores"].as_u64().unwrap() >= 1);
+    assert_eq!(metrics["processes"][0]["label"], "Backend");
     assert_eq!(invoke(&peer, "lsp_servers", json!({})).await.unwrap(), json!([]));
     invoke(&peer, "lsp_resend_diagnostics", json!({})).await.unwrap();
     let files = invoke(&peer, "find_files", json!({"query": "main", "limit": 10})).await.unwrap();
     assert!(files.is_array());
-    for command in
-        ["build_sync", "run_start", "sdk_locate_tools", "notebook_execute", "debug_start", "agent_refresh_models"]
-    {
-        let error = invoke(&peer, command, json!({})).await.unwrap_err();
+    for (command, args) in [
+        ("build_sync", json!({})),
+        ("run_start", json!({})),
+        ("sdk_locate_tools", json!({})),
+        ("notebook_execute", json!({})),
+        ("debug_start", json!({})),
+        ("agent_refresh_models", json!({})),
+        ("host_end_process", json!({ "pid": 1 })),
+    ] {
+        let error = invoke(&peer, command, args).await.unwrap_err();
         assert!(error.message.contains("Restricted Mode"), "{command}: {error:?}");
     }
     let call = Invoke { window: "unknown".into(), cmd: "coverage_collect".into(), args: json!({}) };
@@ -184,8 +195,7 @@ async fn serves_projects_files_documents_search_and_runs() {
     std::fs::write(right.join("中文.bin"), [0, 254, 1]).unwrap();
     assert_eq!(invoke(&peer, "fs_entry_kind", json!({"path": left})).await.unwrap(), "dir");
     assert_eq!(invoke(&peer, "fs_entry_kind", json!({"path": left.join("中文.bin")})).await.unwrap(), "file");
-    let compare_args =
-        |request| json!({"left": left, "right": right, "request": request, "onProgress": {"$channel": 520}});
+    let compare_args = |request| json!({"left": left, "right": right, "mode": "content", "request": request, "onProgress": {"$channel": 520}});
     let rows = invoke(&peer, "fs_compare_directories", compare_args(520)).await.unwrap();
     assert_eq!(rows[0]["status"], "different");
     assert!(client.channels.lock().iter().any(|c| c.id == 520 && c.data["compared"] == 1));
@@ -270,6 +280,9 @@ async fn serves_projects_files_documents_search_and_runs() {
             .await
             .unwrap();
     assert_eq!(env["DOCKER_HOST"], "unix:///run/user/1/docker.sock");
+    // Services › Docker commands are served by the project host too.
+    assert!(Dispatcher::standard().commands().contains(&"docker_snapshot"));
+    assert_eq!(invoke(&peer, "docker_settings", json!({})).await.unwrap()["connections"], json!([]));
 
     // Real project-host ignore writes travel through the remote command dispatcher.
     assert!(Dispatcher::standard().commands().contains(&"vcs_add_to_ignore"));
@@ -306,6 +319,18 @@ async fn serves_projects_files_documents_search_and_runs() {
     let found = client.channels.lock().iter().filter(|c| c.id == 1).map(|c| c.data.clone()).collect::<Vec<_>>();
     assert!(found.iter().any(|d| d["type"] == "file"), "{found:?}");
     assert_eq!(found.last().unwrap()["type"], "done");
+
+    // HTTP Client requests and their history are served by the project host.
+    let history = invoke(&peer, "http_history", json!({})).await.unwrap();
+    assert_eq!(history, json!([]));
+    let curl = invoke(
+        &peer,
+        "http_curl",
+        json!({ "path": null, "text": "GET http://localhost/x\n", "index": 0, "env": null }),
+    )
+    .await
+    .unwrap();
+    assert!(curl.as_str().unwrap().contains("http://localhost/x"), "{curl}");
 
     // A run's output streams through a channel and its exit is an event.
     let config = json!({ "id": "echo", "name": "echo", "kind": "shell", "command": "echo", "args": ["remote-hi"],
@@ -349,15 +374,8 @@ async fn local_deployment_runs_on_the_project_host() {
     let slot = Arc::new(OnceLock::new());
     let sink_slot = slot.clone();
     let host = Arc::new(Host::new(HostConfig {
-        config_dir: tmp.path().join("config"),
-        data_dir: tmp.path().join("data"),
-        local_data_dir: tmp.path().join("data"),
-        languages: Arc::new(ide_language::LanguageRegistry::load(None).unwrap()),
-        syntax: Arc::default(),
         sink_for: Box::new(move |w| rpc::event_sink(sink_slot.clone(), Some(w.to_owned()))),
-        owner: |w| w,
-        runtime: tokio::runtime::Handle::current(),
-        project_environment: false,
+        ..common::host_config(tmp.path())
     }));
     let dispatcher = Dispatcher::standard();
     for cmd in [
@@ -377,6 +395,16 @@ async fn local_deployment_runs_on_the_project_host() {
         "remote_mkdir",
         "remote_rename",
         "remote_download_into",
+        "http_environments",
+        "http_execute",
+        "http_history",
+        "http_history_get",
+        "http_history_clear",
+        "http_curl",
+        "http_environment_file",
+        "http_variable_definitions",
+        "db_source_folders",
+        "db_save_source_folders",
         "db_sources",
         "db_save_sources",
         "db_set_password",
@@ -393,6 +421,7 @@ async fn local_deployment_runs_on_the_project_host() {
         "db_schemas",
         "db_tables",
         "db_table_details",
+        "db_table_grants",
         "db_ddl",
         "db_schema_objects",
         "db_object_ddl",
@@ -405,6 +434,7 @@ async fn local_deployment_runs_on_the_project_host() {
         "db_table_page",
         "db_apply_edits",
         "db_console_path",
+        "db_consoles_dir",
         "db_consoles",
         "ssh_test",
         "ssh_set_secret",
@@ -459,17 +489,7 @@ async fn properties_conversion_through_remote_dispatch_without_a_remote_host() {
     let path = root.join("messages.properties");
     std::fs::write(&path, r"value=\u4F60\u597D\uD83D\uDE00!").unwrap();
     let peer_slot = Arc::new(OnceLock::new());
-    let host = Arc::new(Host::new(HostConfig {
-        config_dir: tmp.path().join("config"),
-        data_dir: tmp.path().join("data"),
-        local_data_dir: tmp.path().join("data"),
-        languages: Arc::new(ide_language::LanguageRegistry::load(None).unwrap()),
-        syntax: Arc::default(),
-        sink_for: Box::new(|_| Arc::new(ide_core::NullSink)),
-        owner: |w| w,
-        runtime: tokio::runtime::Handle::current(),
-        project_environment: false,
-    }));
+    let host = Arc::new(Host::new(common::host_config(tmp.path())));
     let (client_io, server_io) = tokio::io::duplex(1 << 20);
     let (sr, sw) = tokio::io::split(server_io);
     tokio::spawn(rpc::serve(host, Dispatcher::standard(), peer_slot, sr, sw));
@@ -527,17 +547,7 @@ async fn renames_a_branch_with_the_clients_argument_names() {
     git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]);
     git(&["branch", "feature"]);
     let peer_slot = Arc::new(OnceLock::new());
-    let host = Arc::new(Host::new(HostConfig {
-        config_dir: tmp.path().join("config"),
-        data_dir: tmp.path().join("data"),
-        local_data_dir: tmp.path().join("data"),
-        languages: Arc::new(ide_language::LanguageRegistry::load(None).unwrap()),
-        syntax: Arc::default(),
-        sink_for: Box::new(|_| Arc::new(ide_core::NullSink)),
-        owner: |w| w,
-        runtime: tokio::runtime::Handle::current(),
-        project_environment: false,
-    }));
+    let host = Arc::new(Host::new(common::host_config(tmp.path())));
     let (client_io, server_io) = tokio::io::duplex(1 << 20);
     let (sr, sw) = tokio::io::split(server_io);
     tokio::spawn(rpc::serve(host, Dispatcher::standard(), peer_slot, sr, sw));
@@ -574,15 +584,8 @@ async fn serves_builtin_mcp_over_remote_dispatch_and_routes_ui_requests() {
     let peer_slot = Arc::new(OnceLock::new());
     let sink_peer = peer_slot.clone();
     let host = Arc::new(Host::new(HostConfig {
-        config_dir: base.join("config"),
-        data_dir: data_dir.clone(),
-        local_data_dir: data_dir.clone(),
-        languages: Arc::new(ide_language::LanguageRegistry::load(None).unwrap()),
-        syntax: Arc::default(),
         sink_for: Box::new(move |w| rpc::event_sink(sink_peer.clone(), Some(w.to_owned()))),
-        owner: |w| w,
-        runtime: tokio::runtime::Handle::current(),
-        project_environment: false,
+        ..common::host_config(&base)
     }));
     let server_exe = base.join("bin/openidea-server");
     host.mcp.set_stdio_link(server_exe.clone());

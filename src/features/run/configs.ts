@@ -13,6 +13,8 @@ const KIND_LABELS: Record<string, string> = {
   go: "Go",
   python: "Python",
   pytest: "pytest",
+  unittest: "Python unittest",
+  doctest: "Python doctest",
   phpunit: "PHPUnit",
   composer: "Composer",
   make: "Make",
@@ -69,8 +71,11 @@ export const KIND_CATEGORIES: Record<string, string> = {
   node: "JavaScript",
   bun: "JavaScript",
   deno: "JavaScript",
+  cypress: "JavaScript",
   python: "Python",
   pytest: "Python",
+  unittest: "Python",
+  doctest: "Python",
   cargo: "Rust",
   rustc: "Rust",
   go: "Go",
@@ -161,6 +166,7 @@ export function configIcon(config: Pick<RunConfig, "kind" | "isTest">): string {
     case "r":
       return "file-r";
     case "swift":
+    case "swiftpm":
       return "file-swift";
     case "dart":
       return "file-dart";
@@ -180,10 +186,14 @@ export function configIcon(config: Pick<RunConfig, "kind" | "isTest">): string {
       return "file-binary";
     case "python":
     case "pytest":
+    case "unittest":
+    case "doctest":
       return "file-python";
     case "phpunit":
     case "composer":
       return "file-php";
+    case "dart-command":
+      return "file-dart";
     default:
       return useRunConfigTypes.getState().types.get(config.kind)?.icon ?? "terminal";
   }
@@ -223,6 +233,22 @@ export function upsertConfig(configs: readonly RunConfig[], edited: RunConfig): 
   const out = [...configs];
   out[i] = next;
   return out;
+}
+
+/**
+ * The saved configurations after "Create Run Configuration" for `config`, or `null` when one with
+ * its id is already saved: that one opens as the user left it. Gutter and tool-window actions
+ * build their configuration with a fixed id, so saving it again would reset the user's edits
+ * (a Dockerfile configuration's bound ports, #6047).
+ */
+export function createdConfigs(
+  configs: readonly RunConfig[],
+  temporary: readonly string[],
+  config: RunConfig,
+): RunConfig[] | null {
+  const saved = configs.filter((c) => !c.detected && !temporary.includes(c.id));
+  if (saved.some((c) => c.id === config.id)) return null;
+  return [...saved, { ...config, detected: false }];
 }
 
 export function removeConfig(configs: readonly RunConfig[], id: string): RunConfig[] {

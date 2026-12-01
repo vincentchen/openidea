@@ -7,6 +7,7 @@ import { shortcutLabel } from "@/platform/keymap";
 import { runExecutors, useRunExecutors, useDebugRunSessions } from "@/workbench/contributions";
 import { configIcon } from "./configs";
 import { FlutterDeviceChooser } from "./FlutterDeviceChooser";
+import { IosSimulatorChooser } from "./IosSimulatorChooser";
 import { useRemoteLabel } from "./remote";
 import { CURRENT_FILE, useRun, isLive } from "./store";
 import { compoundTargets, selectedTarget } from "./sessionTargets";
@@ -63,6 +64,7 @@ export function RunWidget() {
   return (
     <div className={styles.widget}>
       <FlutterDeviceChooser />
+      <IosSimulatorChooser />
       <BarButton
         variant="title"
         className={styles.widgetChooser}
@@ -71,6 +73,7 @@ export function RunWidget() {
         aria-haspopup="listbox"
         aria-expanded={chooserOpen}
         data-run-chooser=""
+        data-toolbar-icon-dropdown={selected ? "" : undefined}
         onClick={() => void executeAction("run.chooseConfig", "select")}
       >
         {selected && (
@@ -82,7 +85,7 @@ export function RunWidget() {
             )}
           </span>
         )}
-        <span className={styles.widgetName}>
+        <span className={styles.widgetName} data-toolbar-label="">
           {selected ? label(selected) : tx(currentFile ? "Current File" : "Select Configuration")}
         </span>
         <Icon name="chevron-down" size={14} className={styles.widgetChevron} />

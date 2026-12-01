@@ -3,12 +3,13 @@ import clsx from "clsx";
 import type { GroupImperativeHandle, Layout } from "react-resizable-panels";
 import type { RunConfig } from "@/platform/ipc";
 import type { RunTargetValid } from "@/platform/remoteSettings";
-import { useAgentRunSettings, useWorkflowSettings } from "@/platform/workflowSettings";
+import { setConsoleSoftWrap, useAgentRunSettings, useWorkflowSettings } from "@/platform/workflowSettings";
 import {
   EmptyState,
   Icon,
   IconButton,
   Menu,
+  type MenuItem,
   SplitGroup,
   SplitHandle,
   SplitPanel,
@@ -23,11 +24,12 @@ import { ConsoleModel } from "./console";
 import { ConsoleView } from "./ConsoleView";
 import { TerminalConsole } from "./TerminalConsole";
 import { runDirectory } from "./navigate";
-import { remoteLabel } from "./remote";
+import { containerTarget, remoteLabel } from "./remote";
 import {
   acceptsInput,
   baseConfigOf,
   canRunSelectedTests,
+  canUpdateSnapshots,
   clearConsole,
   closeStdin,
   debugSession,
@@ -36,10 +38,12 @@ import {
   rerunSession,
   resizeTerminal,
   runSelectedTests,
+  toggleRerunAutomatically,
   runtime,
   sendStdin,
   setPendingInput,
   stopSession,
+  updateSnapshots,
   useRun,
   writeTerminal,
   type RunSession,
@@ -47,18 +51,22 @@ import {
   pinSession,
 } from "./store";
 import { rerunFailedConfigs } from "./testing/rerun";
-import { formatDuration, nodeOutput } from "./testing";
+import { formatDuration, frameworkFor, nodeOutput } from "./testing";
 import { TestStatusBar, TestTreeView } from "./TestTreeView";
 import { StackTracePanel, useStackTraces, type StackTraceTab } from "./stackTrace";
+import { ThreadDumpPanel } from "./threadDump/ThreadDumpPanel";
+import { isJvmRun } from "./threadDump/actions";
 import { closeRunTab, runTabMenu } from "./runTabs";
 import { showApplicationUpdate, useApplicationUpdates } from "./applicationUpdate";
 import { isUpdatable } from "./updatePolicies";
-import { hotReload, hotRestart, supportsHotReload } from "./flutterHotReload";
+import { useFlutterRunApps } from "@/workbench/flutterRunApps";
+import { canHotReload, hotReload, hotRestart, supportsHotReload } from "./flutterHotReload";
 import { configIcon } from "./configs";
 import { agentName } from "./agentConfig";
 import { archivedAgentSessions, closeAgentArchive } from "./agentRuns";
 import styles from "./Run.module.css";
 import { tx } from "@/platform/i18n";
+import { SERVICES_WINDOW } from "@/workbench/contributions";
 
 const TEST_SPLIT_DEFAULTS = {
   horizontal: { tests: 34, console: 66 },
@@ -93,33 +101,51 @@ export function SessionPanel({
   const version = useRun((s) => s.versions[session.id] ?? 0);
   const rt = runtime(session.id);
   const [follow, setFollow] = useState(true);
-  // Settings › Console › Use soft wraps is the default; the toolbar toggle overrides it for this tab.
-  const defaultWrap = useWorkflowSettings((s) => s.console.softWrap);
-  const [wrapOverride, setWrapOverride] = useState<boolean | null>(null);
-  const softWrap = wrapOverride ?? defaultWrap;
+  // Settings › Console › Use soft wraps is shared by every run tab, so the toolbar toggle
+  // writes it instead of keeping a per-tab override that a tab switch would drop.
+  const softWrap = useWorkflowSettings((s) => s.console.softWrap);
   const [selectedTest, setSelectedTest] = useState<string | null>(null);
   const [findOpen, setFindOpen] = useState(false);
   const body = useRef<HTMLDivElement>(null);
+  const moreButton = useRef<HTMLButtonElement>(null);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [compactToolbar, setCompactToolbar] = useState(false);
   const [stackedTests, setStackedTests] = useState(false);
   const testSplit = useRef<GroupImperativeHandle>(null);
   const testLayouts = useRef<Record<keyof typeof TEST_SPLIT_DEFAULTS, Layout>>({ ...TEST_SPLIT_DEFAULTS });
   const testOrientation = stackedTests ? "vertical" : "horizontal";
+  const hasRuntime = !!rt;
   const hasTests = !!rt?.tests;
+  const canUpdateApplication = isUpdatable(session.config);
+  const hasFlutterActions = supportsHotReload(session.config);
+  const reloadable = canHotReload(session, useFlutterRunApps());
+  const canDumpThreads = isJvmRun(session.config);
+  // Eight standard buttons with group spacing and insets, then 24 px plus gap per extra button
+  // (Rerun Failed Tests in a test run, else Up / Down the Stack Trace, which overflow with the toggles).
+  const fullToolbarWidth =
+    228 +
+    26 * ((hasTests ? 1 : 2) + Number(canUpdateApplication) + Number(canDumpThreads) + 2 * Number(hasFlutterActions));
   useLayoutEffect(() => {
     const pane = body.current;
-    if (!hasTests || !pane) return;
-    const measure = () => setStackedTests(pane.clientWidth < 560);
+    if (!hasRuntime || !pane || (!showLifecycle && !hasTests)) return;
+    const measure = () => {
+      const width = pane.clientWidth;
+      if (showLifecycle) setCompactToolbar(width < fullToolbarWidth);
+      if (hasTests) setStackedTests(width < 560);
+    };
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const resize = new ResizeObserver(measure);
     resize.observe(pane);
     return () => resize.disconnect();
-  }, [hasTests]);
+  }, [hasRuntime, hasTests, showLifecycle, fullToolbarWidth]);
   useLayoutEffect(() => {
     if (hasTests) testSplit.current?.setLayout(testLayouts.current[testOrientation]);
   }, [hasTests, testOrientation]);
   const running = isLive(session);
+  const testsRunning = testsRun(session, rt?.tests) === "running";
   const cwd = runDirectory(session.config.cwd);
+  const container = containerTarget(session.config);
   const baseConfig = useRun(() => baseConfigOf(session));
   // Test results mutate in place; their version refreshes the selection.
   const failedSelection = useMemo(
@@ -157,11 +183,37 @@ export function SessionPanel({
   }, [selectedTest, rt, version]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!rt) return null;
-  const toggleWrap = () => setWrapOverride(!softWrap);
+  const overflowConsoleToggles = showLifecycle && compactToolbar && !rt.terminal;
+  const consoleToggles = [
+    { label: "Scroll to End", icon: "scroll-to-end", checked: follow, run: () => setFollow((v) => !v) },
+    { label: "Soft-Wrap", icon: "soft-wrap", checked: softWrap, run: () => void setConsoleSoftWrap(!softWrap) },
+  ];
+  // IDEA's console toolbar names Previous / Next Occurrence after what they step through here.
+  const stackTraceActions = rt.tests
+    ? []
+    : [
+        { label: "Up the Stack Trace", icon: "arrow-up", action: "navigate.prevOccurrence" },
+        { label: "Down the Stack Trace", icon: "arrow-down", action: "navigate.nextOccurrence" },
+      ];
+  const moreItems: MenuItem[] = [{ kind: "action", action: "run.editConfigs", arg: session.config.id }];
+  if (overflowConsoleToggles) {
+    moreItems.unshift(...stackTraceActions.map((a) => ({ kind: "action" as const, ...a })), ...consoleToggles, {
+      kind: "separator",
+    });
+  }
+  const stopButton = (
+    <IconButton
+      icon="stop"
+      title={session.status === "stopping" ? tx`Stopping… (click to kill)` : "Stop"}
+      tone={running ? "danger" : "default"}
+      disabled={!running}
+      onClick={() => void stopSession(session.id)}
+    />
+  );
 
   const consoleColumn = (
     <div className={styles.consoleColumn}>
-      {rt.tests && <TestStatusBar results={rt.tests} version={version} running={running} />}
+      {rt.tests && <TestStatusBar results={rt.tests} version={version} running={testsRunning} />}
       {rt.console.dropped > 0 && !testModel && (
         <div className={styles.notice}>{tx`${rt.console.dropped.toLocaleString()} earlier lines were discarded`}</div>
       )}
@@ -170,6 +222,15 @@ export function SessionPanel({
           <button type="button" className={styles.noticeLink} onClick={() => setSelectedTest(null)}>
             <T>Show all output</T>
           </button>
+          {selectedTest && canUpdateSnapshots(session.id, [selectedTest]) && (
+            <button
+              type="button"
+              className={styles.noticeLink}
+              onClick={() => void updateSnapshots(session.id, [selectedTest])}
+            >
+              <T>Update Snapshot</T>
+            </button>
+          )}
         </div>
       )}
       {rt.terminal && !testModel ? (
@@ -190,7 +251,11 @@ export function SessionPanel({
           findOpen={findOpen}
           onFindOpenChange={setFindOpen}
           cwd={cwd}
+          module={session.config.module}
+          container={container}
           onClear={() => clearConsole(session.id)}
+          // A test run's Previous / Next Occurrence go through its failed tests.
+          occurrences={rt.tests ? undefined : showLifecycle ? "run" : SERVICES_WINDOW}
           input={
             !testModel && acceptsInput(session)
               ? {
@@ -223,6 +288,7 @@ export function SessionPanel({
               shortcut={shortcutLabel("run.rerun")}
               onClick={() => rerunSession(session.id)}
             />
+            {!hasFlutterActions && stopButton}
             {/* Switch the launch mode: the same configuration started under the debugger. */}
             <IconButton
               icon="debug"
@@ -240,14 +306,7 @@ export function SessionPanel({
                 onClick={() => void rerunFailed(session.id)}
               />
             )}
-            <IconButton
-              icon="stop"
-              title={session.status === "stopping" ? tx`Stopping… (click to kill)` : "Stop"}
-              tone={running ? "danger" : "default"}
-              disabled={!running}
-              onClick={() => void stopSession(session.id)}
-            />
-            {isUpdatable(session.config) && (
+            {canUpdateApplication && (
               <IconButton
                 icon="refresh"
                 title="Update Application"
@@ -256,20 +315,30 @@ export function SessionPanel({
                 onClick={() => showApplicationUpdate(session.id)}
               />
             )}
-            {supportsHotReload(session.config) && (
+            {canDumpThreads && (
+              <IconButton
+                icon="thread-dump"
+                title="Dump Threads"
+                action="run.dumpThreads"
+                actionArg={session.id}
+                disabled={session.status !== "running"}
+              />
+            )}
+            {hasFlutterActions && (
               <>
+                {stopButton}
                 <IconButton
                   icon="hot-reload"
                   title="Hot Reload"
                   shortcut={shortcutLabel("run.flutterHotReload")}
-                  disabled={!acceptsInput(session)}
+                  disabled={!reloadable}
                   onClick={() => hotReload(session.id)}
                 />
                 <IconButton
                   icon="refresh"
                   title="Hot Restart"
                   shortcut={shortcutLabel("run.flutterHotRestart")}
-                  disabled={!acceptsInput(session)}
+                  disabled={!reloadable}
                   onClick={() => hotRestart(session.id)}
                 />
               </>
@@ -286,23 +355,47 @@ export function SessionPanel({
                 pressed={findOpen}
                 onClick={() => setFindOpen((v) => !v)}
               />
-              <IconButton
-                icon="scroll-to-end"
-                title="Scroll to End"
-                pressed={follow}
-                onClick={() => setFollow((v) => !v)}
-              />
-              <IconButton icon="soft-wrap" title="Soft-Wrap" pressed={softWrap} onClick={toggleWrap} />
+              {!overflowConsoleToggles && (
+                <>
+                  {stackTraceActions.map(({ label, icon, action }) => (
+                    <IconButton key={label} icon={icon} title={label} action={action} />
+                  ))}
+                  {consoleToggles.map(({ label, icon, checked, run }) => (
+                    <IconButton key={label} icon={icon} title={label} pressed={checked} onClick={run} />
+                  ))}
+                </>
+              )}
             </>
           )}
           <IconButton icon="trash" title="Clear All" onClick={() => clearConsole(session.id)} />
         </div>
         <div className={styles.toolbarGroup}>
-          <IconButton
-            icon="settings"
-            title="Edit Configurations…"
-            onClick={() => void executeAction("run.editConfigs", session.config.id)}
-          />
+          {showLifecycle ? (
+            <>
+              <IconButton
+                ref={moreButton}
+                icon="more-horizontal"
+                title="More Actions"
+                aria-haspopup="menu"
+                aria-expanded={moreOpen}
+                onClick={() => setMoreOpen((open) => !open)}
+              />
+              <Menu
+                open={moreOpen}
+                anchor={moreButton}
+                aria-label="More Actions"
+                placement="bottom-end"
+                items={moreItems}
+                onClose={() => setMoreOpen(false)}
+              />
+            </>
+          ) : (
+            <IconButton
+              icon="settings"
+              title="Edit Configurations…"
+              onClick={() => void executeAction("run.editConfigs", session.config.id)}
+            />
+          )}
         </div>
       </div>
       <div ref={body} className={styles.sessionBody}>
@@ -322,12 +415,21 @@ export function SessionPanel({
                 results={rt.tests}
                 version={version}
                 cwd={cwd}
-                running={running}
+                module={session.config.module}
+                container={container}
+                running={testsRunning}
                 name={session.config.name}
                 selected={selectedTest}
                 onSelect={setSelectedTest}
+                canUpdateSnapshots={(ids) => canUpdateSnapshots(session.id, ids)}
+                onUpdateSnapshots={(ids) => void updateSnapshots(session.id, ids)}
                 canRunTests={(ids) => canRunSelectedTests(session.id, ids)}
                 onRunTests={(ids, debug) => void runSelectedTests(session.id, ids, debug)}
+                rerunAutomatically={
+                  frameworkFor(session.config) === "js"
+                    ? { on: !!session.watching && running, toggle: () => toggleRerunAutomatically(session.id) }
+                    : undefined
+                }
               />
             </SplitPanel>
             <SplitHandle />
@@ -343,22 +445,35 @@ export function SessionPanel({
   );
 }
 
+/**
+ * Whether a session's tests still run: a watch run's are done at the end of each cycle, like a
+ * finished run (status, Sort by Duration, Select First Failed).
+ */
+export function testsRun(session: RunSession, tests: { finished: boolean } | null | undefined): "running" | "done" {
+  return isLive(session) && !(session.watching && tests?.finished) ? "running" : "done";
+}
+
 function sessionItems(sessions: readonly RunSession[], targets: readonly RunTargetValid[]): TabItem[] {
-  return sessions.map((s) => ({
-    id: s.id,
-    label: remoteLabel(s.config, targets),
-    text: remoteLabel(s.config, targets),
-    icon: sessionIcon(s),
-    color: failed(s) ? "var(--danger)" : undefined,
-    // An agent's command that ended, however it ended.
-    dimmed: agentName(s.config) !== null && !isLive(s),
-    closable: true,
-    pinned: s.pinned,
-    tooltip:
+  return sessions.map((s) => {
+    const label = remoteLabel(s.config, targets);
+    const outcome =
       s.status === "finished"
         ? tx`Finished in ${formatDuration((s.endedAt ?? s.startedAt) - s.startedAt)}, exit code ${s.exitCode ?? "?"}`
-        : undefined,
-  }));
+        : undefined;
+    return {
+      id: s.id,
+      label,
+      text: label,
+      verbatim: true,
+      icon: sessionIcon(s),
+      color: failed(s) ? "var(--danger)" : undefined,
+      // An agent's command that ended, however it ended.
+      dimmed: agentName(s.config) !== null && !isLive(s),
+      closable: true,
+      pinned: s.pinned,
+      tooltip: outcome ? `${label} · ${outcome}` : label,
+    };
+  });
 }
 
 /** The selected tab: a run session or an analyzed stack trace (IDEA shows both in Run). */
@@ -388,12 +503,13 @@ export function RunTabs() {
   const shown = archived.length ? sessions.filter((s) => !archived.includes(s)) : sessions;
   const items: TabItem[] = [
     ...sessionItems(shown, runTargets),
-    ...traces.map((t) => ({ id: t.id, label: t.title, text: t.title, closable: true })),
+    ...traces.map((t) => ({ id: t.id, label: t.title, text: t.title, closable: true, tooltip: t.title })),
   ];
   const activeId = "session" in current ? current.session.id : current.trace.id;
   return (
     <Tabs
       variant="compact"
+      layout="fit"
       className={styles.tabs}
       aria-label="Run sessions"
       items={items}
@@ -501,6 +617,8 @@ export function RunView() {
       >
         {"session" in current ? (
           <SessionPanel key={id} session={current.session} />
+        ) : current.trace.kind === "threads" ? (
+          <ThreadDumpPanel key={id} tab={current.trace} />
         ) : (
           <StackTracePanel key={id} tab={current.trace} />
         )}

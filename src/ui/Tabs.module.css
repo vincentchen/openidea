@@ -11,9 +11,10 @@
   --tab-selected-bg: var(--bg-tab-selected-inactive);
   --tab-selected-border: var(--border-tab-selected-inactive);
 }
-/* Islands tabs: the selected tab is a rounded pill (tab-selected-bg / -border); no underline, no separators. */
+/* Islands tabs: the selected tab is a rounded pill (tab-selected-bg / -border); no underline, no separators.
+   EditorTabs.tabInsets -6,8,-6,8 (tabInsets.compact -2,6,-2,4) put 8px (6px compact) around the tab label. */
 .editor {
-  --tab-inline-padding: var(--space-2);
+  --tab-inline-padding: var(--tab-pad-x, 8px);
   height: var(--h-header);
   font-size: var(--fs-chrome);
   padding: 0 4px;
@@ -59,20 +60,23 @@
   background: var(--tab-selected-bg);
   box-shadow: inset 0 0 0 1px var(--tab-selected-border);
 }
+/* IDEA marks a coloured data source by how strong the tint is, not by an extra highlight:
+   an inactive tab is dimmed, the selected one shows the colour at full strength. */
 .tinted {
+  --tab-tint-mix: color-mix(
+    in srgb,
+    var(--tab-tint) calc(var(--tab-tint-strength, var(--tint-strength, 22%)) * 0.55),
+    transparent
+  );
+  background: var(--tab-tint-mix);
+}
+.tinted.selected {
   --tab-tint-mix: color-mix(in srgb, var(--tab-tint) var(--tab-tint-strength, var(--tint-strength, 22%)), transparent);
   background: var(--tab-tint-mix);
 }
 .tinted:hover,
 .tinted:where([data-context-menu-open]) {
   background: linear-gradient(var(--bg-toolbar-hover), var(--bg-toolbar-hover)), var(--tab-tint-mix);
-}
-.tinted.selected {
-  background: color-mix(
-    in srgb,
-    var(--tab-tint) var(--tab-tint-strength, var(--tint-strength, 22%)),
-    var(--tab-selected-bg)
-  );
 }
 .tabButton {
   display: flex;
@@ -136,6 +140,16 @@
 .unpin {
   color: var(--fg-muted);
 }
+.pinModified {
+  position: absolute;
+  top: calc(50% - 7px);
+  inset-inline-end: 1px;
+  width: var(--space-1);
+  height: var(--space-1);
+  border-radius: 50%;
+  background: var(--accent);
+  pointer-events: none;
+}
 .tab:hover .close,
 .tab:where([data-context-menu-open]) .close,
 .selected .close,
@@ -172,7 +186,13 @@
   justify-content: flex-end;
 }
 
-/* Tabs that don't fit: squeezed (labels ellipsized) or wrapped into rows. */
+/* A scrolling tab can shorten its label to keep the close button in view. */
+.fit .tab {
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* Squeezed tabs share the available width. */
 .squeeze .scroller {
   flex: 0 1 auto;
 }
@@ -187,12 +207,14 @@
 .squeeze .closeSlot {
   flex: none;
 }
-.squeeze .tabButton {
+.squeeze .tabButton,
+.fit .tabButton {
   flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
 }
-.squeeze .tabLabel {
+.squeeze .tabLabel,
+.fit .tabLabel {
   min-width: 0;
 }
 .wrap {
@@ -208,12 +230,6 @@
 }
 .wrap .tab {
   height: calc(var(--h-header) - 6px);
-}
-.editor.wrap .tab {
-  max-inline-size: 100%;
-}
-.editor.wrap .tabButton {
-  min-inline-size: 0;
 }
 
 /* Vertical strip (editor tabs placed left / right): a scrolling column of full-width tabs. */
@@ -281,6 +297,13 @@
 .editor:not(.vertical) .scroller {
   column-gap: var(--space-1);
 }
+/* A long label can shrink to fit its split and keep the close slot in view. */
+.editor:not(.vertical, .squeeze) .tab {
+  max-inline-size: 100%;
+}
+.editor:not(.vertical, .squeeze) .tabButton {
+  min-inline-size: 0;
+}
 /* Every closable tab keeps a close slot at one edge (IDEA), cut to what the close glyph needs: 18px, a 2px
    inset and the 16px button. The label side keeps the 8px inset, so the side doesn't change a tab's width. */
 .editor:not(.vertical) .closeSlot {
@@ -291,7 +314,7 @@
   width: auto;
   margin: 0;
 }
-.editor:not(.vertical) .close {
+.editor:not(.vertical) :is(.close, .unpin) {
   width: 16px;
 }
 .editor:not(.vertical) .closeSlot .modified {

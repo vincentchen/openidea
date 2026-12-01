@@ -7,6 +7,7 @@ import type {
   McpScope,
   McpServer,
   McpServerInput,
+  McpServerStatus,
 } from "@/bindings";
 import { McpServersPage, type McpBackend } from "./McpServersPage";
 
@@ -154,6 +155,35 @@ class FakeMcpBackend implements McpBackend {
     ],
   }));
 
+  listBuiltinTools = vi.fn(async (): Promise<McpProbeResult> => ({
+    ok: true,
+    serverName: "OpenIDEA",
+    serverVersion: "0.1.55",
+    protocolVersion: "2025-06-18",
+    durationMs: 1,
+    error: null,
+    tools: [
+      { name: "check_files", description: "Checks files with language servers" },
+      { name: "search_text", description: "Searches for a text substring within project files" },
+      {
+        name: "dengliu_kubernetes__get_pod_logs",
+        description: "Fetch pod logs (plugin: Kubernetes [dengliu.kubernetes])",
+      },
+    ],
+  }));
+
+  builtinStatus = vi.fn(async (): Promise<McpServerStatus> => ({
+    running: true,
+    error: null,
+    address: "127.0.0.1",
+    port: 26371,
+    portUnavailable: null,
+    project: "/workspace/demo",
+    url: "http://127.0.0.1:26371/mcp?project=%2Fworkspace%2Fdemo",
+    token: "secret-token",
+    stdioCommand: ["/Applications/OpenIDEA.app/Contents/MacOS/openidea", "--mcp-stdio", "--project", "/workspace/demo"],
+  }));
+
   remove = vi.fn(async (id: string) => {
     this.removed.push(id);
     this.servers = this.servers.filter((s) => s.id !== id);
@@ -187,7 +217,7 @@ describe("McpServersPage", () => {
     expect(screen.getByText("azure")).toBeInTheDocument();
     expect(screen.getByText("npx -y @azure/mcp@latest server start")).toBeInTheDocument();
     const workspace = screen.getByRole("region", { name: "Workspace" });
-    expect(within(workspace).getByText(/stay off until you turn them on here/)).toBeInTheDocument();
+    expect(within(workspace).getByText(/stay off until turned on here/)).toBeInTheDocument();
   });
 
   it("filters servers across sections by search query", async () => {
@@ -253,7 +283,8 @@ describe("McpServersPage", () => {
     render(<McpServersPage backend={backend} />);
 
     await waitFor(() => expect(screen.getByText("slack-official")).toBeInTheDocument());
-    fireEvent.click(screen.getByRole("button", { name: "Add from JSON" }));
+    fireEvent.click(screen.getByRole("button", { name: "More Actions" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Add from JSON…" }));
 
     const dialog = await screen.findByRole("dialog");
     const jsonField = within(dialog).getByLabelText("JSON:");
@@ -314,13 +345,15 @@ describe("McpServersPage", () => {
     render(<McpServersPage backend={backend} />);
 
     await waitFor(() => expect(screen.getByText("slack-official")).toBeInTheDocument());
-    fireEvent.click(screen.getByRole("button", { name: "Import from Project" }));
+    fireEvent.click(screen.getByRole("button", { name: "More Actions" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Import from Project" }));
 
     await waitFor(() => expect(backend.imported).toBe(1));
     await waitFor(() => expect(screen.getByText("imported-fs")).toBeInTheDocument());
     expect(screen.getByRole("status")).toHaveTextContent("Imported 1 MCP server from the project.");
 
-    fireEvent.click(screen.getByRole("button", { name: "Import from Project" }));
+    fireEvent.click(screen.getByRole("button", { name: "More Actions" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Import from Project" }));
     await waitFor(() => expect(backend.imported).toBe(2));
     await waitFor(() =>
       expect(screen.getByRole("status")).toHaveTextContent(
@@ -339,5 +372,25 @@ describe("McpServersPage", () => {
 
     await waitFor(() => expect(backend.removed).toEqual(["user::linear"]));
     await waitFor(() => expect(screen.queryByText("linear")).toBeNull());
+  });
+
+  it("expands the built-in openidea MCP card to inspect core and plugin tools", async () => {
+    const backend = new FakeMcpBackend();
+    render(<McpServersPage backend={backend} />);
+
+    await waitFor(() => expect(screen.getByText("3 MCP tools")).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: /Built-in IDE/i }));
+
+    expect(await screen.findByText("Tools (3)")).toBeInTheDocument();
+    expect(screen.getByText("Running on port 26371")).toBeInTheDocument();
+    expect(screen.getByText("check_files")).toBeInTheDocument();
+    expect(screen.getByText("dengliu_kubernetes__get_pod_logs")).toBeInTheDocument();
+
+    // Searching by a built-in tool name keeps the openidea card visible and narrows displayed tools.
+    const search = screen.getByPlaceholderText("Type to search...");
+    fireEvent.change(search, { target: { value: "pod_logs" } });
+    expect(screen.getByText("Tools (1)")).toBeInTheDocument();
+    expect(screen.getByText("dengliu_kubernetes__get_pod_logs")).toBeInTheDocument();
+    expect(screen.queryByText("check_files")).not.toBeInTheDocument();
   });
 });

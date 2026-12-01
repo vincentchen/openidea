@@ -22,7 +22,7 @@ pub fn client_capabilities() -> Value {
         "window": {
             "workDoneProgress": true,
             "showMessage": { "messageActionItem": { "additionalPropertiesSupport": false } },
-            "showDocument": { "support": false }
+            "showDocument": { "support": true }
         },
         "workspace": {
             "applyEdit": true,
@@ -122,6 +122,7 @@ pub fn client_capabilities() -> Value {
             },
             "codeLens": { "dynamicRegistration": false },
             "documentLink": { "dynamicRegistration": false, "tooltipSupport": true },
+            "colorProvider": { "dynamicRegistration": false },
             "formatting": { "dynamicRegistration": false },
             "rangeFormatting": { "dynamicRegistration": false },
             "rename": {
@@ -147,9 +148,10 @@ pub fn client_capabilities() -> Value {
                     "macro", "keyword", "modifier", "comment", "string", "number", "regexp",
                     "operator", "decorator"
                 ],
+                // The native TypeScript server only sends modifiers the client advertises.
                 "tokenModifiers": [
                     "declaration", "definition", "readonly", "static", "deprecated", "abstract",
-                    "async", "modification", "documentation", "defaultLibrary"
+                    "async", "modification", "documentation", "defaultLibrary", "local"
                 ],
                 "formats": ["relative"],
                 "overlappingTokenSupport": false,

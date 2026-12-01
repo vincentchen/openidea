@@ -278,6 +278,26 @@ describe("SeController", () => {
     expect(last().sections.get("symbols")!.items).toHaveLength(1);
   });
 
+  it("asks the language server for the name of a qualified symbol query", async () => {
+    const workspaceSymbols = vi.fn(async () => [
+      {
+        name: "getTypeList",
+        kind: "method" as const,
+        container: "App\\Models\\Category",
+        location: { path: "/p/Category.php", range: { start: { line: 4, col: 2 }, end: { line: 4, col: 13 } } },
+      },
+    ]);
+    const { c, last } = setup({ findSymbols: async () => [], workspaceSymbols });
+    c.run({ query: "Category::getTypeList", tab: "symbols", includeNonProject: false, extra: {} });
+    await flush();
+    expect(workspaceSymbols).toHaveBeenCalledWith(expect.anything(), "getTypeList");
+    expect(
+      last()
+        .sections.get("symbols")!
+        .items.map((i) => i.key),
+    ).toEqual(["s:/p/Category.php:4:2:getTypeList"]);
+  });
+
   it("streams text matches up to the limit", async () => {
     const searchText = vi.fn(async (_id: number, q: SearchQuery, onFile: (f: FileMatches) => void) => {
       expect(q.maxMatches).toBe(7);
@@ -295,6 +315,40 @@ describe("SeController", () => {
     expect(text.items).toHaveLength(6);
     expect(text.hasMore).toBe(true);
     expect(text.loading).toBe(false);
+  });
+
+  it("forwards Text matching options and defaults omitted ones to false", async () => {
+    const searchText = vi.fn(async (_id: number, _q: SearchQuery) => {});
+    const { c } = setup({ searchText });
+    c.run({
+      query: "order",
+      tab: "text",
+      includeNonProject: false,
+      filter: { mask: "", caseSensitive: true, wholeWord: true, isRegex: true },
+      extra: {},
+    });
+    await flush();
+    expect(searchText.mock.calls.at(-1)![1]).toMatchObject({
+      pattern: "order",
+      caseSensitive: true,
+      wholeWord: true,
+      isRegex: true,
+    });
+
+    c.run({
+      query: "other",
+      tab: "text",
+      includeNonProject: false,
+      filter: { mask: "" },
+      extra: {},
+    });
+    await flush();
+    expect(searchText.mock.calls.at(-1)![1]).toMatchObject({
+      pattern: "other",
+      caseSensitive: false,
+      wholeWord: false,
+      isRegex: false,
+    });
   });
 
   it("narrows Files / Symbols / Text to Project Production or Test Files", async () => {

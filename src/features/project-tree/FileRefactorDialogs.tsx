@@ -51,6 +51,8 @@ export type FileRefactorRequest =
       target: string;
       /** The single copied item is a folder. */
       dir?: boolean;
+      /** Save As always opens the copy without changing the remembered Copy option. */
+      forceOpenInEditor?: boolean;
       /** Copies into `target` (`name`: the single item's new name); false keeps the dialog open. */
       copy: (target: string, name: string | null, openInEditor: boolean) => Promise<boolean>;
     };
@@ -143,7 +145,7 @@ function Options({
   disabled: boolean;
 }) {
   return (
-    <div className={styles.options}>
+    <div className={move ? styles.options : styles.renameOptions}>
       <Checkbox
         label="Search for references"
         checked={value.references}
@@ -223,31 +225,33 @@ function RenameDialog({ request }: { request: Extract<FileRefactorRequest, { kin
       ]}
     >
       <form
-        className={styles.form}
+        className={styles.renameForm}
         onSubmit={(e) => {
           e.preventDefault();
           submit();
         }}
       >
-        <label className={styles.fieldLabel} htmlFor="file-rename-name">
-          {request.dir
-            ? tx`Rename directory '${current}' and its usages to:`
-            : tx`Rename file '${current}' and its usages to:`}
-        </label>
-        <Input
-          id="file-rename-name"
-          ref={input}
-          value={name}
-          disabled={busy}
-          invalid={!!error}
-          aria-label="New name"
-          onChange={(e) => setName(e.target.value)}
-        />
-        {error && (
-          <div className={styles.error} role="alert">
-            {error}
-          </div>
-        )}
+        <div className={styles.renameName}>
+          <label className={styles.fieldLabel} htmlFor="file-rename-name">
+            {request.dir
+              ? tx`Rename directory '${current}' and its usages to:`
+              : tx`Rename file '${current}' and its usages to:`}
+          </label>
+          <Input
+            id="file-rename-name"
+            ref={input}
+            value={name}
+            disabled={busy}
+            invalid={!!error}
+            aria-label="New name"
+            onChange={(e) => setName(e.target.value)}
+          />
+          {error && (
+            <div className={styles.error} role="alert">
+              {error}
+            </div>
+          )}
+        </div>
         <Options value={options} onChange={setOptions} move={false} disabled={busy} />
       </form>
     </Dialog>
@@ -431,6 +435,7 @@ function CopyDialog({ request }: { request: Extract<FileRefactorRequest, { kind:
     return single ? uniqueName(own, (n) => taken.has(fold(n)), !!request.dir) : "";
   });
   const [openInEditor, setOpenInEditor] = useState(() => {
+    if (request.forceOpenInEditor) return true;
     try {
       return localStorage.getItem(COPY_OPEN_KEY) === "true";
     } catch {
@@ -463,10 +468,12 @@ function CopyDialog({ request }: { request: Extract<FileRefactorRequest, { kind:
     : tx`Copy ${count} items`;
   const submit = async () => {
     if (busy || browsing || error) return;
-    try {
-      localStorage.setItem(COPY_OPEN_KEY, String(openInEditor));
-    } catch {
-      /* storage unavailable */
+    if (!request.forceOpenInEditor) {
+      try {
+        localStorage.setItem(COPY_OPEN_KEY, String(openInEditor));
+      } catch {
+        /* storage unavailable */
+      }
     }
     setBusy(true);
     const ok = await request.copy(dest, single ? name : null, openInEditor && !request.dir);
@@ -482,7 +489,12 @@ function CopyDialog({ request }: { request: Extract<FileRefactorRequest, { kind:
       footerStart={
         single &&
         !request.dir && (
-          <Checkbox label="Open copy in editor" checked={openInEditor} disabled={busy} onChange={setOpenInEditor} />
+          <Checkbox
+            label="Open copy in editor"
+            checked={openInEditor}
+            disabled={busy || request.forceOpenInEditor}
+            onChange={setOpenInEditor}
+          />
         )
       }
       buttons={[

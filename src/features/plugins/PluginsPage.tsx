@@ -15,6 +15,7 @@ import type {
   MarketPlugin,
   PluginIcon as PluginIconData,
   PluginInfo,
+  PluginNetSetting,
   PluginStatus,
 } from "@/bindings";
 import {
@@ -35,7 +36,7 @@ import {
   type MenuItem,
   T,
 } from "@/ui";
-import { RISK_LABEL, sortByRisk, capabilityDescription } from "./consent";
+import { CapabilityReason, RISK_LABEL, sortByRisk, capabilityDescription } from "./consent";
 import { pluginIconName } from "./pluginIcon";
 import { formatDownloads, groupMarket, isExample, monogram, suggestedFor, suggestionPaths } from "./market";
 import { projectHas } from "./workspaceContains";
@@ -56,10 +57,13 @@ import {
   setAllInstalledEnabled,
   setPluginCapability,
   revokePluginNetHost,
+  approvePluginNetSetting,
+  forgetPluginNetSetting,
   setPluginEnabled,
   uninstallPlugin,
   updateAllPlugins,
   usePlugins,
+  PERMISSIONS_FOCUS,
 } from "./store";
 import { useProject } from "@/platform/project";
 import { openExternalUrl } from "@/platform/openUrl";
@@ -70,7 +74,8 @@ import { createPortal } from "react-dom";
 import styles from "./PluginsPage.module.css";
 import { pluginsBackend } from "./backend";
 import { confirm } from "@/workbench/messages";
-import { tx } from "@/platform/i18n";
+import { tx, useI18n } from "@/platform/i18n";
+import { PluginMarkdown, localizePluginText } from "./pluginMarkdown";
 
 const STATUS: Record<
   PluginStatus,
@@ -104,6 +109,7 @@ const POINT_TITLES: Record<string, string> = {
   languages: "Languages",
   providers: "Editor Providers",
   javaAgents: "Java Agents",
+  skills: "Agent Skills",
   locales: "Translations",
 };
 
@@ -120,14 +126,26 @@ export function filterPlugins(plugins: readonly PluginInfo[], query: string): Pl
   const q = query.trim().toLowerCase();
   if (!q) return [...plugins];
   return plugins.filter((p) =>
-    matches([p.name, p.id, p.description, ...p.authors, ...p.contributions.map((c) => c.label)], q),
+    matches(
+      [
+        p.name,
+        p.id,
+        p.description,
+        ...Object.values(p.descriptionLocales ?? {}),
+        ...p.authors,
+        ...p.contributions.map((c) => c.label),
+      ],
+      q,
+    ),
   );
 }
 
 export function filterCatalog(catalog: readonly CatalogPlugin[], query: string): CatalogPlugin[] {
   const q = query.trim().toLowerCase();
   if (!q) return [...catalog];
-  return catalog.filter((p) => matches([p.name, p.id, p.description, ...p.authors], q));
+  return catalog.filter((p) =>
+    matches([p.name, p.id, p.description, ...Object.values(p.descriptionLocales ?? {}), ...p.authors], q),
+  );
 }
 
 /** What the Available tab offers for a catalog package given what is installed. */
@@ -166,11 +184,13 @@ function PluginIcon({
   id,
   icon,
   name,
+  detail,
 }: {
   id: string;
   icon: PluginIconData | null | undefined;
   /** Without an icon: its first letter on a tint of its own instead of the generic icon. */
   name?: string;
+  detail?: boolean;
 }) {
   if (!icon && name) {
     const { letter, tone } = monogram(id, name);
@@ -183,7 +203,7 @@ function PluginIcon({
   // A plugin's own icon fills the tile, as the initials do; the generic one sits on a plate.
   return (
     <span className={clsx(styles.icon, icon && styles.ownIcon)} aria-hidden>
-      <Icon name={pluginIconName(id, icon)} size={icon ? 40 : 20} />
+      <Icon name={pluginIconName(id, icon)} size={icon ? (detail ? 48 : 40) : 20} />
     </span>
   );
 }
@@ -258,7 +278,6 @@ function InstalledRow({ plugin, selected, onSelect }: { plugin: PluginInfo; sele
             {plugin.source === "installed" && isExample(plugin) && <ExampleTag />}
           </span>
           <span className={styles.rowMeta}>
-            <span>{plugin.version}</span>
             <span className={styles.rowVendor}>{vendorOf(plugin.authors) || plugin.id}</span>
             {plugin.source !== "installed" && (
               <span className={styles.devTag}>{plugin.source === "linked" ? tx("linked") : tx("dev")}</span>
@@ -327,7 +346,6 @@ function CatalogRow({ entry, selected, onSelect }: { entry: CatalogPlugin; selec
         <span className={styles.rowText}>
           <span className={styles.rowName}>{entry.name}</span>
           <span className={styles.rowMeta}>
-            <span>{entry.version}</span>
             <span className={styles.rowVendor}>{vendorOf(entry.authors) || entry.id}</span>
           </span>
         </span>
@@ -337,9 +355,9 @@ function CatalogRow({ entry, selected, onSelect }: { entry: CatalogPlugin; selec
   );
 }
 
-function Section({ title, children }: { title: string; children: ReactNode }) {
+function Section({ title, anchor, children }: { title: string; anchor?: string; children: ReactNode }) {
   return (
-    <section className={styles.section} aria-label={title}>
+    <section className={styles.section} aria-label={title} data-anchor={anchor}>
       <h3 className={styles.sectionTitle}>{title}</h3>
       {children}
     </section>
@@ -437,8 +455,8 @@ function DetailTabs({ notes, overview }: { notes: string | null; overview: React
       />
       {tab === "overview" ? (
         overview
-      ) : notes ? (
-        <pre className={styles.notes}>{notes.trim()}</pre>
+      ) : notes?.trim() ? (
+        <PluginMarkdown text={notes} className={styles.notes} />
       ) : (
         <p className={styles.muted}>
           <T>This version has no release notes.</T>
@@ -487,6 +505,7 @@ function CapabilityRow({ cap, children, program }: { cap: CapabilityInfo; childr
         <Badge tone={RISK_LABEL[cap.risk].tone}>{RISK_LABEL[cap.risk].label}</Badge>
       </div>
       <p className={styles.capabilityDescription}>{capabilityDescription(cap)}</p>
+      <CapabilityReason cap={cap} />
       {program}
     </li>
   );
@@ -566,7 +585,7 @@ function ProgramPermission({ plugin, cap, disabled }: { plugin: PluginInfo; cap:
 }
 
 function CapabilityList({ plugin, busy }: { plugin: PluginInfo; busy: boolean }) {
-  if (plugin.capabilities.length === 0 && plugin.netHosts.length === 0) {
+  if (plugin.capabilities.length === 0 && plugin.netHosts.length === 0 && plugin.netSettings.length === 0) {
     return (
       <div className={styles.muted}>
         <T>No special permissions.</T>
@@ -599,7 +618,70 @@ function CapabilityList({ plugin, busy }: { plugin: PluginInfo; busy: boolean })
       {plugin.netHosts.map((host) => (
         <NetHostRow key={host} plugin={plugin} host={host} disabled={busy || !confirmed} />
       ))}
+      {plugin.netSettings.map((entry) => (
+        <NetSettingRow
+          key={`${entry.setting}:${entry.http}`}
+          plugin={plugin}
+          entry={entry}
+          disabled={busy || !confirmed}
+        />
+      ))}
     </ul>
+  );
+}
+
+/** A host a `net:setting:<key>` grant approved in Settings, or the pending one to approve. */
+function NetSettingRow({
+  plugin,
+  entry,
+  disabled,
+}: {
+  plugin: PluginInfo;
+  entry: PluginNetSetting;
+  disabled: boolean;
+}) {
+  const label = entry.http ? `net.http:setting:${entry.setting}` : `net:setting:${entry.setting}`;
+  const pending = entry.pending;
+  return (
+    <li className={styles.capabilityItem}>
+      <div className={styles.capabilityHeader}>
+        <span className={styles.mono}>{label}</span>
+        <Badge tone={RISK_LABEL.medium.tone}>{RISK_LABEL.medium.label}</Badge>
+      </div>
+      {pending ? (
+        <>
+          <p className={styles.capabilityDescription}>
+            {entry.http
+              ? tx`The “${entry.setting}” setting now holds ${entry.pending}. Approving connects over unencrypted HTTP.`
+              : tx`The “${entry.setting}” setting now holds ${entry.pending}. Approve it to let the plugin connect.`}
+          </p>
+          <div className={styles.programPermission}>
+            <Button
+              disabled={disabled}
+              onClick={() => void approvePluginNetSetting(plugin.id, entry.setting, entry.http, pending)}
+            >
+              {tx("Approve")}
+            </Button>
+          </div>
+        </>
+      ) : (
+        entry.host && (
+          <>
+            <p className={styles.capabilityDescription}>
+              {tx`The host set in the “${entry.setting}” setting, on any port. Remove it to leave it unapproved.`}
+            </p>
+            <div className={styles.programPermission}>
+              <Button
+                disabled={disabled}
+                onClick={() => void forgetPluginNetSetting(plugin.id, entry.setting, entry.http)}
+              >
+                {tx("Remove")}
+              </Button>
+            </div>
+          </>
+        )
+      )}
+    </li>
   );
 }
 
@@ -659,41 +741,78 @@ function NetHostRow({ plugin, host, disabled }: { plugin: PluginInfo; host: stri
   );
 }
 
-function Homepage({ value }: { value: string }) {
+function HomepageLink({ value, children }: { value?: string | null; children: ReactNode }) {
   let isWebUrl = false;
-  try {
-    const { protocol } = new URL(value);
-    isWebUrl = protocol === "http:" || protocol === "https:";
-  } catch {
-    // Malformed manifest values remain readable as plain text.
+  if (value) {
+    try {
+      const { protocol } = new URL(value);
+      isWebUrl = value === value.trim() && (protocol === "http:" || protocol === "https:");
+    } catch {
+      // Malformed manifest values remain readable as plain text.
+    }
   }
+  if (!value || !isWebUrl) return children;
+  return (
+    <a
+      href={value}
+      className={styles.homepageLink}
+      onClick={(event) => {
+        event.preventDefault();
+        void openExternalUrl(value);
+      }}
+    >
+      {children}
+    </a>
+  );
+}
+
+function Homepage({ value }: { value: string }) {
   return (
     <dd className={clsx(styles.mono, styles.homepage)}>
-      {isWebUrl ? (
-        <a
-          href={value}
-          className={styles.homepageLink}
-          onClick={(event) => {
-            event.preventDefault();
-            void openExternalUrl(value);
-          }}
-        >
-          {value}
-        </a>
-      ) : (
-        value
-      )}
+      <HomepageLink value={value}>{value}</HomepageLink>
     </dd>
   );
 }
 
+function authorContacts(entries: readonly string[]) {
+  const emails = new Set<string>();
+  const authors = entries
+    .map((author) =>
+      author
+        .replace(/(?:^|\s+|<)([^\s<>@]+@[^\s<>@]+\.[^\s<>@]+)>?(?=\s|$)/g, (_, email: string) => {
+          emails.add(email);
+          return "";
+        })
+        .trim(),
+    )
+    .filter(Boolean);
+  return { authors, emails };
+}
+
 function InstalledDetails({ plugin }: { plugin: PluginInfo }) {
+  const locale = useI18n((s) => s.locale);
+  const t = usePluginT(plugin.id);
   const busy = usePlugins((s) => !!s.busy[plugin.id]);
   const installing = usePlugins((s) => s.installing);
   const update = useMarketUpdate(plugin);
   const homepage = useHomepage(plugin);
   const status = STATUS[plugin.status];
   const [confirmUninstall, setConfirmUninstall] = useState(false);
+  const { authors, emails } = authorContacts(plugin.authors);
+  const author = vendorOf(authors) || plugin.publisher;
+  const description =
+    localizePluginText(null, plugin.descriptionLocales, locale) ?? (plugin.description ? t(plugin.description) : null);
+  const notes =
+    localizePluginText(null, plugin.changeNotesLocales, locale) ?? (plugin.changeNotes ? t(plugin.changeNotes) : null);
+  const toggle = (
+    <Button
+      variant={plugin.enabled ? "secondary" : "primary"}
+      disabled={busy}
+      onClick={() => void toggleEnabled(plugin)}
+    >
+      {plugin.enabled ? (plugin.status === "failed" ? "Restart" : "Disable") : "Enable"}
+    </Button>
+  );
 
   const overview = (
     <>
@@ -702,29 +821,45 @@ function InstalledDetails({ plugin }: { plugin: PluginInfo }) {
           {plugin.error}
         </div>
       )}
-      {plugin.description && <p className={styles.description}>{plugin.description}</p>}
+      {description && <PluginMarkdown text={description} className={styles.description} />}
 
       <dl className={styles.facts}>
         <dt>
-          <T>Id</T>
+          <T>ID:</T>
         </dt>
         <dd className={styles.mono}>{plugin.id}</dd>
         <dt>
-          <T>Location</T>
+          <T>Location:</T>
         </dt>
         <dd className={styles.mono} title={plugin.path}>
           {plugin.path}
         </dd>
         <dt>
-          <T>Code</T>
+          <T>Code:</T>
         </dt>
         <dd>{plugin.hasCode ? tx("WebAssembly component (sandboxed)") : tx("None — contributions only")}</dd>
         {homepage && (
           <>
             <dt>
-              <T>Homepage</T>
+              <T>Homepage:</T>
             </dt>
             <Homepage value={homepage} />
+          </>
+        )}
+        {emails.size > 0 && (
+          <>
+            <dt>
+              <T>Mail:</T>
+            </dt>
+            <dd className={clsx(styles.homepage, styles.mono)}>{[...emails].join(", ")}</dd>
+          </>
+        )}
+        {plugin.source === "installed" && (
+          <>
+            <dt>
+              <T>Signed by:</T>
+            </dt>
+            <dd className={styles.mono}>{plugin.publisher || tx("Unsigned")}</dd>
           </>
         )}
       </dl>
@@ -750,7 +885,7 @@ function InstalledDetails({ plugin }: { plugin: PluginInfo }) {
 
       <Relations plugin={plugin} />
 
-      <Section title="Permissions">
+      <Section title="Permissions" anchor="permissions">
         <CapabilityList plugin={plugin} busy={busy} />
       </Section>
 
@@ -774,82 +909,89 @@ function InstalledDetails({ plugin }: { plugin: PluginInfo }) {
   return (
     <div className={styles.details} aria-label={`${plugin.name} details`}>
       <header className={styles.header}>
-        <div className={styles.titleLine}>
-          <Badge tone={status.tone}>{status.label}</Badge>
-          {plugin.source !== "installed" && (
-            <Badge tone="warning">{plugin.source === "linked" ? tx("Linked plugin") : tx("Project plugin")}</Badge>
-          )}
-          {plugin.source === "installed" && isExample(plugin) && <ExampleTag />}
-          {plugin.source === "installed" &&
-            (plugin.publisher ? (
-              <Badge tone="success">{tx`Signed by ${plugin.publisher}`}</Badge>
-            ) : (
-              <Badge tone="neutral">{tx("Unsigned")}</Badge>
-            ))}
+        <div className={clsx(styles.detailHeader, styles.installedHeader)}>
+          <div className={styles.detailIdentity}>
+            <PluginIcon id={plugin.id} icon={plugin.icon} name={plugin.name} detail />
+            <div className={styles.detailSummary}>
+              <h2 className={styles.title}>{plugin.name}</h2>
+              <div className={styles.detailMetadata}>
+                <span className={styles.version}>
+                  <Icon name="tag" size={12} />
+                  {plugin.version}
+                </span>
+                {author && (
+                  <span className={styles.detailAuthor}>
+                    <Icon name="review-default-avatar" size={12} />
+                    <HomepageLink value={homepage}>{author}</HomepageLink>
+                  </span>
+                )}
+              </div>
+              <div className={styles.titleLine}>
+                <Badge tone={status.tone}>{status.label}</Badge>
+                {plugin.source !== "installed" && (
+                  <Badge tone="warning">
+                    {plugin.source === "linked" ? tx("Linked plugin") : tx("Project plugin")}
+                  </Badge>
+                )}
+                {plugin.source === "installed" && isExample(plugin) && <ExampleTag />}
+              </div>
+            </div>
+          </div>
+          <div className={styles.installedActions}>
+            {plugin.source === "installed" &&
+              (confirmUninstall ? (
+                <>
+                  <Button
+                    variant="primary"
+                    disabled={busy}
+                    onClick={() => void uninstallPlugin(plugin.id)}
+                    aria-label={tx`Confirm uninstall ${plugin.name}`}
+                  >
+                    <T>Uninstall</T>
+                  </Button>
+                  <Button variant="ghost" onClick={() => setConfirmUninstall(false)}>
+                    <T>Cancel</T>
+                  </Button>
+                </>
+              ) : (
+                <Button disabled={busy} onClick={() => setConfirmUninstall(true)}>
+                  <T>Uninstall…</T>
+                </Button>
+              ))}
+            {toggle}
+            <IconButton
+              icon="refresh"
+              title="Reload from disk"
+              disabled={busy}
+              onClick={() => void reloadPlugin(plugin.id)}
+            />
+          </div>
         </div>
-        <h2 className={styles.title}>{plugin.name}</h2>
-        {plugin.authors.length > 0 && <div className={styles.authors}>{vendorOf(plugin.authors)}</div>}
-        <div className={styles.headerActions}>
-          {update && (
-            <Button
-              size="small"
-              variant="primary"
-              disabled={busy || installing}
-              onClick={() => void installFromMarket(update.id)}
-            >
-              {tx`Update to ${update.version}`}
-            </Button>
-          )}
-          <Button
-            size="small"
-            variant={plugin.enabled ? "secondary" : "primary"}
-            disabled={busy}
-            onClick={() => void toggleEnabled(plugin)}
-          >
-            {plugin.enabled ? (plugin.status === "failed" ? "Restart" : "Disable") : "Enable"}
-          </Button>
-          <IconButton
-            icon="refresh"
-            title="Reload from disk"
-            disabled={busy}
-            onClick={() => void reloadPlugin(plugin.id)}
-          />
-          {plugin.previousVersion && (
-            <Button size="small" disabled={busy} onClick={() => void rollBackPlugin(plugin.id)}>
-              {tx`Roll Back to ${plugin.previousVersion}`}
-            </Button>
-          )}
-          {plugin.source === "installed" &&
-            (confirmUninstall ? (
-              <>
-                <Button
-                  size="small"
-                  variant="primary"
-                  disabled={busy}
-                  onClick={() => void uninstallPlugin(plugin.id)}
-                  aria-label={tx`Confirm uninstall ${plugin.name}`}
-                >
-                  <T>Uninstall</T>
-                </Button>
-                <Button size="small" variant="ghost" onClick={() => setConfirmUninstall(false)}>
-                  <T>Cancel</T>
-                </Button>
-              </>
-            ) : (
-              <Button size="small" disabled={busy} onClick={() => setConfirmUninstall(true)}>
-                <T>Uninstall…</T>
+        {(update || plugin.previousVersion || busy) && (
+          <div className={styles.installedActions}>
+            {update && (
+              <Button variant="primary" disabled={busy || installing} onClick={() => void installFromMarket(update.id)}>
+                {tx`Update to ${update.version}`}
               </Button>
-            ))}
-          <span className={styles.version}>{plugin.version}</span>
-          {busy && <Spinner size={14} label="Working" />}
-        </div>
+            )}
+            {plugin.previousVersion && (
+              <Button size="small" disabled={busy} onClick={() => void rollBackPlugin(plugin.id)}>
+                {tx`Roll Back to ${plugin.previousVersion}`}
+              </Button>
+            )}
+            {busy && <Spinner size={14} label="Working" />}
+          </div>
+        )}
       </header>
-      <DetailTabs notes={plugin.changeNotes} overview={overview} />
+      <DetailTabs notes={notes} overview={overview} />
     </div>
   );
 }
 
 function CatalogDetails({ entry }: { entry: CatalogPlugin }) {
+  const locale = useI18n((s) => s.locale);
+  const description = localizePluginText(entry.description, entry.descriptionLocales, locale);
+  const notes = localizePluginText(entry.changeNotes, entry.changeNotesLocales, locale);
   const contributes = entry.contributions.map((c) => `${pointTitle(c.point)}: ${c.count}`);
   const overview = (
     <>
@@ -858,10 +1000,10 @@ function CatalogDetails({ entry }: { entry: CatalogPlugin }) {
           {entry.problem}
         </div>
       )}
-      {entry.description && <p className={styles.description}>{entry.description}</p>}
+      {description && <PluginMarkdown text={description} className={styles.description} />}
       <dl className={styles.facts}>
         <dt>
-          <T>Id</T>
+          <T>ID:</T>
         </dt>
         <dd className={styles.mono}>{entry.id}</dd>
         <dt>
@@ -871,13 +1013,13 @@ function CatalogDetails({ entry }: { entry: CatalogPlugin }) {
           {entry.path}
         </dd>
         <dt>
-          <T>Code</T>
+          <T>Code:</T>
         </dt>
         <dd>{entry.hasCode ? tx("WebAssembly component (sandboxed)") : tx("None — contributions only")}</dd>
         {entry.homepage && (
           <>
             <dt>
-              <T>Homepage</T>
+              <T>Homepage:</T>
             </dt>
             <Homepage value={entry.homepage} />
           </>
@@ -912,7 +1054,7 @@ function CatalogDetails({ entry }: { entry: CatalogPlugin }) {
           <span className={styles.version}>{entry.version}</span>
         </div>
       </header>
-      <DetailTabs notes={entry.changeNotes} overview={overview} />
+      <DetailTabs notes={notes} overview={overview} />
     </div>
   );
 }
@@ -1079,10 +1221,12 @@ const publisherOf = (m: MarketPlugin) => m.publisherName || m.publisher;
 function MarketAction({
   entry,
   compact,
+  selected,
   onInstalled,
 }: {
   entry: MarketPlugin;
   compact?: boolean;
+  selected?: boolean;
   onInstalled?: (id: string) => void;
 }) {
   const installing = usePlugins((s) => s.installing);
@@ -1096,8 +1240,9 @@ function MarketAction({
   const label = update ? (compact ? tx("Update") : tx`Update to ${entry.version}`) : tx("Install");
   return (
     <Button
-      size="small"
-      variant={update || !compact ? "primary" : "secondary"}
+      size={compact ? "small" : "normal"}
+      variant={update || !compact || selected ? "primary" : "secondary"}
+      className={selected && !update ? styles.selectedInstall : undefined}
       disabled={installing}
       aria-label={compact ? `${update ? tx("Update") : tx("Install")} ${entry.name}` : undefined}
       onClick={(e) => {
@@ -1111,6 +1256,7 @@ function MarketAction({
 }
 
 function MarketRow({ entry, selected, onSelect }: { entry: MarketPlugin; selected: boolean; onSelect: () => void }) {
+  const example = isExample(entry);
   return (
     <li className={clsx(styles.row, selected && styles.rowSelected)}>
       <button
@@ -1124,21 +1270,22 @@ function MarketRow({ entry, selected, onSelect }: { entry: MarketPlugin; selecte
         <span className={styles.rowText}>
           <span className={styles.rowTitle}>
             <span className={styles.rowName}>{entry.name}</span>
-            {isExample(entry) && <ExampleTag />}
+            {example && <ExampleTag />}
           </span>
-          <span className={styles.rowMeta}>
-            {entry.downloads != null && (
-              <span className={styles.downloads} title={tx`${entry.downloads} downloads`}>
-                <Icon name="download" size={12} />
-                {formatDownloads(entry.downloads)}
-              </span>
-            )}
-            <span>{entry.version}</span>
-            {!isExample(entry) && <span className={styles.rowVendor}>{publisherOf(entry)}</span>}
-          </span>
+          {(entry.downloads != null || !example) && (
+            <span className={styles.rowMeta}>
+              {entry.downloads != null && (
+                <span className={styles.downloads} title={tx`${entry.downloads} downloads`}>
+                  <Icon name="download" size={12} />
+                  {formatDownloads(entry.downloads)}
+                </span>
+              )}
+              {!example && <span className={styles.rowVendor}>{publisherOf(entry)}</span>}
+            </span>
+          )}
         </span>
       </button>
-      <MarketAction entry={entry} compact />
+      <MarketAction entry={entry} compact selected={selected} />
     </li>
   );
 }
@@ -1189,27 +1336,39 @@ function MarketDetails({
   suggestedBy: string | undefined;
   onInstalled: (id: string) => void;
 }) {
+  const locale = useI18n((s) => s.locale);
+  const description = localizePluginText(entry.description, entry.descriptionLocales, locale);
+  const notes = localizePluginText(entry.notes, entry.notesLocales, locale);
   const example = isExample(entry);
+  const { authors, emails } = authorContacts(entry.authors ?? []);
   const overview = (
     <>
-      {entry.description && <p className={styles.description}>{entry.description}</p>}
+      {description && <PluginMarkdown text={description} className={styles.description} />}
       <dl className={styles.facts}>
         <dt>
-          <T>Id</T>
+          <T>ID:</T>
         </dt>
         <dd className={styles.mono}>{entry.id}</dd>
-        <dt>
-          <T>Category</T>
-        </dt>
-        <dd>{categoriesOf(entry).map(categoryLabel).join(", ")}</dd>
         {entry.homepage && (
           <>
             <dt>
-              <T>Homepage</T>
+              <T>Homepage:</T>
             </dt>
             <Homepage value={entry.homepage} />
           </>
         )}
+        {emails.size > 0 && (
+          <>
+            <dt>
+              <T>Mail:</T>
+            </dt>
+            <dd className={clsx(styles.homepage, styles.mono)}>{[...emails].join(", ")}</dd>
+          </>
+        )}
+        <dt>
+          <T>Signed by:</T>
+        </dt>
+        <dd className={styles.mono}>{publisherOf(entry)}</dd>
         {entry.installed && (
           <>
             <dt>
@@ -1234,23 +1393,36 @@ function MarketDetails({
   );
   return (
     <div className={styles.details} aria-label={`${entry.name} details`}>
-      <header className={styles.header}>
-        <div className={styles.titleLine}>
-          {example && <ExampleTag />}
-          <Badge tone="success">{tx`Signed by ${publisherOf(entry)}`}</Badge>
-          {entry.downloads != null && (
-            <span className={styles.downloads}>
-              <Icon name="download" size={12} />
-              {tx`${formatDownloads(entry.downloads)} downloads`}
-            </span>
-          )}
+      <header className={styles.detailHeader}>
+        <div className={styles.detailIdentity}>
+          <PluginIcon id={entry.id} icon={entry.icon} name={entry.name} detail />
+          <div className={styles.detailSummary}>
+            <h2 className={styles.title}>{entry.name}</h2>
+            <div className={styles.detailMetadata}>
+              {entry.downloads != null && (
+                <span className={styles.downloads} title={tx`${entry.downloads} downloads`}>
+                  <Icon name="download" size={12} />
+                  {formatDownloads(entry.downloads)}
+                </span>
+              )}
+              <span className={styles.version}>
+                <Icon name="tag" size={12} />
+                {entry.version}
+              </span>
+              <span className={styles.detailAuthor}>
+                <Icon name="review-default-avatar" size={12} />
+                <HomepageLink value={entry.homepage}>{vendorOf(authors) || publisherOf(entry)}</HomepageLink>
+              </span>
+            </div>
+            <div className={styles.titleLine}>
+              {categoriesOf(entry).map((category) => (
+                <Badge key={category}>{categoryLabel(category)}</Badge>
+              ))}
+              {example && <ExampleTag />}
+            </div>
+          </div>
         </div>
-        <h2 className={styles.title}>{entry.name}</h2>
-        <div className={styles.authors}>{entry.authors?.length ? vendorOf(entry.authors) : publisherOf(entry)}</div>
-        <div className={styles.headerActions}>
-          <MarketAction entry={entry} onInstalled={onInstalled} />
-          <span className={styles.version}>{entry.version}</span>
-        </div>
+        <MarketAction entry={entry} onInstalled={onInstalled} />
       </header>
       {!entry.compatible && (
         <p className={clsx(styles.notice, styles.detailsNotice)} role="note">
@@ -1274,7 +1446,7 @@ function MarketDetails({
           <span>{tx`Suggested because this project has ${suggestedBy}.`}</span>
         </p>
       )}
-      <DetailTabs notes={entry.notes ?? null} overview={overview} />
+      <DetailTabs notes={notes} overview={overview} />
     </div>
   );
 }
@@ -1363,6 +1535,25 @@ export function PluginsPage({ initialTab = "marketplace" }: { initialTab?: Tab }
   const dev = shown.filter((p) => p.source === "dev");
   const linked = shown.filter((p) => p.source === "linked");
   const selected = shown.find((p) => p.id === selectedId) ?? shown[0] ?? null;
+
+  // `settings.open-permissions`: select the plugin, then bring its Permissions into view.
+  const [revealPermissionsOf, setRevealPermissionsOf] = useState<string | null>(null);
+  useEffect(() => {
+    if (!focus?.startsWith(PERMISSIONS_FOCUS)) return;
+    const id = focus.slice(PERMISSIONS_FOCUS.length);
+    consume();
+    setTab("installed");
+    setQuery("");
+    setSelectedId(id);
+    setRevealPermissionsOf(id);
+  }, [focus, consume]);
+  useEffect(() => {
+    if (!revealPermissionsOf || selected?.id !== revealPermissionsOf) return;
+    const section = pageRef.current?.querySelector('[data-anchor="permissions"]');
+    if (!section) return;
+    section.scrollIntoView({ block: "start" });
+    setRevealPermissionsOf(null);
+  }, [revealPermissionsOf, selected?.id]);
 
   // Local packages have no categories: shown only without a category filter.
   const catalogShown = useMemo(

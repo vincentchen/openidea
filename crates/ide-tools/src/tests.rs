@@ -181,6 +181,9 @@ fn everything_missing_on_an_empty_system() {
     assert!(find(&list, "solargraph").unavailable_reason.as_deref().unwrap().contains("Ruby"));
     // Shared npm package: each server is its own row.
     assert_eq!(find(&list, "vscode-css-language-server").install_method.as_deref(), Some("npm"));
+    let sass = find(&list, "some-sass-language-server");
+    assert_eq!(sass.install_method.as_deref(), Some("npm"));
+    assert_eq!(sass.languages, ["Sass"]);
     assert!(find(&list, "delve").kind == ToolKind::Debugger);
 }
 
@@ -603,6 +606,34 @@ esac"#,
     assert!(!err.message.contains("ECONNRESET"), "{}", err.message);
 }
 
+/// Settings › Tools › Download Mirrors › Use only the configured package registries: a registry
+/// that refuses a package (a firewall's 403) is the answer.
+#[cfg(unix)]
+#[test]
+fn configured_registries_only_never_reach_public_registries() {
+    let env = Env::new();
+    let log = env.root.parent().unwrap().join("npm-only.txt");
+    env.script(&env.sys, "node", "exit 0");
+    env.script(
+        &env.sys,
+        "npm",
+        &format!(
+            r#"echo "$@" >> '{log}'
+echo "npm error code E403" >&2
+echo "npm error 403 Forbidden - GET https://nexus.example/yaml-language-server - quarantined" >&2
+exit 1"#,
+            log = log.display()
+        ),
+    );
+    let only = ToolDownloadSettings { configured_registries_only: true, ..Default::default() };
+    let tools = env.tools().with_downloads(only);
+    let err = tools.install("yaml-language-server", &langs(), &CancellationToken::new(), &|_| {}).unwrap_err();
+    assert!(err.message.contains("quarantined"), "{}", err.message);
+    let calls = fs::read_to_string(&log).unwrap();
+    assert_eq!(calls.lines().count(), 1, "{calls}");
+    assert!(!calls.contains("registry.npmjs.org"), "{calls}");
+}
+
 /// Servers that load TypeScript as a library get one with its JS API: `@latest`
 /// is TypeScript 7 (native, no `ts.server`), which crashed vue-language-server (#25).
 /// Uninstalling one keeps the TypeScript another installed server still uses.
@@ -624,6 +655,7 @@ for a in "$@"; do case "$a" in
   typescript-language-server@latest) n=typescript-language-server;;
   @vue/language-server@latest) n=vue-language-server; d=@vue/language-server;;
   @astrojs/language-server@latest) n=astro-ls; d=@astrojs/language-server;;
+  @mdx-js/language-server@latest) n=mdx-language-server; d=@mdx-js/language-server;;
   *) continue;;
 esac
 d="${{d:-$n}}"; /bin/mkdir -p "$prefix/node_modules/$d"
@@ -634,7 +666,7 @@ done"#,
         ),
     );
     let tools = env.tools();
-    for name in ["vue-language-server", "typescript-language-server", "astro-ls"] {
+    for name in ["vue-language-server", "typescript-language-server", "astro-ls", "mdx-language-server"] {
         assert_eq!(
             tools.install(name, &langs(), &CancellationToken::new(), &|_| {}).unwrap().status,
             ToolStatus::Installed
@@ -646,6 +678,7 @@ done"#,
     }
     assert!(installs.contains("@vue/language-server@latest"), "{installs}");
     assert!(installs.contains("@astrojs/language-server@latest"), "{installs}");
+    assert!(installs.contains("@mdx-js/language-server@latest"), "{installs}");
 
     fs::write(&log, "").unwrap();
     tools.uninstall("vue-language-server", &langs()).unwrap();
@@ -797,9 +830,14 @@ esac"#,
     assert!(!env.root.join("ruby-lsp").exists());
 }
 
+/// Installs of one tool name share a slot, so parallel csharp-ls tests would join each other's install.
+#[cfg(unix)]
+static CSHARP_LS_INSTALL: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 #[cfg(unix)]
 #[test]
 fn dotnet_tool_install_into_tool_path() {
+    let _serial = CSHARP_LS_INSTALL.lock();
     let env = Env::new();
     env.script(
         &env.sys,
@@ -809,6 +847,7 @@ install) /bin/mkdir -p "$5"; printf '#!/bin/sh\necho "$DOTNET_ROOT"\n' > "$5/csh
 list) printf 'Package Id      Version      Commands\n----\ncsharp-ls       0.15.0       csharp-ls\n' ;;
 esac
 [ "$1" = --list-runtimes ] && echo 'Microsoft.NETCore.App 9.0.1 [/opt/dotnet/shared/Microsoft.NETCore.App]'
+[ "$1" = --list-sdks ] && echo '9.0.100 [/opt/dotnet/sdk]'
 exit 0"#,
     );
     let info = env.tools().install("csharp-ls", &langs(), &CancellationToken::new(), &|_| {}).unwrap();
@@ -818,6 +857,159 @@ exit 0"#,
     assert_eq!(info.path.as_deref(), Some(wrapper.as_path()));
     let out = std::process::Command::new(&wrapper).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "/opt/dotnet");
+}
+
+/// A fake `dotnet` with SDK `sdk` that logs `tool install` arguments to `calls`, and a fake
+/// `curl` serving csharp-ls 0.28.0 (net10.0) and 0.29.0 (net11.0) as nuget.org would.
+#[cfg(unix)]
+fn dotnet_with_nuget(env: &Env, sdk: &str, install: &str) -> PathBuf {
+    let calls = env.root.parent().unwrap().join("dotnet-calls");
+    env.script(
+        &env.sys,
+        "dotnet",
+        &format!(
+            r#"case "$1 $2" in
+"tool install") echo "$@" >> '{calls}'; {install} ;;
+"tool list") printf 'Package Id      Version      Commands\n----\ncsharp-ls       0.28.0       csharp-ls\n' ;;
+"--list-sdks ") [ -n '{sdk}' ] && echo '{sdk} [/opt/dotnet/sdk]' ;;
+esac
+exit 0"#,
+            calls = calls.display(),
+        ),
+    );
+    let leaf = |v: &str| {
+        format!(
+            r#"{{"catalogEntry":{{"@id":"https://api.nuget.org/v3/catalog0/data/x/csharp-ls.{v}.json","version":"{v}","listed":true}}}}"#
+        )
+    };
+    let fixtures = env.root.parent().unwrap().join("nuget");
+    fs::create_dir_all(&fixtures).unwrap();
+    let index = fixtures.join("index.json");
+    fs::write(
+        &index,
+        format!(r#"{{"items":[{{"@id":"https://reg/page","items":[{},{}]}}]}}"#, leaf("0.28.0"), leaf("0.29.0")),
+    )
+    .unwrap();
+    for (v, tfm) in [("0.28.0", "net10.0"), ("0.29.0", "net11.0")] {
+        fs::write(
+            fixtures.join(format!("{v}.json")),
+            format!(r#"{{"packageEntries":[{{"fullName":"tools/{tfm}/any/CSharpLanguageServer.dll"}}]}}"#),
+        )
+        .unwrap();
+    }
+    env.script(
+        &env.sys,
+        "curl",
+        &format!(
+            r#"url=""
+while [ $# -gt 0 ]; do case "$1" in -o|-A|-H|--retry|--connect-timeout|--speed-limit|--speed-time) shift 2;; -*) shift;; *) url="$1"; shift;; esac; done
+case "$url" in
+  */registration5-semver1/csharp-ls/index.json) /bin/cat '{dir}/index.json';;
+  */csharp-ls.0.28.0.json) /bin/cat '{dir}/0.28.0.json';;
+  */csharp-ls.0.29.0.json) /bin/cat '{dir}/0.29.0.json';;
+  *) exit 22;;
+esac"#,
+            dir = fixtures.display()
+        ),
+    );
+    calls
+}
+
+#[cfg(unix)]
+const FAKE_TOOL_INSTALL: &str =
+    r#"/bin/mkdir -p "$5"; printf '#!/bin/sh\n' > "$5/csharp-ls"; /bin/chmod +x "$5/csharp-ls""#;
+
+#[cfg(unix)]
+#[test]
+fn dotnet_tool_too_new_for_every_sdk_names_the_sdk_it_needs() {
+    let _serial = CSHARP_LS_INSTALL.lock();
+    let env = Env::new();
+    let calls = dotnet_with_nuget(&env, "6.0.300", FAKE_TOOL_INSTALL);
+    let err = env.tools().install("csharp-ls", &langs(), &CancellationToken::new(), &|_| {}).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Unavailable);
+    assert_eq!(
+        err.message,
+        "csharp-ls 0.29.0 requires the .NET 11 SDK; found 6.0.300. Install it from https://dotnet.microsoft.com/download"
+    );
+    assert!(!calls.exists(), "dotnet tool install ran");
+}
+
+#[cfg(unix)]
+#[test]
+fn dotnet_tool_falls_back_to_the_newest_version_the_sdk_runs() {
+    let _serial = CSHARP_LS_INSTALL.lock();
+    let env = Env::new();
+    let calls = dotnet_with_nuget(&env, "10.0.403", FAKE_TOOL_INSTALL);
+    let events = Mutex::new(Vec::new());
+    let emit = |e: InstallEvent| events.lock().push(e);
+    let info = env.tools().install("csharp-ls", &langs(), &CancellationToken::new(), &emit).unwrap();
+    assert_eq!(info.status, ToolStatus::Installed);
+    assert_eq!(info.version.as_deref(), Some("0.28.0"));
+    let call = fs::read_to_string(&calls).unwrap();
+    assert!(call.trim_end().ends_with("--verbosity normal --version 0.28.0"), "{call}");
+    let said = events.into_inner().into_iter().any(|e| {
+        matches!(e, InstallEvent::Line { text } if text == "csharp-ls 0.29.0 needs the .NET 11 SDK, found 10.0.403; installing 0.28.0, the newest version that runs on it")
+    });
+    assert!(said);
+}
+
+#[cfg(unix)]
+#[test]
+fn dotnet_tool_installs_the_latest_on_a_new_enough_sdk() {
+    let _serial = CSHARP_LS_INSTALL.lock();
+    let env = Env::new();
+    let calls = dotnet_with_nuget(&env, "11.0.100", FAKE_TOOL_INSTALL);
+    env.tools().install("csharp-ls", &langs(), &CancellationToken::new(), &|_| {}).unwrap();
+    let call = fs::read_to_string(&calls).unwrap();
+    assert!(!call.contains("--version"), "{call}");
+}
+
+#[cfg(unix)]
+#[test]
+fn dotnet_without_an_sdk_is_reported_before_installing() {
+    let _serial = CSHARP_LS_INSTALL.lock();
+    let env = Env::new();
+    let calls = dotnet_with_nuget(&env, "", FAKE_TOOL_INSTALL);
+    let err = env.tools().install("csharp-ls", &langs(), &CancellationToken::new(), &|_| {}).unwrap_err();
+    assert!(
+        err.message.starts_with("csharp-ls needs the .NET SDK, but `dotnet --list-sdks` lists none"),
+        "{}",
+        err.message
+    );
+    assert!(!calls.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn dotnet_tool_failure_quotes_the_nuget_error_not_the_generic_hint() {
+    let _serial = CSHARP_LS_INSTALL.lock();
+    let env = Env::new();
+    let calls = dotnet_with_nuget(
+        &env,
+        "6.0.300",
+        r#"echo '  1>/tmp/x/restore.csproj : error NU1202: Package csharp-ls 0.29.0 is not compatible with net6.0 (.NETCoreApp,Version=v6.0) / any.'
+echo "Tool 'csharp-ls' failed to install. This failure may have been caused by:"
+echo '* You mistyped the name of the tool.'
+echo 'For more reasons, including package naming enforcement, visit https://aka.ms/failure-installing-tool'
+exit 1"#,
+    );
+    // nuget.org unreachable: the version check is skipped and the install itself fails.
+    env.script(&env.sys, "curl", "exit 6");
+    let events = Mutex::new(Vec::new());
+    let emit = |e: InstallEvent| events.lock().push(e);
+    let err = env.tools().install("csharp-ls", &langs(), &CancellationToken::new(), &emit).unwrap_err();
+    assert!(calls.exists());
+    assert!(
+        err.message.ends_with(
+            "failed (exit status: 1): error NU1202: Package csharp-ls 0.29.0 is not compatible with net6.0 (.NETCoreApp,Version=v6.0) / any."
+        ),
+        "{}",
+        err.message
+    );
+    let skipped = events.into_inner().into_iter().any(
+        |e| matches!(e, InstallEvent::Line { text } if text.starts_with("Could not check which csharp-ls version runs on .NET 6.0.300")),
+    );
+    assert!(skipped);
 }
 
 #[test]
@@ -1184,7 +1376,11 @@ esac"#,
             archive = archive.display()
         ),
     );
-    let downloads = ToolDownloadSettings { github_mirror: "https://mirror.test/".into() };
+    // The first mirror is down: the next one is tried before the official host.
+    let downloads = ToolDownloadSettings {
+        github_mirror: "https://down.mirror.test/, https://mirror.test/".into(),
+        ..Default::default()
+    };
     let emit = |_: InstallEvent| {};
     env.tools()
         .with_downloads(downloads)
@@ -1192,8 +1388,14 @@ esac"#,
         .unwrap();
     let asked = fs::read_to_string(&log).unwrap();
     // A configured mirror is tried first — waiting for a slow official host would defeat it.
-    let mirror_at = asked.find("https://mirror.test/https://github.com/").expect("the mirror is tried");
-    assert!(!asked[..mirror_at].contains("releases/download"), "the mirror goes first: {asked}");
+    let down_at = asked.find("https://down.mirror.test/https://github.com/").expect("the first mirror is tried");
+    let mirror_at = asked.find("https://mirror.test/https://github.com/").expect("the second mirror is tried");
+    assert!(down_at < mirror_at, "mirrors go in order: {asked}");
+    assert!(!asked[..down_at].contains("releases/download"), "the mirrors go first: {asked}");
+    assert!(
+        !asked.lines().any(|l| l.starts_with("https://github.com/") && l.contains("releases/download")),
+        "the official host is not needed: {asked}"
+    );
 }
 
 /// A mirror may only deliver bytes something can vouch for; the official host may not.
@@ -1230,4 +1432,52 @@ fn a_mirror_never_installs_what_it_alone_vouches_for() {
     // A mismatch is refused whoever served it.
     let err = check_sha256(&archive, &dl(Some(&digest)), Some(&"0".repeat(64)), true, &emit).unwrap_err();
     assert!(err.message.contains("checksum mismatch"), "{}", err.message);
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_gh_is_detected_on_tools_bin_dirs_and_available_to_http() {
+    let env = Env::new();
+    env.script(&env.sys, "curl", "exit 0");
+    let app_data = env.root.parent().unwrap();
+    let gh_bin = env.root.join("gh/bin");
+    assert!(tools_bin_dirs(app_data).contains(&gh_bin));
+
+    let missing = env.tools().info("gh", &[]).unwrap();
+    assert_eq!(missing.kind, ToolKind::Cli);
+    assert_eq!(missing.status, ToolStatus::Missing);
+    assert!(missing.can_install);
+
+    env.script(&gh_bin, "gh", "echo 'gh version 2.106.0 (2026-11-20)'");
+    let installed = env.tools().info("gh", &[]).unwrap();
+    assert_eq!(installed.status, ToolStatus::Installed);
+    assert_eq!(installed.version.as_deref(), Some("2.106.0"));
+    assert!(installed.can_uninstall);
+
+    let http = env.tools().http().unwrap();
+    assert_eq!(http.gh_path(), Some(gh_bin.join("gh").as_path()));
+}
+
+#[test]
+fn an_npm_tsserver_plugin_is_installed_at_its_pinned_version_only() {
+    let env = Env::new();
+    let app_data = env.root.parent().unwrap();
+    let pkg = env.root.join("node_modules/@css-modules-kit/ts-plugin");
+    let status = || env.tools().info("css-modules-kit", &langs()).unwrap();
+    assert_eq!(status().status, ToolStatus::Missing);
+    assert_eq!(managed_npm_plugin(app_data, "css-modules-kit"), None);
+
+    fs::create_dir_all(&pkg).unwrap();
+    let pinned = registry::CSS_MODULES_KIT.rsplit_once('@').unwrap().1;
+    fs::write(pkg.join("package.json"), format!(r#"{{"version":"{pinned}"}}"#)).unwrap();
+    let info = status();
+    assert_eq!((info.status, info.version.as_deref()), (ToolStatus::Installed, Some(pinned)));
+    assert_eq!(info.kind, ToolKind::Plugin);
+    assert!(info.can_uninstall);
+    assert_eq!(managed_npm_plugin(app_data, "css-modules-kit"), Some(env.root.clone()));
+
+    // An older pin's copy is offered again, as the new pin.
+    fs::write(pkg.join("package.json"), r#"{"version":"0.0.1"}"#).unwrap();
+    assert_eq!(status().status, ToolStatus::Missing);
+    assert_eq!(managed_npm_plugin(app_data, "css-modules-kit"), None);
 }

@@ -8,6 +8,7 @@ import { useSyncExternalStore } from "react";
 import { useEditorRegistry } from "@/editor/api";
 import { Breadcrumbs } from "@/editor/core";
 import { basename, useProject } from "@/platform/project";
+import { remoteLocation, useRemote } from "@/platform/remote";
 import { isUntitledUri, untitledTitle } from "@/platform/virtualDocs";
 import { useT } from "@/platform/i18n";
 import { ProgressBar } from "@/ui";
@@ -60,10 +61,11 @@ function LightEditFrame({ title }: { title?: string }) {
 
 function ProjectOpening({ path }: { path: string }) {
   const t = useT();
-  const label = t("app.project.opening", { name: basename(path) });
+  const label = t("app.project.opening", { name: basename(path) || path });
   return (
     <div className={styles.opening} data-project-opening>
-      <TitleBar bare />
+      <TitleBar />
+      <WindowGroupTabs />
       <div className={styles.openingBody} role="status" aria-label={label}>
         <div className={styles.openingBrand} aria-hidden="true">
           <img className={styles.openingLogo} src={projectMark} alt="" draggable={false} />
@@ -87,17 +89,21 @@ export function Workbench() {
   const lightEdit = useProject((s) => s.lightEdit);
   const standaloneTitle = useStandaloneEditor((s) => s.title);
   const openingPath = useProject((s) => s.openingPath);
+  const remoteTarget = useRemote((s) => s.session?.target ?? null);
   const root = project?.root ?? null;
   const distractionFree = useDistractionFree((s) => s.active);
   const mainToolbar = useAppearanceFlag("showMainToolbar");
   const statusBar = useAppearanceFlag("showStatusBar");
   const navBarPosition = useNavigationBarPosition();
   const frame = project ? styles.framed : lightEdit || standaloneTitle ? styles.lightEditFrame : undefined;
+  const tintName = openingPath ? basename(openingPath) || openingPath : project?.name;
+  const tintRoot = openingPath ?? (remoteTarget && root ? remoteLocation(remoteTarget, root) : root);
 
   return (
     <div
       className={frame ? `${styles.workbench} ${frame}` : styles.workbench}
-      style={project ? tabColorVars(project.name, root ? tabColorOverride(root) : null) : undefined}
+      data-project-frame=""
+      style={tintName ? tabColorVars(tintName, tintRoot ? tabColorOverride(tintRoot) : null) : undefined}
     >
       <div className={styles.content} inert={openingPath !== null} aria-hidden={openingPath ? true : undefined}>
         {project ? (

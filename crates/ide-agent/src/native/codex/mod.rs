@@ -14,7 +14,7 @@ mod tests;
 use super::Shim;
 use crate::acp::AUTH_REQUIRED;
 use crate::provider::ProviderSpec;
-use crate::{AgentCommand, AgentCommandSource};
+use crate::{AgentCommand, AgentCommandChoice, AgentCommandSource};
 use commands::{BuiltinCommand, ParsedCommand};
 use ide_jsonrpc::{Framing, Handler, Peer, RpcError, codes};
 use parking_lot::Mutex;
@@ -47,6 +47,14 @@ pub(crate) fn builtin_commands() -> Vec<AgentCommand> {
             description: command.description.to_owned(),
             hint: command.hint.map(str::to_owned),
             source: AgentCommandSource::Command,
+            choices: command
+                .choices
+                .iter()
+                .map(|(name, description)| AgentCommandChoice {
+                    name: (*name).to_owned(),
+                    description: (*description).to_owned(),
+                })
+                .collect(),
         })
         .collect()
 }
@@ -108,7 +116,7 @@ pub(crate) async fn discover(
                 let options = translate::config_options(&models, &settings);
                 let levels = crate::config::options_of(&json!({ "configOptions": options }))
                     .into_iter()
-                    .filter(|o| o.category.as_deref() == Some("thought_level"))
+                    .filter(|o| matches!(o.category.as_deref(), Some("thought_level" | "model_config")))
                     .collect();
                 (model.id.clone(), levels)
             })
@@ -354,8 +362,32 @@ fn apply_thread_config(params: &Value, request: &mut Value) {
     {
         map.insert("skills".into(), json!({ "config": off }));
     }
+    if let Some(mem) = params.pointer("/_meta/openidea/memory")
+        && let Some(map) = config.as_object_mut()
+    {
+        let mut mem_cfg = serde_json::Map::new();
+        if let Some(use_m) = mem.get("codexUseMemories").and_then(Value::as_bool) {
+            mem_cfg.insert("use_memories".into(), json!(use_m));
+        }
+        if let Some(gen_m) = mem.get("codexGenerateMemories").and_then(Value::as_bool) {
+            mem_cfg.insert("generate_memories".into(), json!(gen_m));
+        }
+        if !mem_cfg.is_empty() {
+            map.insert("memories".into(), Value::Object(mem_cfg));
+        }
+        if let Some(dev) = mem.get("codexDeveloperInstructions").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            map.insert("developer_instructions".into(), json!(dev));
+        }
+    }
     if !config.as_object().is_some_and(|m| m.is_empty()) {
         request["config"] = config;
+    }
+    // The workspace's other roots join the thread's own: they are where `workspace-write`
+    // may write and what the model is told the workspace holds.
+    if let Some(extra) = params.get("additionalDirectories").and_then(Value::as_array).filter(|a| !a.is_empty())
+        && let Some(cwd) = params.get("cwd").filter(|c| c.is_string())
+    {
+        request["runtimeWorkspaceRoots"] = std::iter::once(cwd).chain(extra).cloned().collect();
     }
 }
 
@@ -406,7 +438,7 @@ impl CodexShim {
                 "loadSession": true,
                 "promptCapabilities": { "image": true, "audio": false, "embeddedContext": true },
                 "mcpCapabilities": { "http": false, "sse": false, "stdio": true },
-                "sessionCapabilities": { "fork": {}, "close": {} },
+                "sessionCapabilities": { "fork": {}, "close": {}, "additionalDirectories": {} },
                 "_meta": { "openidea": { "rollback": true, "steer": true } },
             },
             "agentInfo": { "name": "codex", "title": "Codex", "version": version },
@@ -485,8 +517,14 @@ impl CodexShim {
         self.prepare_project_trust(params).await;
         let mut request = json!({ "cwd": params.get("cwd") });
         apply_thread_config(params, &mut request);
+        // Not written to `~/.codex/sessions`, so it isn't listed among the past threads.
+        if params.pointer("/_meta/openidea/ephemeral").and_then(Value::as_bool) == Some(true) {
+            request["ephemeral"] = json!(true);
+        }
         let result = self.call("thread/start", request).await?;
-        let (id, options) = self.open_thread(&result, &models, None);
+        let mut settings = Settings::of(&result, &models);
+        settings.fast_override = params.pointer("/_meta/openidea/codexFast").and_then(Value::as_bool);
+        let (id, options) = self.open_thread(&result, &models, Some(settings));
         if id.is_empty() {
             return Err(error(codes::INTERNAL_ERROR, "codex started no thread"));
         }
@@ -503,7 +541,9 @@ impl CodexShim {
         let mut request = json!({ "threadId": id, "cwd": params.get("cwd") });
         apply_thread_config(params, &mut request);
         let result = self.call("thread/resume", request).await?;
-        let (_, options) = self.open_thread(&result, &models, None);
+        let mut settings = Settings::of(&result, &models);
+        settings.fast_override = params.pointer("/_meta/openidea/codexFast").and_then(Value::as_bool);
+        let (_, options) = self.open_thread(&result, &models, Some(settings));
         let cwd = self.state.lock().threads.get(id).and_then(|t| t.cwd.clone());
         let thread = result.get("thread").unwrap_or(&Value::Null);
         for update in translate::history(thread, cwd.as_deref()) {
@@ -606,6 +646,9 @@ impl CodexShim {
                     if let Some(effort) = &s.effort {
                         request["effort"] = json!(effort);
                     }
+                    if let Some(tier) = s.service_tier_override(&models) {
+                        request["serviceTier"] = json!(tier);
+                    }
                 }
                 self.call("turn/start", request).await
             }
@@ -682,6 +725,7 @@ impl CodexShim {
                 let found = self.call("skills/list", json!({ "cwds": [cwd] })).await?;
                 self.say(session, skills_text(&found));
             }
+            BuiltinCommand::Memories => self.memories_command(session, &command.rest).await?,
             BuiltinCommand::Mcp => match command.rest.as_str() {
                 "" => self.say(session, self.mcp_text(session).await?),
                 rest if rest.eq_ignore_ascii_case("reconnect") => {
@@ -719,6 +763,36 @@ impl CodexShim {
             }
         }
         Ok(json!({ "stopReason": "end_turn" }))
+    }
+
+    async fn memories_command(&self, session: &str, rest: &str) -> Result<(), ResponseError> {
+        let arg = rest.trim().to_ascii_lowercase();
+        match arg.as_str() {
+            "" | "show" => {
+                let res = self.call("thread/memory/read", json!({ "threadId": session })).await?;
+                let summary = res
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("No consolidated memories for this thread yet.");
+                self.say(session, summary);
+            }
+            "on" => {
+                self.call("thread/memoryMode/set", json!({ "threadId": session, "mode": "enabled" })).await?;
+                self.say(session, "Memory generation enabled for this thread.");
+            }
+            "off" => {
+                self.call("thread/memoryMode/set", json!({ "threadId": session, "mode": "disabled" })).await?;
+                self.say(session, "Memory generation disabled for this thread.");
+            }
+            "reset" => {
+                self.call("memory/reset", Value::Null).await?;
+                self.say(session, "Reset local Codex memories.");
+            }
+            _ => self.say(session, command_usage(BuiltinCommand::Memories)),
+        }
+        Ok(())
     }
 
     async fn goal_command(&self, session: &str, rest: &str) -> Result<(), ResponseError> {
@@ -1463,14 +1537,13 @@ fn stop_reason(turn: &Value, last_error: Option<Value>, rate_limits: Option<&Val
             let e = turn.get("error").filter(|e| !e.is_null()).cloned().or(last_error).unwrap_or(json!({}));
             let message = translate::error_message(&e);
             return match translate::classify(&e, rate_limits) {
-                Failure::Refusal => Ok(json!({ "stopReason": "refusal" })),
                 Failure::UsageLimit(resets) => Err(ResponseError {
                     code: codes::INTERNAL_ERROR,
                     message,
                     data: Some(json!({ "openidea": { "usageLimit": { "resetsAtMs": resets } } })),
                 }),
                 Failure::Auth => Err(error(AUTH_REQUIRED, format!("Codex authentication failed: {message}"))),
-                Failure::Other => Err(error(codes::INTERNAL_ERROR, message)),
+                Failure::Refusal | Failure::Other => Err(error(codes::INTERNAL_ERROR, message)),
             };
         }
         _ => "end_turn",
@@ -1493,6 +1566,7 @@ fn command_usage(command: BuiltinCommand) -> String {
     match command {
         BuiltinCommand::Plan => "Command \"/plan\" accepts no arguments.".to_owned(),
         BuiltinCommand::Mcp => "Command \"/mcp\" accepts no arguments, or `reconnect`.".to_owned(),
+        BuiltinCommand::Memories => "Command \"/memories\" accepts `[show|on|off|reset]`.".to_owned(),
         BuiltinCommand::ReviewBranch => "Command \"/review-branch\" requires branch name.".to_owned(),
         BuiltinCommand::ReviewCommit => "Command \"/review-commit\" requires commit sha.".to_owned(),
         BuiltinCommand::Goal => "Command \"/goal\" requires [<objective>|clear|pause|resume].".to_owned(),
@@ -1588,3 +1662,6 @@ fn mcp_text(response: &Value) -> String {
         .collect::<Vec<_>>();
     format!("MCP servers:\n{}", lines.join("\n"))
 }
+
+#[cfg(test)]
+mod reconnect_tests;

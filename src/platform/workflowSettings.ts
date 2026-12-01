@@ -3,11 +3,20 @@
  * consume them: every field present and in range (mirrors
  * `ide-core::workflow_settings` defaults). Normalisation never throws.
  */
+import type {
+  EmptyCherryPickAction,
+  FetchTagsMode,
+  GitAnnotateMovement,
+  GitSaveChangesPolicy,
+  HotSwapPolicy,
+  StashDiffTarget,
+} from "@/bindings";
+import { call, commands } from "./ipc";
 import { useProject } from "./project";
 import { DEFAULT_REMOTE, validateRemote, type RemoteSettings } from "./remoteSettings";
 
 export type UpdateMethod = "merge" | "rebase";
-export type IncomingCheck = "auto" | "always" | "never";
+export type IncomingCheck = "auto" | "always" | "check" | "never";
 export type BuildToolWindowWhen = "always" | "onError" | "never";
 export type VcsConfirm = "ask" | "silently" | "never";
 export type PatchCreated = "ask" | "no" | "reveal";
@@ -19,26 +28,35 @@ export interface IssueLinkValid {
 }
 
 export interface GitSettingsValid {
+  /** Git integration on; off, no repository is found, no git runs and the Git UI is hidden. */
+  enabled: boolean;
+  annotate: { ignoreWhitespace: boolean; movement: GitAnnotateMovement };
   inlineBlame: boolean;
   inlineBlameClickable: boolean;
   showBranchInProjectView: boolean;
   syncBranchOperations: boolean;
   executable: string;
+  cloneSubmodules: boolean;
   updateMethod: UpdateMethod;
+  saveChangesPolicy: GitSaveChangesPolicy;
   autoUpdateOnPushRejected: boolean;
   warnCrlf: boolean;
   warnDetachedHead: boolean;
   incomingCheck: IncomingCheck;
   /** Minutes between background checks for incoming commits. */
   incomingCheckInterval: number;
+  fetchTagsMode: FetchTagsMode;
   protectedBranches: string;
   signOff: boolean;
+  addCherryPickOrigin: boolean;
+  emptyCherryPick: EmptyCherryPickAction;
   warnLargeFiles: boolean;
   largeFileMb: number;
   warnBadFileNames: boolean;
   showPushDialog: boolean;
   pushDialogOnlyProtected: boolean;
   combineStashAndShelf: boolean;
+  stashDiffTarget: StashDiffTarget;
   stagingArea: boolean;
   cliStatus: boolean;
 }
@@ -46,12 +64,16 @@ export interface GitSettingsValid {
 export interface CommitSettingsValid {
   nonModal: boolean;
   includeChangesByDefault: boolean;
+  commitAllWhenNothingStaged: boolean;
   clearInitialMessage: boolean;
   analyzeCode: boolean;
+  postponeSlowChecks: boolean;
   checkTodo: boolean;
   reformat: boolean;
   optimizeImports: boolean;
   cleanup: boolean;
+  /** Apply Ruff's safe lint fixes before composing the commit, independently of formatting. */
+  fixOnCommit: boolean;
   blankLineAfterSubject: boolean;
   limitSubject: boolean;
   subjectLimit: number;
@@ -77,6 +99,7 @@ export interface CommitSettingsValid {
 
 export interface VcsSettingsValid {
   showDirtyDirectories: boolean;
+  createChangelistsAutomatically: boolean;
   /** Off: diffs the user opens show in a separate window. */
   diffAsEditorTab: boolean;
   limitHistory: boolean;
@@ -136,6 +159,7 @@ export interface DebuggerSettingsValid {
   skipLibraryCode: boolean;
   debugServerPage: boolean;
   flutterHotReloadOnSave: boolean;
+  hotSwapAfterCompile: HotSwapPolicy;
   python: { attachSubprocess: boolean; gevent: boolean };
 }
 
@@ -157,7 +181,7 @@ export interface ExternalDiffValid {
   parameters: string;
 }
 
-export type TerminalMaxFps = "unlimited" | "60" | "30" | "15" | "10";
+export type TerminalMaxFps = "unlimited" | "60" | "30" | "15" | "10" | "5";
 /** When a title the program sets (OSC 0/2) names the terminal tab, as IDEA's option. */
 export type TerminalAppTitle = "running" | "always" | "off";
 
@@ -167,6 +191,7 @@ export const TERMINAL_MAX_FPS_OPTIONS: readonly { value: TerminalMaxFps; label: 
   { value: "30", label: "30 FPS" },
   { value: "15", label: "15 FPS" },
   { value: "10", label: "10 FPS" },
+  { value: "5", label: "5 FPS" },
 ];
 
 export interface TerminalSettingsValid {
@@ -180,10 +205,13 @@ export interface TerminalSettingsValid {
   mouseReporting: boolean;
   copyOnSelection: boolean;
   pasteOnMiddleClick: boolean;
+  /** Right-click pastes instead of opening the context menu (Ctrl or Shift + right-click still opens it). */
+  rightClickPaste: boolean;
   overrideIdeShortcuts: boolean;
   shellIntegration: boolean;
   highlightHyperlinks: boolean;
   highlightSelection: boolean;
+  runCommandsUsingIde: boolean;
   optionAsMeta: boolean;
   escapeToEditor: boolean;
   cursorShape: CursorShape;
@@ -258,6 +286,8 @@ export const WORKFLOW_LIMITS = {
   terminalFontSize: { min: 6, max: 72 },
   terminalLineHeight: { min: 0.5, max: 3 },
   terminalColumnWidth: { min: 0.5, max: 2 },
+  agentChatFontSize: { min: 6, max: 72 },
+  agentCodeFontSize: { min: 6, max: 72 },
 } as const;
 
 export const DEFAULT_EXTERNAL_TOOL: ExternalToolValid = {
@@ -277,41 +307,53 @@ export const DEFAULT_WORKFLOW: WorkflowSettings = {
   vcs: {
     // IDEA's VcsConfiguration.SHOW_DIRTY_RECURSIVELY is off by default.
     showDirtyDirectories: false,
+    createChangelistsAutomatically: false,
     diffAsEditorTab: true,
     limitHistory: true,
     historyLimit: 1000,
     git: {
+      enabled: true,
+      annotate: { ignoreWhitespace: true, movement: "none" },
       inlineBlame: false,
       inlineBlameClickable: true,
       showBranchInProjectView: false,
       syncBranchOperations: true,
       executable: "",
+      cloneSubmodules: true,
       updateMethod: "merge",
+      saveChangesPolicy: "shelve",
       autoUpdateOnPushRejected: false,
       warnCrlf: true,
       warnDetachedHead: true,
       incomingCheck: "auto",
       incomingCheckInterval: 15,
+      fetchTagsMode: "auto",
       protectedBranches: "master; main",
       signOff: false,
+      addCherryPickOrigin: true,
+      emptyCherryPick: "skip",
       warnLargeFiles: true,
       largeFileMb: 50,
       warnBadFileNames: true,
       showPushDialog: true,
       pushDialogOnlyProtected: false,
       combineStashAndShelf: false,
+      stashDiffTarget: "local",
       stagingArea: false,
       cliStatus: false,
     },
     commit: {
       nonModal: true,
       includeChangesByDefault: true,
+      commitAllWhenNothingStaged: true,
       clearInitialMessage: false,
       analyzeCode: true,
+      postponeSlowChecks: true,
       checkTodo: true,
       reformat: false,
       optimizeImports: false,
       cleanup: false,
+      fixOnCommit: false,
       blankLineAfterSubject: true,
       limitSubject: true,
       subjectLimit: 72,
@@ -379,6 +421,7 @@ export const DEFAULT_WORKFLOW: WorkflowSettings = {
     skipLibraryCode: true,
     debugServerPage: false,
     flutterHotReloadOnSave: true,
+    hotSwapAfterCompile: "ask",
     python: { attachSubprocess: true, gevent: false },
   },
   run: {
@@ -400,10 +443,12 @@ export const DEFAULT_WORKFLOW: WorkflowSettings = {
     mouseReporting: true,
     copyOnSelection: false,
     pasteOnMiddleClick: true,
+    rightClickPaste: false,
     overrideIdeShortcuts: true,
     shellIntegration: true,
     highlightHyperlinks: true,
     highlightSelection: true,
+    runCommandsUsingIde: true,
     optionAsMeta: false,
     escapeToEditor: false,
     cursorShape: "block",
@@ -447,47 +492,63 @@ export function validateVcs(raw: unknown): VcsSettingsValid {
   const d = DEFAULT_WORKFLOW.vcs;
   const v = obj(raw);
   const g = obj(v.git);
+  const annotate = obj(g.annotate);
   const c = obj(v.commit);
   const conf = obj(v.confirmation);
   const L = WORKFLOW_LIMITS;
   const confirm = ["ask", "silently", "never"] as const;
   return {
     showDirtyDirectories: bool(v.showDirtyDirectories, d.showDirtyDirectories),
+    createChangelistsAutomatically: bool(v.createChangelistsAutomatically, d.createChangelistsAutomatically),
     diffAsEditorTab: bool(v.diffAsEditorTab, d.diffAsEditorTab),
     limitHistory: bool(v.limitHistory, d.limitHistory),
     historyLimit: num(v.historyLimit, d.historyLimit, L.historyLimit, true),
     git: {
+      enabled: bool(g.enabled, d.git.enabled),
+      annotate: {
+        ignoreWhitespace: bool(annotate.ignoreWhitespace, d.git.annotate.ignoreWhitespace),
+        movement: oneOf(annotate.movement, ["none", "withinFile", "acrossFiles"], d.git.annotate.movement),
+      },
       inlineBlame: bool(g.inlineBlame, d.git.inlineBlame),
       inlineBlameClickable: bool(g.inlineBlameClickable, d.git.inlineBlameClickable),
       showBranchInProjectView: bool(g.showBranchInProjectView, d.git.showBranchInProjectView),
       syncBranchOperations: bool(g.syncBranchOperations, d.git.syncBranchOperations),
       executable: text(g.executable, d.git.executable).trim(),
+      cloneSubmodules: bool(g.cloneSubmodules, d.git.cloneSubmodules),
       updateMethod: oneOf(g.updateMethod, ["merge", "rebase"] as const, d.git.updateMethod),
+      saveChangesPolicy: oneOf(g.saveChangesPolicy, ["shelve", "stash"] as const, d.git.saveChangesPolicy),
       autoUpdateOnPushRejected: bool(g.autoUpdateOnPushRejected, d.git.autoUpdateOnPushRejected),
       warnCrlf: bool(g.warnCrlf, d.git.warnCrlf),
       warnDetachedHead: bool(g.warnDetachedHead, d.git.warnDetachedHead),
-      incomingCheck: oneOf(g.incomingCheck, ["auto", "always", "never"] as const, d.git.incomingCheck),
+      incomingCheck: oneOf(g.incomingCheck, ["auto", "always", "check", "never"] as const, d.git.incomingCheck),
       incomingCheckInterval: num(g.incomingCheckInterval, d.git.incomingCheckInterval, L.incomingCheckInterval, true),
+      fetchTagsMode: oneOf(g.fetchTagsMode, ["auto", "sync", "always", "never"] as const, d.git.fetchTagsMode),
       protectedBranches: text(g.protectedBranches, d.git.protectedBranches),
       signOff: bool(g.signOff, d.git.signOff),
+      addCherryPickOrigin: bool(g.addCherryPickOrigin, d.git.addCherryPickOrigin),
+      emptyCherryPick: oneOf(g.emptyCherryPick, ["skip", "createEmpty"] as const, d.git.emptyCherryPick),
       warnLargeFiles: bool(g.warnLargeFiles, d.git.warnLargeFiles),
       largeFileMb: num(g.largeFileMb, d.git.largeFileMb, L.largeFileMb, true),
       warnBadFileNames: bool(g.warnBadFileNames, d.git.warnBadFileNames),
       showPushDialog: bool(g.showPushDialog, d.git.showPushDialog),
       pushDialogOnlyProtected: bool(g.pushDialogOnlyProtected, d.git.pushDialogOnlyProtected),
       combineStashAndShelf: bool(g.combineStashAndShelf, d.git.combineStashAndShelf),
+      stashDiffTarget: oneOf(g.stashDiffTarget, ["local", "parent"] as const, d.git.stashDiffTarget),
       stagingArea: bool(g.stagingArea, d.git.stagingArea),
       cliStatus: bool(g.cliStatus, d.git.cliStatus),
     },
     commit: {
       nonModal: bool(c.nonModal, d.commit.nonModal),
       includeChangesByDefault: bool(c.includeChangesByDefault, d.commit.includeChangesByDefault),
+      commitAllWhenNothingStaged: bool(c.commitAllWhenNothingStaged, d.commit.commitAllWhenNothingStaged),
       clearInitialMessage: bool(c.clearInitialMessage, d.commit.clearInitialMessage),
       analyzeCode: bool(c.analyzeCode, d.commit.analyzeCode),
+      postponeSlowChecks: bool(c.postponeSlowChecks, d.commit.postponeSlowChecks),
       checkTodo: bool(c.checkTodo, d.commit.checkTodo),
       reformat: bool(c.reformat, d.commit.reformat),
       optimizeImports: bool(c.optimizeImports, d.commit.optimizeImports),
       cleanup: bool(c.cleanup, d.commit.cleanup),
+      fixOnCommit: bool(c.fixOnCommit, d.commit.fixOnCommit),
       blankLineAfterSubject: bool(c.blankLineAfterSubject, d.commit.blankLineAfterSubject),
       limitSubject: bool(c.limitSubject, d.commit.limitSubject),
       subjectLimit: num(c.subjectLimit, d.commit.subjectLimit, L.messageLimit, true),
@@ -576,6 +637,7 @@ export function validateDebugger(raw: unknown): DebuggerSettingsValid {
     skipLibraryCode: bool(v.skipLibraryCode, d.skipLibraryCode),
     debugServerPage: bool(v.debugServerPage, d.debugServerPage),
     flutterHotReloadOnSave: bool(v.flutterHotReloadOnSave, d.flutterHotReloadOnSave),
+    hotSwapAfterCompile: oneOf(v.hotSwapAfterCompile, ["ask", "always", "never"] as const, d.hotSwapAfterCompile),
     python: {
       attachSubprocess: bool(py.attachSubprocess, d.python.attachSubprocess),
       gevent: bool(py.gevent, d.python.gevent),
@@ -627,15 +689,17 @@ export function validateTerminal(raw: unknown): TerminalSettingsValid {
     mouseReporting: bool(v.mouseReporting, d.mouseReporting),
     copyOnSelection: bool(v.copyOnSelection, d.copyOnSelection),
     pasteOnMiddleClick: bool(v.pasteOnMiddleClick, d.pasteOnMiddleClick),
+    rightClickPaste: bool(v.rightClickPaste, d.rightClickPaste),
     overrideIdeShortcuts: bool(v.overrideIdeShortcuts, d.overrideIdeShortcuts),
     shellIntegration: bool(v.shellIntegration, d.shellIntegration),
     highlightHyperlinks: bool(v.highlightHyperlinks, d.highlightHyperlinks),
     highlightSelection: bool(v.highlightSelection, d.highlightSelection),
+    runCommandsUsingIde: bool(v.runCommandsUsingIde, d.runCommandsUsingIde),
     optionAsMeta: bool(v.optionAsMeta, d.optionAsMeta),
     escapeToEditor: bool(v.escapeToEditor, d.escapeToEditor),
     cursorShape: oneOf(v.cursorShape, ["block", "underline", "bar"] as const, d.cursorShape),
     cursorBlink: bool(v.cursorBlink, d.cursorBlink),
-    maxFps: oneOf(v.maxFps, ["unlimited", "60", "30", "15", "10"] as const, d.maxFps),
+    maxFps: oneOf(v.maxFps, ["unlimited", "60", "30", "15", "10", "5"] as const, d.maxFps),
     useEditorFont: bool(v.useEditorFont, d.useEditorFont),
     fontFamily: nonEmpty(v.fontFamily, d.fontFamily),
     fontSize: num(v.fontSize, d.fontSize, WORKFLOW_LIMITS.terminalFontSize),
@@ -733,6 +797,13 @@ export function workflowSettings(): WorkflowSettings {
   return cached;
 }
 
+/** Settings › Console › Use soft wraps in console, written by the consoles' toolbar toggle. */
+export async function setConsoleSoftWrap(softWrap: boolean): Promise<void> {
+  useProject.setState({
+    settings: await call(commands.settingsSet("global", "console.softWrap", JSON.stringify(softWrap))),
+  });
+}
+
 /** React hook over one section, e.g. `useWorkflowSettings((s) => s.terminal)`. */
 export function useWorkflowSettings<T>(select: (s: WorkflowSettings) => T): T {
   return useProject((p) => {
@@ -742,6 +813,11 @@ export function useWorkflowSettings<T>(select: (s: WorkflowSettings) => T): T {
     }
     return select(cached);
   });
+}
+
+/** Main menu entries (submenu and action ids) left out while Settings › Git › Enable Git integration is off. */
+export function hiddenMenuEntries(settings: WorkflowSettings = workflowSettings()): string[] {
+  return settings.vcs.git.enabled ? [] : ["git", "vcs.cloneProject"];
 }
 
 /** Calls `listener` whenever a section changes (deep-compared by JSON), not initially. */

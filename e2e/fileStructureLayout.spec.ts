@@ -1,5 +1,68 @@
 import { expect, openFromTree, stubDesktop, test } from "./fixtures";
 
+test("the docked Structure tree starts under the header and keeps its commands available", async ({
+  workbench: page,
+}) => {
+  await openFromTree(page, "build.gradle.kts");
+  await stubDesktop(page);
+  await page.evaluate(async () => {
+    const range = { start: { line: 0, col: 0 }, end: { line: 1, col: 1 } };
+    const field = {
+      name: "orderCount",
+      kind: "field",
+      visibility: "private",
+      range,
+      selection_range: range,
+      children: [],
+    };
+    window.__ipc.handlers.doc_outline = () => [
+      { name: "OrderController", kind: "class", range, selection_range: range, children: [field] },
+    ];
+    window.__ipc.handlers.lsp_type_hierarchy = () => [];
+    const path = "/src/workbench/toolwindows/store.ts";
+    const { moveToolWindow, setToolWindowSize, showToolWindow } = await import(/* @vite-ignore */ path);
+    moveToolWindow("structure", "right");
+    setToolWindowSize("right", 240);
+    showToolWindow("structure", true);
+  });
+  const panel = page.getByRole("region", { name: "Structure", exact: true });
+  const header = panel.locator("header").first();
+  const tree = panel.getByRole("tree", { name: "Structure" });
+  const field = tree.getByRole("treeitem", { name: "orderCount" });
+  await expect(field).toBeVisible();
+  await expect
+    .poll(async () => {
+      const h = (await header.boundingBox())!;
+      const t = (await tree.boundingBox())!;
+      return t.y - h.y - h.height;
+    })
+    .toBeLessThan(2);
+
+  const viewOptions = header.getByRole("button", { name: "View Options", exact: true });
+  await viewOptions.click();
+  const viewMenu = page.getByRole("menu", { name: "View Options", exact: true });
+  await expect(viewMenu.getByRole("menuitemcheckbox", { name: "Sort Alphabetically" })).toBeVisible();
+  await expect(viewMenu.getByRole("menuitemcheckbox", { name: "Show Inherited" })).toBeVisible();
+  await viewMenu.getByRole("menuitemcheckbox", { name: "Show Fields", checked: true }).click();
+  await expect(field).toBeHidden();
+  await viewOptions.click();
+  await viewMenu.getByRole("menuitemcheckbox", { name: "Show Fields", checked: false }).click();
+  await expect(field).toBeVisible();
+
+  const more = header.getByRole("button", { name: "Options", exact: true });
+  const menu = page.getByRole("menu", { name: "Structure options" });
+  await more.click();
+  await menu.getByRole("menuitem", { name: "Collapse All", exact: true }).click();
+  await expect(field).toBeHidden();
+  await more.click();
+  await menu.getByRole("menuitem", { name: "Expand All", exact: true }).click();
+  await expect(field).toBeVisible();
+  await more.click();
+  await menu.getByRole("menuitemcheckbox", { name: "Autoscroll from Source", checked: false }).click();
+  await more.click();
+  await expect(menu.getByRole("menuitemcheckbox", { name: "Autoscroll from Source", checked: true })).toBeVisible();
+});
+
 test("File Structure keeps symbol filters readable at desktop and minimum window widths", async ({
   workbench: page,
 }) => {
@@ -95,4 +158,83 @@ test("File Structure keeps symbol filters readable at desktop and minimum window
   await expect(options).toBeFocused();
   await filter.press("Escape");
   await expect(filter).toHaveValue("");
+});
+
+test("File Structure prefers matches inside the caret symbol", async ({ workbench: page }) => {
+  await openFromTree(page, "build.gradle.kts");
+  await stubDesktop(page);
+  await page.evaluate(async () => {
+    const range = (start: number, end: number) => ({
+      start: { line: start, col: 0 },
+      end: { line: end, col: 1 },
+    });
+    const symbol = (name: string, kind: string, start: number, end: number, children: unknown[] = []) => ({
+      name,
+      kind,
+      range: range(start, end),
+      selection_range: range(start, end),
+      children,
+    });
+    window.__ipc.handlers.doc_outline = () => [
+      symbol("Container", "class", 0, 11, [
+        symbol("current", "method", 2, 7, [symbol("loadChild", "method", 3, 4), symbol("loadSibling", "method", 6, 7)]),
+      ]),
+      symbol("load", "function", 10, 11),
+    ];
+    window.__ipc.handlers.lsp_type_hierarchy = () => [];
+    const contributionsPath = "/src/workbench/contributions.ts";
+    const trackingPath = "/src/features/search/common/tracking.ts";
+    const actionsPath = "/src/platform/actions.ts";
+    const { maybeEditorService } = await import(/* @vite-ignore */ contributionsPath);
+    const path = maybeEditorService()?.activePath();
+    if (!path) throw new Error("No active editor path");
+    const { useTracking } = await import(/* @vite-ignore */ trackingPath);
+    useTracking.setState({ caret: { path, doc: 1, line: 2, col: 5, offset: 20 } });
+    const { executeAction } = await import(/* @vite-ignore */ actionsPath);
+    await executeAction("navigate.fileStructure");
+  });
+
+  const dialog = page.getByRole("dialog", { name: "File Structure" });
+  const tree = dialog.getByRole("tree", { name: "Symbols" });
+  await expect(tree.getByRole("treeitem", { name: "current", exact: true })).toBeVisible();
+  await dialog.getByRole("textbox", { name: "Filter symbols" }).fill("load");
+  await expect(tree.getByRole("treeitem", { name: "loadChild", selected: true })).toBeVisible();
+  await expect(tree.getByRole("treeitem", { name: "load", exact: true })).toHaveAttribute("aria-selected", "false");
+});
+
+test("F4 jumps to the filtered File Structure symbol", async ({ workbench: page }) => {
+  await openFromTree(page, "build.gradle.kts");
+  await stubDesktop(page);
+  await page.evaluate(async () => {
+    const range = { start: { line: 6, col: 4 }, end: { line: 6, col: 13 } };
+    window.__ipc.handlers.doc_outline = () => [
+      {
+        name: "separate",
+        kind: "method",
+        range,
+        selection_range: range,
+        children: [],
+      },
+    ];
+    window.__ipc.handlers.lsp_type_hierarchy = () => [];
+    const path = "/src/platform/actions.ts";
+    const { executeAction } = await import(/* @vite-ignore */ path);
+    await executeAction("navigate.fileStructure");
+  });
+
+  const dialog = page.getByRole("dialog", { name: "File Structure" });
+  const filter = dialog.getByRole("textbox", { name: "Filter symbols" });
+  await filter.fill("separate");
+  await expect(dialog.getByRole("treeitem", { name: "separate", selected: true })).toBeVisible();
+  await filter.press("F4");
+  await expect(dialog).toBeHidden();
+  await expect
+    .poll(async () =>
+      page.evaluate(async () => {
+        const path = "/src/features/search/common/tracking.ts";
+        const { useTracking } = await import(/* @vite-ignore */ path);
+        return useTracking.getState().caret;
+      }),
+    )
+    .toMatchObject({ line: 6, col: 4 });
 });

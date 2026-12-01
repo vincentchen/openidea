@@ -49,6 +49,74 @@ pub struct AgentCapabilities {
     pub context_usage: bool,
 }
 
+/// Why `AgentManager` is shutting down its live tasks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AgentShutdownReason {
+    WindowClose,
+    #[default]
+    Quit,
+    Restart,
+    BackendUpgrade,
+    BackendStop,
+}
+
+/// Why an in-flight turn stopped before completing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum InterruptionReason {
+    WindowClose,
+    Quit,
+    Restart,
+    BackendUpgrade,
+    BackendStop,
+    UnexpectedExit,
+    NetworkTimeout,
+}
+
+impl From<AgentShutdownReason> for InterruptionReason {
+    fn from(reason: AgentShutdownReason) -> Self {
+        match reason {
+            AgentShutdownReason::WindowClose => Self::WindowClose,
+            AgentShutdownReason::Quit => Self::Quit,
+            AgentShutdownReason::Restart => Self::Restart,
+            AgentShutdownReason::BackendUpgrade => Self::BackendUpgrade,
+            AgentShutdownReason::BackendStop => Self::BackendStop,
+        }
+    }
+}
+
+/// Recovery metadata recorded when an active turn was interrupted before finishing.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentInterrupted {
+    pub reason: InterruptionReason,
+    pub at_ms: f64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub was_waiting_for_input: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_resume_once: bool,
+}
+
+/// Summary returned when reconciling interrupted tasks for a connected project window.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRecoveryReport {
+    /// Unique identifier of this `AgentManager` process incarnation.
+    pub instance_id: String,
+    /// `true` on the first reconciliation of this `AgentManager` incarnation.
+    pub first_reconcile: bool,
+    /// Task IDs automatically resumed during this reconciliation.
+    pub auto_resumed: Vec<String>,
+    /// Task IDs remaining in `Interrupted` (`Ask to resume`).
+    pub interrupted: Vec<String>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub enum Isolation {
@@ -113,10 +181,24 @@ pub struct AgentTask {
     /// Per-session skill modes (`skill name` -> mode), on top of the settings' policies.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub skill_overrides: BTreeMap<String, AgentSkillMode>,
+    /// Per-session memory overrides (auto-memory mode and per-entry modes), boxed to keep `AgentEvent::Task` small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(optional)]
+    pub memory_overrides: Option<Box<AgentMemoryOverrides>>,
     /// Token counts of the last turn and context compressions, when the agent reports them.
     // Boxed so that `AgentEvent::Task` stays within clippy's `large_enum_variant` bound on Windows.
     #[serde(default)]
     pub stats: Box<AgentSessionStats>,
+    /// Set when the task's last active turn was interrupted (window close, restart, crash, or
+    /// expired network retry window) and has not been resumed or dismissed yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted: Option<Box<AgentInterrupted>>,
+    /// Persisted unseen reply / input / failure state across window closes and remote reattaches.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unread: bool,
+    /// Per-session recovery / network auto-retry window override in minutes (`0` = Off; `None` = inherit global).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_window_mins: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
@@ -159,6 +241,9 @@ pub struct AgentRetry {
     /// When the next attempt starts (ms since the epoch).
     pub retry_at_ms: f64,
     pub error: Option<String>,
+    /// Set when OpenIDEA holds an active turn in `Waiting for network` until `deadline_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<f64>,
 }
 
 /// Token pricing (Credits per 1M tokens) and context window capacity for one tier.
@@ -257,6 +342,14 @@ pub enum AgentCommandSource {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
+pub struct AgentCommandChoice {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
 pub struct AgentCommand {
     /// Without the leading `/`.
     pub name: String,
@@ -265,6 +358,9 @@ pub struct AgentCommand {
     pub hint: Option<String>,
     #[serde(default)]
     pub source: AgentCommandSource,
+    /// Fixed subcommand/argument choices advertised by the agent (e.g. `list`, `info` for `/skills`).
+    #[serde(default)]
+    pub choices: Vec<AgentCommandChoice>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
@@ -289,6 +385,9 @@ pub struct AgentContextUsage {
     pub model: String,
     pub is_auto_compact_enabled: Option<bool>,
     pub auto_compact_threshold: Option<u32>,
+    /// Tokens reserved for model response / output buffer, when the agent reports it.
+    #[serde(default)]
+    pub reserved_tokens: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
@@ -296,13 +395,16 @@ pub struct AgentContextCategory {
     pub name: String,
     pub tokens: u32,
     pub kind: Option<String>,
+    /// Visual section group (e.g. `"System"`, `"User Context"`).
+    #[serde(default)]
+    pub group: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentCost {
     pub amount: f64,
-    /// ISO 4217 code, e.g. `USD`.
+    /// ISO 4217 code (e.g. `USD`), or `"credits"` for AI-credit billing.
     pub currency: String,
 }
 
@@ -511,6 +613,9 @@ pub enum AgentEntry {
         /// Sent into a running turn rather than starting one.
         #[serde(default)]
         steered: bool,
+        /// Set when this turn was started automatically or via 1-click Resume to recover an interrupted turn.
+        #[serde(default)]
+        recovery: Option<InterruptionReason>,
     },
     Agent {
         text: String,
@@ -536,6 +641,9 @@ pub enum AgentEntry {
         kind: String,
         status: AgentToolStatus,
         locations: Vec<IpcPath>,
+        /// Images returned by the tool, kept separately from its truncated text.
+        #[serde(default)]
+        images: Vec<AgentImage>,
         /// Text the tool reported (command output…), truncated.
         output: Option<String>,
         diffs: Vec<AgentToolDiff>,
@@ -544,6 +652,9 @@ pub enum AgentEntry {
         started_ms: Option<f64>,
         #[serde(default)]
         ended_ms: Option<f64>,
+        /// The command an `execute` call runs, from its structured input; `None` when the agent gave none.
+        #[serde(default)]
+        command: Option<String>,
     },
     Plan {
         items: Vec<AgentPlanItem>,
@@ -609,6 +720,9 @@ pub struct AgentProvider {
     /// Executable and arguments actually launched, without flattening paths containing spaces.
     pub program: String,
     pub args: Vec<String>,
+    /// Settings-managed suffix of `args`; absent for launches that cannot be edited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additional_args: Option<Vec<String>>,
     pub default_program: Option<String>,
     pub default_args: Vec<String>,
     pub login_hint: Option<String>,
@@ -617,6 +731,9 @@ pub struct AgentProvider {
     pub command_read_only_reason: Option<AgentCommandReadOnlyReason>,
     /// Whether the command was found (on `PATH`).
     pub installed: bool,
+    /// Whether OpenIDEA can run this agent's sign-in flow directly in an embedded terminal.
+    #[serde(default)]
+    pub can_sign_in: bool,
     /// The built-in command can be owned by a global npm package.
     #[serde(default)]
     pub can_check_cli_update: bool,
@@ -639,6 +756,34 @@ pub enum AgentCommandReadOnlyReason {
     PackageRunner,
     Registry,
     CustomAgent,
+}
+
+/// An authenticated `github.com` account stored in GitHub CLI (`gh`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct GhAuthAccount {
+    pub login: String,
+    pub active: bool,
+}
+
+/// GitHub Copilot's default sign-in status alongside the accounts available through `gh`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CopilotAuthStatus {
+    pub authenticated: bool,
+    pub login: Option<String>,
+    pub auth_type: Option<String>,
+    pub status_message: Option<String>,
+    pub gh_installed: bool,
+    pub gh_accounts: Vec<GhAuthAccount>,
+}
+
+/// Output and completion of an interactive sign-in PTY started by the IDE.
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum AgentLoginEvent {
+    Output { data: String },
+    Exited { code: Option<i32> },
 }
 
 /// Where an agent comes from.
@@ -693,10 +838,18 @@ pub struct NewAgentTask {
     /// Per-session skill modes (`skill name` -> mode).
     #[serde(default)]
     pub skill_overrides: BTreeMap<String, AgentSkillMode>,
+    /// Per-session memory overrides (auto-memory mode and per-entry modes).
+    #[serde(default)]
+    #[specta(optional)]
+    pub memory_overrides: Option<AgentMemoryOverrides>,
     /// Creates the task without sending `prompt` (it only names the task): the composer's
     /// `!` command runs in it first.
     #[serde(default)]
     pub idle: bool,
+    /// A throwaway task (Generate Commit Message): it isn't saved, so it doesn't outlive a
+    /// restart, and the agent keeps no session history of its own for it.
+    #[serde(default)]
+    pub ephemeral: bool,
 }
 
 /// A file the task changed: against [`AgentTask::base_commit`], or against `HEAD` in the
@@ -766,7 +919,7 @@ pub struct AgentModelCatalog {
     pub error: Option<String>,
 }
 
-/// Streamed to the window that subscribed (`AgentManager::subscribe`).
+/// Streamed to the window that subscribed (`AgentManager::subscribe_as`).
 #[derive(Clone, Debug, Serialize, Type)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum AgentEvent {
@@ -798,6 +951,16 @@ pub enum AgentEvent {
         from: u32,
         text: String,
     },
+    /// Text was appended to the output of tool entry `index`: it read the first `from` UTF-16
+    /// units of its output when the previous event for it was sent. Any other change of the
+    /// tool (status, title, diffs…) arrives as an `Entry`.
+    ToolOutput {
+        task: String,
+        subagent: Option<String>,
+        index: u32,
+        from: u32,
+        text: String,
+    },
     /// An agent reported the usage limits of its account (shared by every task of `provider`).
     Limits {
         provider: String,
@@ -820,7 +983,7 @@ pub enum AgentEvent {
 pub use ide_core::settings::{AgentMcpServer, McpTransport};
 
 /// Where an MCP server configuration is stored (`settings.toml` vs `.openidea/settings.toml`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub enum McpScope {
     User,
@@ -887,7 +1050,223 @@ fn default_true() -> bool {
     true
 }
 
-pub use ide_core::settings::{AgentSkillMode, AgentSkillPolicy};
+pub use ide_core::settings::{
+    AgentMemoryEntryPolicy, AgentMemoryMode, AgentMemorySettings, AgentProviderMemoryPolicy, AgentSkillMode,
+    AgentSkillPolicy, AutoMemoryMode,
+};
+
+/// Kind of discovered agent memory entry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentMemoryKind {
+    /// Always-loaded instruction document (`AGENTS.md`, `CLAUDE.md`, `copilot-instructions.md`, `GEMINI.md`).
+    #[default]
+    Instruction,
+    /// Path-scoped or conditional rule (`.claude/rules/*.md`, `*.instructions.md`, `.cursor/rules/*.mdc`).
+    Rule,
+    /// Agent-authored cross-session memory note (`MEMORY.md`, Claude topic files, Codex summaries, Hermes `USER.md`).
+    AutoNote,
+}
+
+/// Which workspace, user, or CLI store a memory entry was discovered in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentMemorySource {
+    /// Portable workspace instructions: `AGENTS.md`, `AGENTS.override.md`.
+    #[default]
+    Workspace,
+    /// `CLAUDE.md`, `.claude/CLAUDE.md`, `CLAUDE.local.md`, `.claude/rules/**`.
+    ClaudeWorkspace,
+    /// `~/.claude/CLAUDE.md`, `~/.claude/rules/**`.
+    ClaudeUser,
+    /// `~/.claude/projects/<repo>/memory/**` (or custom `autoMemoryDirectory`).
+    ClaudeAuto,
+    /// `.github/copilot-instructions.md`, `.github/instructions/**/*.instructions.md`.
+    GithubWorkspace,
+    /// `~/.copilot/copilot-instructions.md`, `~/.copilot/instructions/**/*.instructions.md`.
+    CopilotUser,
+    /// `~/.codex/AGENTS.md`, `~/.codex/AGENTS.override.md`.
+    CodexUser,
+    /// `~/.codex/memories/**` / `~/.codex/memories_v2/**`.
+    CodexAuto,
+    /// `.cursor/rules/**/*.mdc`, `.cursorrules`.
+    CursorWorkspace,
+    /// `GEMINI.md`.
+    GeminiWorkspace,
+    /// `~/.gemini/GEMINI.md`.
+    GeminiUser,
+    /// `<hermes_profile>/memories/{MEMORY.md,USER.md}`.
+    HermesAuto,
+}
+
+impl AgentMemorySource {
+    /// True when the entry lives inside the current workspace and requires Workspace Trust.
+    pub fn is_workspace(self) -> bool {
+        matches!(
+            self,
+            Self::Workspace
+                | Self::ClaudeWorkspace
+                | Self::GithubWorkspace
+                | Self::CursorWorkspace
+                | Self::GeminiWorkspace
+        )
+    }
+
+    /// True when the entry is an agent's learned cross-session auto-memory store.
+    pub fn is_auto(self) -> bool {
+        matches!(self, Self::ClaudeAuto | Self::CodexAuto | Self::HermesAuto)
+    }
+}
+
+/// Which layer decided an [`AgentMemoryState::mode`] or [`AutoMemoryMode`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentMemoryOrigin {
+    #[default]
+    None,
+    Session,
+    Workspace,
+    User,
+    /// Locked `Off` because the workspace is untrusted.
+    Trust,
+}
+
+/// One discovered instruction file, rule file, or learned auto-memory note.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentMemoryEntry {
+    /// Stable identifier (`"<source>::<rel_key>"`).
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub kind: AgentMemoryKind,
+    pub source: AgentMemorySource,
+    /// Secondary sources whose symlink or `@AGENTS.md` import resolved to this same canonical file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_in: Vec<AgentMemorySource>,
+    /// Canonical file path on disk.
+    pub path: IpcPath,
+    /// Normalized path-scoping globs (`paths:` in Claude, `applyTo:` in Copilot, `globs:` in Cursor).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    /// Optional memory category (`user`, `feedback`, `project`, `reference`, `profile`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(optional)]
+    pub category: Option<String>,
+    /// Approximate prompt token cost (~4 chars/token).
+    pub approx_tokens: u32,
+    pub line_count: u32,
+    pub byte_len: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(optional)]
+    pub modified_ms: Option<f64>,
+    /// True when OpenIDEA allows deleting or promoting-and-removing this file (auto-memory notes).
+    pub writable: bool,
+    pub valid: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// A discovered memory entry paired with its resolved [`AgentMemoryMode`] and origin.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentMemoryState {
+    pub entry: AgentMemoryEntry,
+    pub mode: AgentMemoryMode,
+    /// Optional provider filter from `[agents.memory.entries.<id>]`; empty means all agents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<String>,
+    pub origin: AgentMemoryOrigin,
+}
+
+/// Live auto-memory status and capability summary for one agent family.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentAutoMemoryStatus {
+    pub provider: String,
+    pub label: String,
+    pub mode: AutoMemoryMode,
+    pub origin: AgentMemoryOrigin,
+    pub note_count: u32,
+    pub rollout_count: u32,
+    pub approx_tokens: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(optional)]
+    pub storage_path: Option<IpcPath>,
+    pub supports_auto_control: bool,
+    pub supports_file_exclusion: bool,
+    pub supports_reset: bool,
+}
+
+/// Full catalog returned to Settings › Agents › Memory and the Composer `MemoryPicker`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentMemoryCatalog {
+    pub entries: Vec<AgentMemoryState>,
+    pub providers: Vec<AgentAutoMemoryStatus>,
+    pub auto_memory: AutoMemoryMode,
+    pub auto_memory_origin: AgentMemoryOrigin,
+}
+
+/// Per-session memory overrides stored on an [`AgentTask`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgentMemoryOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(optional)]
+    pub auto_memory: Option<AutoMemoryMode>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub entries: BTreeMap<String, AgentMemoryMode>,
+}
+
+impl AgentMemoryOverrides {
+    pub fn is_empty(&self) -> bool {
+        self.auto_memory.is_none() && self.entries.is_empty()
+    }
+}
+
+/// Target format when creating a new memory or instruction file from Settings › Agents › Memory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentMemoryCreateTarget {
+    /// `<workspace>/AGENTS.md` (or `~/.codex/AGENTS.md` in User scope).
+    #[default]
+    AgentsMd,
+    /// `<workspace>/.claude/rules/<slug>.md` or `~/.claude/rules/<slug>.md`.
+    ClaudeRule,
+    /// `<workspace>/.github/instructions/<slug>.instructions.md` or `~/.copilot/instructions/<slug>.instructions.md`.
+    CopilotInstruction,
+    /// `<workspace>/.cursor/rules/<slug>.mdc`.
+    CursorRule,
+}
+
+/// Payload for creating a new instruction or rule file.
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateAgentMemoryInput {
+    pub scope: McpScope,
+    pub target: AgentMemoryCreateTarget,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    #[specta(optional)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    pub content: String,
+}
+
+/// Payload for promoting an auto-memory note into `AGENTS.md`.
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct PromoteAgentMemoryInput {
+    pub source_id: String,
+    #[serde(default)]
+    #[specta(optional)]
+    pub heading: Option<String>,
+    #[serde(default)]
+    pub remove_source: bool,
+}
 
 /// Which CLI's own folders a skill was discovered in (Settings › Agents › Skills groups by it).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -898,6 +1277,8 @@ pub enum AgentSkillSource {
     Workspace,
     /// The user's `~/.agents/skills` (what `npx skills add` fills).
     User,
+    /// Contributed by an enabled OpenIDEA plugin (`[[contributes.skills]]`).
+    Plugin,
     /// The project's `.claude/skills`.
     ClaudeWorkspace,
     /// `~/.claude/skills`.
@@ -920,7 +1301,7 @@ impl AgentSkillSource {
     /// Whether skills of this source are only read, never delivered by OpenIDEA: the CLI
     /// discovers them itself, so "off" holds only where the CLI supports a native disable.
     pub fn discovered(&self) -> bool {
-        !matches!(self, Self::Workspace | Self::User)
+        !matches!(self, Self::Workspace | Self::User | Self::Plugin)
     }
 }
 
@@ -931,9 +1312,27 @@ pub struct AgentSkill {
     /// The frontmatter `name`, else the folder's name.
     pub name: String,
     pub description: String,
+    /// Optional `argument-hint` from frontmatter, completed in the `/` menu.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
     /// Canonical folder holding `SKILL.md` (symlinks resolved, so duplicates collapse).
     pub path: IpcPath,
     pub source: AgentSkillSource,
+    /// Other skill roots whose symlinked entry resolved to this same canonical `path`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_in: Vec<AgentSkillSource>,
+    /// False when frontmatter sets `user-invocable: false` (omitted from `/` completion).
+    #[serde(default = "default_true")]
+    pub user_invocable: bool,
+    /// True when frontmatter sets `disable-model-invocation: true` (defaults to `slashOnly`).
+    #[serde(default)]
+    pub disable_model_invocation: bool,
+    /// True when frontmatter sets `context: fork` (passed through natively to supporting CLIs).
+    #[serde(default)]
+    pub context_fork: bool,
+    /// Optional `paths` / `globs` patterns from frontmatter (passed through natively to supporting CLIs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
     /// The `SKILL.md` passes validation (`name` matches its folder, `description` present).
     pub valid: bool,
     /// What validation found (`name` mismatch, missing or over-long description…).

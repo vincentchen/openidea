@@ -32,10 +32,12 @@ import {
   type TextEditorHandle,
 } from "@/editor/api";
 import { showContextMenu } from "@/ui";
-import { baseExtensions, compartments, contributionExtensions } from "../cm/setup";
+import { appearanceEffects, baseExtensions, compartments, contributionExtensions, prefsOf } from "../cm/setup";
+import { effectiveAppearance, localAppearanceField, setLocalAppearance, type LocalAppearanceKey } from "../cm/prefs";
+import { markdownImageFolds } from "../cm/folding";
 import { gutterMenuItems, inGutterMenuArea } from "../gutterMenu";
 import { offerMakeWritable } from "../fileAttributes";
-import type { DocModel } from "./document";
+import { restoresVcsText, type DocModel } from "./document";
 import type { WorkspaceHistoryTarget } from "./workspaceHistory";
 import { isNavigation } from "./navHistory";
 
@@ -56,6 +58,10 @@ export interface Reveal {
   /** Scroll so the target is centred (IDEA navigation) instead of minimally. */
   center?: boolean;
 }
+
+/** Reformat Code and Convert Indents rewrite the file's indents, which are then detected again. */
+const rewritesIndents = (tr: Transaction) =>
+  tr.docChanged && (tr.isUserEvent("format.reformat") || tr.isUserEvent("input.indent.convert"));
 
 /** Hidden views kept for showing again, least recently hidden first. */
 const KEPT_VIEWS = 8;
@@ -142,6 +148,10 @@ export class EditorSlot {
         }),
       ],
     });
+    if (model.ctx().language === "markdown" || model.ctx().language === "mdx") {
+      const effects = markdownImageFolds(this.stored);
+      if (effects.length) this.stored = this.stored.update({ effects }).state;
+    }
     this.contributionsVersion = model.manager.contributionsVersion;
     if (source?.view) this.scroll = source.view.scrollSnapshot();
     else if (source) this.scroll = source.scroll;
@@ -154,8 +164,37 @@ export class EditorSlot {
     return this.model.ctx();
   }
 
+  /** Effective state of one IDEA decoration switch on this editor, not its split siblings. */
+  appearanceOn(key: LocalAppearanceKey): boolean {
+    const settings = this.model.settings();
+    return effectiveAppearance(
+      prefsOf(settings),
+      settings?.showWhitespace,
+      this.currentState().field(localAppearanceField, false),
+    )[key];
+  }
+
+  /** Toggle one decoration on this editor and rebuild all appearance compartments together. */
+  toggleLocalAppearance(key: LocalAppearanceKey): void {
+    const previous = this.currentState().field(localAppearanceField, false);
+    const next = { ...(previous ?? {}), [key]: !this.appearanceOn(key) };
+    this.reconfigure([
+      setLocalAppearance.of(next),
+      ...appearanceEffects({
+        settings: this.model.settings(),
+        path: this.model.path,
+        info: this.model.info,
+        readOnly: this.model.getMeta().readOnly,
+        docLength: this.model.sync.localText.length,
+        appearanceOverride: next,
+        wrapOverride: this.model.softWrapOverride,
+        renderedDocsOverride: this.model.renderedDocsOverride,
+      }),
+    ]);
+  }
+
   /** The visible or kept view: the one holding the tab's state. */
-  private get live(): EditorView | null {
+  get live(): EditorView | null {
     return this.view ?? this.kept;
   }
 
@@ -306,9 +345,10 @@ export class EditorSlot {
   // --- transactions ---------------------------------------------------------
 
   private onTransactions(trs: readonly Transaction[], view: EditorView) {
-    view.update(trs);
+    if (view === this.kept) updateDetached(view, trs);
+    else view.update(trs);
     let selection = false;
-    let reformatted = false;
+    let reindented = false;
     let navigatedFrom: { line: number; col: number } | undefined;
     for (const tr of trs) {
       if (!navigatedFrom && tr.selection && isNavigation(tr)) {
@@ -317,7 +357,7 @@ export class EditorSlot {
         navigatedFrom = { line: line.number - 1, col: head - line.from };
       }
       if (tr.docChanged && !isExternalChange(tr) && !tr.annotation(transientChange)) {
-        this.model.onLocal(tr.changes, this);
+        this.model.onLocal(tr.changes, this, restoresVcsText(tr));
         if (
           tr.isUserEvent("input") ||
           tr.isUserEvent("delete") ||
@@ -327,10 +367,10 @@ export class EditorSlot {
         )
           this.host.onUserEdit(this, tr);
       }
-      if (tr.docChanged && tr.isUserEvent("format.reformat")) reformatted = true;
+      if (rewritesIndents(tr)) reindented = true;
       if (tr.selection || tr.docChanged) selection = true;
     }
-    if (reformatted) this.model.redetectIndent();
+    if (reindented) this.model.redetectIndent();
     if (selection) this.host.onSelection(this, navigatedFrom);
   }
 
@@ -342,8 +382,8 @@ export class EditorSlot {
     }
     const tr = "startState" in spec ? spec : this.stored.update(spec);
     this.stored = tr.state;
-    if (tr.docChanged) this.model.onLocal(tr.changes, this);
-    if (tr.docChanged && tr.isUserEvent("format.reformat")) this.model.redetectIndent();
+    if (tr.docChanged) this.model.onLocal(tr.changes, this, restoresVcsText(tr));
+    if (rewritesIndents(tr)) this.model.redetectIndent();
   }
 
   /** Applies changes that are already in the model (other slot / backend). */
@@ -433,6 +473,35 @@ export class EditorSlot {
     const head = s.selection.main.head;
     const line = s.doc.lineAt(head);
     return { line: line.number - 1, col: head - line.from, offset: head };
+  }
+}
+
+/** Lines a kept view may draw for changes before it is fitted to its (empty) visible range instead. */
+const DETACHED_LINES = 1000;
+
+/**
+ * Updates a kept view. Measured while detached, it is out of view, and CodeMirror then maps
+ * its viewport through changes instead of fitting it: a reload that replaces most of the text
+ * (a checkout) would draw every new line. When the mapped viewport would be that large, the
+ * update runs as if in view so CodeMirror fits the viewport; showing the view re-measures it.
+ */
+function updateDetached(view: EditorView, trs: readonly Transaction[]) {
+  // Private CodeMirror state, checked against @codemirror/view 6.43.14: no public API sets it.
+  // If an upgrade renames it, this falls back to a plain update (keptView.test.ts flags it).
+  const viewState = (view as unknown as { viewState?: { inView?: unknown } }).viewState;
+  const doc = trs[trs.length - 1]?.state.doc;
+  if (view.inView || !doc || typeof viewState?.inView !== "boolean") return view.update(trs);
+  // Compose first: CodeMirror maps the viewport through all changes of a batch at once.
+  const changes = trs.map((tr) => tr.changes).reduce((a, b) => a.compose(b));
+  const from = changes.mapPos(view.viewport.from, -1);
+  const to = changes.mapPos(view.viewport.to, 1);
+  if (doc.lineAt(to).number - doc.lineAt(from).number <= DETACHED_LINES) return view.update(trs);
+  const was = viewState.inView;
+  viewState.inView = true;
+  try {
+    view.update(trs);
+  } finally {
+    viewState.inView = was;
   }
 }
 

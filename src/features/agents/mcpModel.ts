@@ -1,6 +1,6 @@
 /**
  * Shared MCP server model, multi-level inheritance resolution (IDE -> Project -> Global -> Agent CLI),
- * and reactive cache for Settings › Agents › External MCP Servers and the Composer MCP picker.
+ * and reactive cache for Settings › Agents › MCP Connections and the Composer MCP picker.
  */
 import { useEffect } from "react";
 import { create } from "zustand";
@@ -12,11 +12,13 @@ import type {
   McpScope,
   McpServer,
   McpServerInput,
+  McpServerStatus,
 } from "@/bindings";
 import { call, commands, isTauri, onIdeEvent } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
 
 export const BUILTIN_MCP_NAME = "openidea";
+export const BUILTIN_MCP_ID = "builtin::openidea";
 export const IDE_MCP_SETTINGS_PAGE = "agents.mcpServer";
 
 export interface McpBackend {
@@ -29,6 +31,8 @@ export interface McpBackend {
   discoverSources?(): Promise<McpExternalSource[]>;
   importSelected?(scope: McpScope, selections: McpImportSelection[], overwrite: boolean): Promise<McpServer[]>;
   testServer?(id: string): Promise<McpProbeResult>;
+  listBuiltinTools?(): Promise<McpProbeResult>;
+  builtinStatus?(): Promise<McpServerStatus | null>;
 }
 
 export const defaultMcpBackend: McpBackend = {
@@ -45,6 +49,22 @@ export const defaultMcpBackend: McpBackend = {
       : Promise.resolve([]),
   importSelected: (scope, selections, overwrite) => call(commands.agentMcpImportSelected(scope, selections, overwrite)),
   testServer: (id) => call(commands.agentMcpTest(id)),
+  listBuiltinTools: () =>
+    typeof commands.mcpServerTools === "function"
+      ? call(commands.mcpServerTools())
+      : Promise.resolve({
+          ok: false,
+          serverName: "OpenIDEA",
+          serverVersion: null,
+          protocolVersion: null,
+          tools: [],
+          durationMs: 0,
+          error: "Unavailable",
+        }),
+  builtinStatus: () =>
+    typeof commands.mcpServerStatus === "function"
+      ? call(commands.mcpServerStatus()).catch(() => null)
+      : Promise.resolve(null),
 };
 
 export const normalizeProviderId = (id: string): string => (id.endsWith("-acp") ? id.slice(0, -4) : id);
@@ -239,13 +259,15 @@ export async function refreshMcpCatalog(): Promise<void> {
   }));
 }
 
-export function useMcpCatalogSync(): void {
+export function useMcpCatalogSync(eager: boolean): void {
   const root = useProject((s) => s.project?.root);
   useEffect(() => {
     if (!isTauri()) return;
-    void refreshMcpCatalog();
     const onFocus = () => void refreshMcpCatalog();
-    window.addEventListener("focus", onFocus);
+    if (eager) {
+      onFocus();
+      window.addEventListener("focus", onFocus);
+    }
     if (!listenerAttached && typeof onIdeEvent === "function") {
       listenerAttached = true;
       onIdeEvent("settingsChanged", (e) => {
@@ -255,5 +277,5 @@ export function useMcpCatalogSync(): void {
       });
     }
     return () => window.removeEventListener("focus", onFocus);
-  }, [root]);
+  }, [eager, root]);
 }

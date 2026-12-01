@@ -22,6 +22,7 @@ import { ColorSwatches, FormGroup, NumberInput, Row, SearchLabel, Select, Toggle
 import { useLabelMatch, useSearchQuery, useSetting } from "../components/context";
 import {
   IDLE_LIMITS,
+  PROJECT_COLOR_STRENGTH,
   type Antialiasing,
   type BackgroundImageAnchor,
   type BackgroundImageFill,
@@ -41,7 +42,7 @@ import { ACCENT_PRESETS, LIMITS, type ThemeId } from "../model/schema";
 import type { PageSpec } from "./spec";
 import { HTTP_PROXY_PAGE } from "./httpProxy";
 import styles from "./Behavior.module.css";
-import { LOCALES, SUPPORTED_LOCALES, tx, useT, useTx } from "@/platform/i18n";
+import { LOCALES, SUPPORTED_LOCALES, tx, txPart, useT, useTx } from "@/platform/i18n";
 import { BUILTIN_THEMES, useContributedIconThemes } from "@/platform/themes";
 import { currentThemeChoice, originDetail, previewTheme, themeSelectOptions, useThemeChoices } from "@/workbench/theme";
 import { themePreview } from "@/workbench/quickSwitch";
@@ -212,7 +213,13 @@ function AccentRow() {
   return (
     <Indented>
       <Row label="Accent color">
-        <ColorSwatches value={accent} presets={ACCENT_PRESETS} onChange={setAccent} aria-label="Accent color" />
+        <ColorSwatches
+          value={accent}
+          presets={ACCENT_PRESETS}
+          onChange={setAccent}
+          aria-label="Accent color"
+          useColorPicker
+        />
       </Row>
     </Indented>
   );
@@ -328,6 +335,47 @@ function MainMenuStyleRow() {
   );
 }
 
+function ProjectColorsOption() {
+  const [on, setOn] = useSetting<boolean>("appearance.projectColorsInToolbar");
+  const [strength, setStrength] = useSetting<number>("appearance.projectColorStrength");
+  const id = useId();
+  return (
+    <>
+      <Toggle
+        label="Use project colors in main toolbar"
+        hint="Distinguish projects with different colors in the main toolbar"
+        checked={on}
+        onChange={setOn}
+      />
+      <Indented>
+        <Row label="Project color strength" htmlFor={id} disabled={!on}>
+          <input
+            id={id}
+            type="range"
+            className={styles.strengthSlider}
+            min={PROJECT_COLOR_STRENGTH.min}
+            max={PROJECT_COLOR_STRENGTH.max}
+            step={1}
+            value={strength}
+            disabled={!on}
+            onChange={(e) => setStrength(Number(e.target.value))}
+          />
+          <NumberInput
+            value={strength}
+            min={PROJECT_COLOR_STRENGTH.min}
+            max={PROJECT_COLOR_STRENGTH.max}
+            integer
+            unit="%"
+            disabled={!on}
+            aria-label="Project color strength"
+            onChange={setStrength}
+          />
+        </Row>
+      </Indented>
+    </>
+  );
+}
+
 function UiOptionsGrid() {
   return (
     <Grid
@@ -335,11 +383,7 @@ function UiOptionsGrid() {
         <>
           <BoundToggle k="appearance.compactMode" label="Compact mode" hint="UI elements take up less screen space" />
           <BoundToggle k="appearance.fullPathInTitle" label="Always show full path in window header" />
-          <BoundToggle
-            k="appearance.projectColorsInToolbar"
-            label="Use project colors in main toolbar"
-            hint="Distinguish projects with different colors in the main toolbar"
-          />
+          <ProjectColorsOption />
         </>
       }
       right={
@@ -550,6 +594,11 @@ function ToolWindowsGrid() {
             k="appearance.rememberToolWindowSizes"
             label="Remember size for each tool window"
             hint="Off, the tool windows of one side share its size"
+          />
+          <BoundToggle
+            k="appearance.toggleToolWindowsOnShortcut"
+            label="Hide open tool windows on shortcut"
+            hint="Off, a shortcut focuses an unfocused tool window before hiding it"
           />
         </>
       }
@@ -875,14 +924,14 @@ function NotificationGroups() {
             value={value.display}
             options={DISPLAY_OPTIONS}
             onChange={(display) => update({ display })}
-            aria-label={tx`${title} popup type`}
+            aria-label={tx`${txPart(title)} popup type`}
           />
         </Row>
         <Checkbox
           checked={value.log}
           onChange={(log) => update({ log })}
           label={<SearchLabel text="Show in tool window" />}
-          aria-label={tx`Show ${title} in tool window`}
+          aria-label={tx`Show ${txPart(title)} in tool window`}
         />
       </section>
     </div>
@@ -958,6 +1007,12 @@ export const BEHAVIOR_PAGES: PageSpec[] = [
             label: "Adjust colors for red-green vision deficiency",
             hint: "For protanopia and deuteranopia.",
           },
+          {
+            kind: "toggle",
+            key: "appearance.reduceMotion",
+            label: "Reduce motion",
+            hint: "Turns off animations and transitions, such as spinners and popup fades. Always on when the system asks for reduced motion.",
+          },
         ],
       },
       {
@@ -978,6 +1033,7 @@ export const BEHAVIOR_PAGES: PageSpec[] = [
             keywords: [
               "Always show full path in window header",
               "Use project colors in main toolbar",
+              "Project color strength",
               "Drag-and-drop with Alt pressed only",
               "Display icons in menu items",
               "Use smaller indents in trees",
@@ -1016,6 +1072,7 @@ export const BEHAVIOR_PAGES: PageSpec[] = [
               "Show tool window names",
               "Widescreen tool window layout",
               "Remember size for each tool window",
+              "Hide open tool windows on shortcut",
               "stripes",
             ],
             component: ToolWindowsGrid,

@@ -1,3 +1,5 @@
+mod common;
+
 use ide_core::{CancellationToken, ChangeSet, Diagnostic, IdeEvent, Pos, Range, Severity, TextChange};
 use ide_host::mcp::{BackgroundProjects, FileProblems, FocusedEditor, Registry};
 use ide_host::{Host, HostConfig};
@@ -25,18 +27,12 @@ impl Harness {
         let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = events.clone();
         let host = Arc::new(Host::new(HostConfig {
-            config_dir: tmp.path().join("config"),
-            data_dir: tmp.path().join("data"),
-            local_data_dir: tmp.path().join("local"),
-            languages: Arc::new(ide_language::LanguageRegistry::load(None).unwrap()),
-            syntax: Arc::default(),
             sink_for: Box::new(move |_| {
                 let events = sink.clone();
                 Arc::new(move |e| events.lock().unwrap().push(e))
             }),
-            owner: |w| w,
-            runtime: tokio::runtime::Handle::current(),
-            project_environment: false,
+            local_data_dir: tmp.path().join("local"),
+            ..common::host_config(tmp.path())
         }));
         host.open_project("main", &root).unwrap();
         Self { host, root, tmp, events }
@@ -114,7 +110,16 @@ impl Harness {
         let discovery = ide_mcp::discovery_path(self.tmp.path());
         let registry = Arc::new(Registry::new(self.host.clone()));
         let runtime = tokio::runtime::Handle::current();
-        (ide_mcp::McpServer::start(registry, Some(discovery.clone()), &runtime).unwrap(), discovery)
+        (
+            ide_mcp::McpServer::start_with(
+                registry,
+                Some(discovery.clone()),
+                &runtime,
+                ide_mcp::ServerOptions::default(),
+            )
+            .unwrap(),
+            discovery,
+        )
     }
 }
 impl Drop for Harness {
@@ -265,10 +270,11 @@ async fn project_path_argument_routes_to_another_open_project() {
     std::fs::write(second.join("unique.txt"), "second project").unwrap();
     h.host.open_project("second", &second).unwrap();
     let discovery = ide_mcp::discovery_path(h.tmp.path());
-    let _server = ide_mcp::McpServer::start(
+    let _server = ide_mcp::McpServer::start_with(
         Arc::new(Registry::new(h.host.clone())),
         Some(discovery.clone()),
         &tokio::runtime::Handle::current(),
+        ide_mcp::ServerOptions::default(),
     )
     .unwrap();
     let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{
@@ -296,6 +302,10 @@ async fn trusted_attached_projects_are_writable_and_reach_the_window_they_are_at
     )
     .unwrap();
     h.host.trust.decide(&attached, true, false).unwrap();
+
+    // The workspace's roots: the project and the attached project it trusts.
+    let roots: serde_json::Value = serde_json::from_str(&h.call("get_workspace_roots", json!({})).await).unwrap();
+    assert_eq!(roots, json!({ "projectRoot": h.root, "roots": [h.root, attached] }));
 
     // Outside the project folder, by absolute path.
     let file = attached.join("new.txt");
@@ -722,6 +732,73 @@ async fn reformat_uses_the_formatter_chain_and_preserves_a_dirty_buffer() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn optimize_imports_is_a_write_tool_with_only_a_files_argument() {
+    let h = Harness::new();
+    h.trust().await;
+    let tools = Registry::new(h.host.clone()).tools(&h.root).unwrap();
+    let tool = tools.iter().find(|t| t.name == "optimize_imports").expect("optimize_imports is registered");
+    assert!(!tool.read_only && !tool.destructive);
+    assert_eq!(tool.input_schema["required"], json!(["files"]));
+    assert!(tool.input_schema["properties"].get("optimizeImports").is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn optimize_imports_removes_unused_imports_without_reformatting() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Harness::new();
+    h.trust().await;
+    let ruff = h.root.join("fake-ruff");
+    std::fs::write(
+        &ruff,
+        "#!/bin/sh\n[ \"$1 $2 $3 $4 $5\" = \"check --extend-select I --fixable I,F401\" ] || exit 2\nsed '/^import sys$/d'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&ruff, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let p = h.host.project("main").unwrap();
+    p.settings
+        .set(ide_workspace::SettingsScope::Project, "languages.ruff.path", json!(ruff.to_string_lossy()))
+        .unwrap();
+    let path = h.root.join("src/example.py");
+    std::fs::write(&path, "import os\nimport sys\n\nprint(os)\n").unwrap();
+    let diff = h.call("optimize_imports", json!({"files":["src/example.py"]})).await;
+    assert!(diff.contains("-import sys"), "{diff}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "import os\n\nprint(os)\n");
+}
+
+/// Answers `execute_run_configuration`'s window requests the way the Run tool window does:
+/// starts the configuration in a tab and says whether it started. Returns what it started.
+fn config_run_window(h: &Harness) -> Arc<std::sync::Mutex<Vec<ide_run::RunConfig>>> {
+    let started = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (host, events, out) = (h.host.clone(), h.events.clone(), started.clone());
+    tokio::spawn(async move {
+        let mut handled = std::collections::HashSet::new();
+        loop {
+            let request = events.lock().unwrap().iter().find_map(|e| match e {
+                IdeEvent::McpRequest { id, request: ide_core::event::McpUiRequest::RunConfiguration { config } }
+                    if !handled.contains(id) =>
+                {
+                    Some((*id, config.clone()))
+                }
+                _ => None,
+            });
+            let Some((id, config)) = request else {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                continue;
+            };
+            handled.insert(id);
+            let config: ide_run::RunConfig = serde_json::from_value(config).unwrap();
+            out.lock().unwrap().push(config.clone());
+            let result =
+                ide_host::ops::run::run_start(&host, "main", config, ide_host::ops::Channel::new(|_| {}), None).await;
+            let error = result.err().map(|e| e.message);
+            let _ = host.mcp_requests.answer("main", id, error.is_none(), error);
+        }
+    });
+    started
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn execute_reports_output_exit_code_and_requires_confirmation() {
     let h = Harness::new();
     h.trust().await;
@@ -755,6 +832,7 @@ async fn execute_reports_output_exit_code_and_requires_confirmation() {
     assert!(error.contains("denied by the user"));
     assert!(h.host.processes.list().is_empty());
     h.events.lock().unwrap().clear();
+    let tabs = config_run_window(&h);
     let run = h.json("execute_run_configuration", json!({"configurationName":"MCP test","timeout":10000}));
     let allow = async {
         let id = h.request().await;
@@ -763,6 +841,76 @@ async fn execute_reports_output_exit_code_and_requires_confirmation() {
     let (result, ()) = tokio::join!(run, allow);
     assert_eq!(result["exitCode"], 7);
     assert!(result["output"].as_str().unwrap().contains("captured-output"));
+    // It ran in a Run tool window tab, as the user's Run would.
+    let tabs = tabs.lock().unwrap();
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(tabs[0].name, "MCP test");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_without_a_window_runs_a_configuration_on_its_own() {
+    let h = Harness::new();
+    h.trust().await;
+    let config = ide_run::RunConfig {
+        id: "test".into(),
+        name: "MCP test".into(),
+        kind: "shell".into(),
+        command: if cfg!(windows) { "echo windowless& exit 3" } else { "echo windowless; exit 3" }.into(),
+        args: vec![],
+        cwd: None,
+        env: Default::default(),
+        detected: false,
+        is_test: false,
+        debug_adapter: None,
+        allow_parallel: false,
+        extras: Default::default(),
+    };
+    ide_run::save_user_configs(&h.root, &[config]).unwrap();
+    h.host
+        .global_settings
+        .set(ide_workspace::SettingsScope::Global, "mcpServer.runWithoutConfirmation", json!(true))
+        .unwrap();
+    let result = h.json("execute_run_configuration", json!({"configurationName":"MCP test","timeout":10000})).await;
+    assert_eq!(result["exitCode"], 3, "{result}");
+    assert!(result["output"].as_str().unwrap().contains("windowless"));
+    assert!(!h.events.lock().unwrap().iter().any(|e| matches!(e, IdeEvent::McpRequest { .. })), "nothing asked");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_configuration_left_running_is_stopped_by_its_run_id() {
+    let h = Harness::new();
+    h.trust().await;
+    let config = ide_run::RunConfig {
+        id: "server".into(),
+        name: "Server".into(),
+        kind: "shell".into(),
+        command: if cfg!(windows) { "ping -n 60 127.0.0.1" } else { "sleep 60" }.into(),
+        args: vec![],
+        cwd: None,
+        env: Default::default(),
+        detected: false,
+        is_test: false,
+        debug_adapter: None,
+        allow_parallel: false,
+        extras: Default::default(),
+    };
+    ide_run::save_user_configs(&h.root, &[config]).unwrap();
+    h.host.mcp_requests.set_ready("main", true);
+    let _tabs = config_run_window(&h);
+    let run = h.json("execute_run_configuration", json!({"configurationName":"Server","waitForExit":false}));
+    let allow = async {
+        let id = h.request().await;
+        h.host.mcp_requests.answer("main", id, true, None).unwrap();
+    };
+    let (result, ()) = tokio::join!(run, allow);
+    assert!(result.get("exitCode").is_none());
+    let id = result["runId"].as_u64().expect("a run left running carries its id");
+
+    let user_run = id + 1000;
+    assert!(h.error("stop_run", json!({"runId": user_run})).await.contains("started by execute_run_configuration"));
+    let stopped = h.json("stop_run", json!({"runId": id, "force": true, "timeout": 10000})).await;
+    assert_eq!(stopped["state"], "stopped", "{stopped}");
+    assert!(h.error("stop_run", json!({"runId": id})).await.contains("started by execute_run_configuration"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1562,7 +1710,7 @@ async fn a_run_started_without_confirmation_works_in_a_background_project_and_ho
         id: "serve".into(),
         name: "serve stock".into(),
         kind: "shell".into(),
-        command: "sleep 30".into(),
+        command: "cat".into(),
         args: vec![],
         cwd: None,
         env: Default::default(),
@@ -1588,11 +1736,177 @@ async fn a_run_started_without_confirmation_works_in_a_background_project_and_ho
         // The call still waits for the run: it holds the project first, the run second.
         let held = h.host.mcp_background.snapshot(&h.host, std::time::Instant::now()).remove(0);
         assert_eq!(held.kept_open_by, Some(ide_host::mcp::McpBackgroundHold::Request));
-        h.host.processes.stop(run.id).unwrap();
+        h.host.processes.close_stdin(run.id).unwrap();
     };
     let (result, ()) = tokio::join!(call, observe);
     let result: Value = serde_json::from_str(&result.unwrap()).unwrap();
-    assert!(result["exitCode"].is_number() || result["exitCode"].is_null(), "{result}");
+    assert_eq!(result["exitCode"], 0, "{result}");
     let loaded = h.host.mcp_background.snapshot(&h.host, std::time::Instant::now()).remove(0);
     assert_eq!(loaded.kept_open_by, None, "the call is over and the run has exited");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn debugger_tools_are_registered_with_their_expected_metadata() {
+    let h = Harness::new();
+    h.trust().await;
+    let tools = Registry::new(h.host.clone()).tools(&h.root).unwrap();
+    let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+    for name in [
+        "xdebug_get_debugger_status",
+        "xdebug_start_debugger_session",
+        "xdebug_control_session",
+        "xdebug_list_breakpoints",
+        "xdebug_set_breakpoint",
+        "xdebug_remove_breakpoint",
+        "xdebug_run_to_line",
+        "xdebug_get_threads",
+        "xdebug_get_stack",
+        "xdebug_get_frame_values",
+        "xdebug_get_value_by_path",
+        "xdebug_evaluate_expression",
+        "xdebug_set_variable",
+    ] {
+        assert!(names.contains(&name), "{name} is not registered");
+    }
+    let status = tools.iter().find(|t| t.name == "xdebug_get_debugger_status").unwrap();
+    assert!(status.read_only && !status.destructive);
+    let start = tools.iter().find(|t| t.name == "xdebug_start_debugger_session").unwrap();
+    assert!(!start.read_only && !start.destructive);
+    let control = tools.iter().find(|t| t.name == "xdebug_control_session").unwrap();
+    assert_eq!(control.input_schema["required"], json!(["action"]));
+    let set = tools.iter().find(|t| t.name == "xdebug_set_breakpoint").unwrap();
+    assert_eq!(set.input_schema["required"], json!([]));
+}
+
+/// Answers the debugger's breakpoint requests the way the editor does: it applies the edit to
+/// its current list and mirrors it to the backend.
+fn debugger_window(h: &Harness) {
+    use ide_core::event::McpUiRequest;
+    h.host.mcp_requests.set_ready("main", true);
+    let (host, events) = (h.host.clone(), h.events.clone());
+    tokio::spawn(async move {
+        let mut handled = std::collections::HashSet::new();
+        loop {
+            let request = events.lock().unwrap().iter().find_map(|e| match e {
+                IdeEvent::McpRequest { id, request }
+                    if !handled.contains(id)
+                        && matches!(
+                            request,
+                            McpUiRequest::SetBreakpoint { .. }
+                                | McpUiRequest::RemoveBreakpoints { .. }
+                                | McpUiRequest::FlushBreakpoints
+                        ) =>
+                {
+                    Some((*id, request.clone()))
+                }
+                _ => None,
+            });
+            let Some((id, request)) = request else {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                continue;
+            };
+            handled.insert(id);
+            let owner = host.owner_window("main").to_owned();
+            let (mut files, _, _) = host.debugger.breakpoints(&owner);
+            match request {
+                McpUiRequest::SetBreakpoint { path, breakpoint } => {
+                    let path = PathBuf::from(path);
+                    let line = breakpoint.line - 1;
+                    let bps = files.entry(path).or_default();
+                    bps.retain(|b| b.line != line);
+                    bps.push(ide_dap::Breakpoint {
+                        line,
+                        condition: breakpoint.condition,
+                        hit_condition: breakpoint.hit_condition,
+                        log_message: breakpoint.log_message,
+                        enabled: breakpoint.enabled,
+                    });
+                    bps.sort_by_key(|b| b.line);
+                }
+                McpUiRequest::RemoveBreakpoints { path, line } => match path {
+                    Some(path) => {
+                        if let Some(bps) = files.get_mut(&PathBuf::from(path)) {
+                            match line {
+                                Some(line) => bps.retain(|b| b.line != line - 1),
+                                None => bps.clear(),
+                            }
+                        }
+                    }
+                    None => files.clear(),
+                },
+                McpUiRequest::FlushBreakpoints => {}
+                _ => unreachable!(),
+            }
+            host.debugger.replace_breakpoints(&owner, files).await.unwrap();
+            let _ = host.mcp_requests.answer("main", id, true, None);
+        }
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn debugger_status_and_session_calls_without_a_session() {
+    let h = Harness::new();
+    h.trust().await;
+    assert_eq!(h.json("xdebug_get_debugger_status", json!({})).await, json!({"sessions": [], "activeSessionId": null}));
+    let err = h.error("xdebug_control_session", json!({"action": "RESUME"})).await;
+    assert!(err.contains("no active debug session"), "{err}");
+    let err = h.error("xdebug_start_debugger_session", json!({})).await;
+    assert!(err.contains("Pass either configurationName or filePath + line"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn debugger_breakpoints_can_be_set_listed_and_removed() {
+    let h = Harness::new();
+    h.trust().await;
+    debugger_window(&h);
+    std::fs::write(h.root.join("src/main.py"), "first\nsecond\nthird\n").unwrap();
+    let set =
+        h.json("xdebug_set_breakpoint", json!({"filePath": "src/main.py", "line": 2, "condition": "x > 1"})).await;
+    assert_eq!(set["id"], "line:src/main.py:2");
+    assert_eq!(set["line"], 2);
+    assert_eq!(set["lineText"], "second");
+    assert_eq!(set["verified"], false);
+    let listed = h.json("xdebug_list_breakpoints", json!({"filePath": "src/main.py"})).await;
+    let breakpoints = listed["breakpoints"].as_array().unwrap();
+    assert_eq!(breakpoints.len(), 1);
+    assert_eq!(breakpoints[0]["condition"], "x > 1");
+    assert_eq!(breakpoints[0]["enabled"], true);
+    // Updating one field leaves the others alone.
+    h.json("xdebug_set_breakpoint", json!({"breakpointId": "line:src/main.py:2", "enabled": false})).await;
+    let listed = h.json("xdebug_list_breakpoints", json!({"filePath": "src/main.py"})).await;
+    let breakpoints = listed["breakpoints"].as_array().unwrap();
+    assert_eq!(breakpoints[0]["condition"], "x > 1");
+    assert_eq!(breakpoints[0]["enabled"], false);
+    let removed = h.json("xdebug_remove_breakpoint", json!({"breakpointId": "line:src/main.py:2"})).await;
+    assert_eq!(removed["removed"], true);
+    assert_eq!(removed["count"], 1);
+    let listed = h.json("xdebug_list_breakpoints", json!({})).await;
+    assert_eq!(listed["breakpoints"].as_array().unwrap().len(), 0);
+    // Removing a missing breakpoint is idempotent.
+    let removed = h.json("xdebug_remove_breakpoint", json!({"breakpointId": "line:src/main.py:2"})).await;
+    assert_eq!(removed["removed"], false);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn debugger_breakpoints_update_by_id_and_clear_by_file() {
+    let h = Harness::new();
+    h.trust().await;
+    debugger_window(&h);
+    std::fs::write(h.root.join("src/main.py"), "first\nsecond\nthird\n").unwrap();
+    h.json("xdebug_set_breakpoint", json!({"filePath": "src/main.py", "line": 1})).await;
+    h.json("xdebug_set_breakpoint", json!({"filePath": "src/main.py", "line": 3})).await;
+    let updated = h
+        .json(
+            "xdebug_set_breakpoint",
+            json!({"breakpointId": "line:src/main.py:3", "enabled": false, "condition": null}),
+        )
+        .await;
+    assert_eq!(updated["line"], 3);
+    let listed = h.json("xdebug_list_breakpoints", json!({"filePath": "src/main.py"})).await;
+    let breakpoints = listed["breakpoints"].as_array().unwrap();
+    assert_eq!(breakpoints.len(), 2);
+    assert_eq!(breakpoints[1]["enabled"], false);
+    assert_eq!(breakpoints[1]["condition"], Value::Null);
+    let removed = h.json("xdebug_remove_breakpoint", json!({"owner": "agent"})).await;
+    assert_eq!(removed["count"], 2);
 }

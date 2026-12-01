@@ -1,7 +1,26 @@
-/** Branches popup model: grouping, ordering and filtering (pure). */
+/** Branch protection and the Branches popup model. */
 import type { Branch } from "@/bindings";
 import { tx } from "@/platform/i18n";
+import { workflowSettings } from "@/platform/workflowSettings";
 import { wordMatch } from "@/ui/match";
+
+export function isProtectedBranch(branch: string, patterns = workflowSettings().vcs.git.protectedBranches): boolean {
+  return patterns
+    .split(/[;,\s]+/)
+    .filter(Boolean)
+    .some((p) =>
+      new RegExp(
+        `^${p
+          .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+          .replace(/\*/g, ".*")
+          .replace(/\?/g, ".")}$`,
+      ).test(branch),
+    );
+}
+
+export function isProtectedRemoteBranch(branch: Pick<Branch, "name" | "remote">): boolean {
+  return branch.remote && isProtectedBranch(branch.name.slice(branch.name.indexOf("/") + 1));
+}
 
 export interface PopupAction {
   id: string;
@@ -380,6 +399,11 @@ export function isFavoriteBranch(b: Pick<Branch, "name" | "remote">, stored: rea
   return DEFAULT_FAVORITES.includes(b.remote ? shortRemoteName(b.name) : b.name);
 }
 
+/** Names of `branches` that are a favorite in any of the repositories with the favorites `lists`, like IDEA's branches pane. */
+export function favoritesInAny(branches: readonly Branch[], lists: readonly (readonly string[] | null)[]): string[] {
+  return branches.filter((b) => lists.some((list) => isFavoriteBranch(b, list))).map((b) => b.name);
+}
+
 export interface BranchTreeNode {
   key: string;
   label: string;
@@ -391,6 +415,7 @@ export interface BranchTreeNode {
   favorite?: boolean;
   /** Merged tree: the repositories that have this branch or tag. */
   repos?: string[];
+  branchesByRoot?: ReadonlyMap<string, Branch>;
   children?: BranchTreeNode[];
 }
 
@@ -488,7 +513,7 @@ export function buildBranchTree(
 /** Local / remote / tag groups contain a subtree for each registered repository. */
 export function buildRepositoryBranchTree(
   repositories: readonly { root: string; name: string; branches: Branch[]; tags: string[] }[],
-  favorites: readonly string[] | null,
+  favoritesOf: (root: string) => readonly string[] | null,
 ): BranchTreeNode[] {
   const scope = (nodes: BranchTreeNode[], repo: string): BranchTreeNode[] =>
     nodes.map((n) => ({
@@ -497,7 +522,7 @@ export function buildRepositoryBranchTree(
       key: `${repo}:${n.key}`,
       children: n.children && scope(n.children, repo),
     }));
-  const trees = repositories.map((r) => ({ ...r, nodes: buildBranchTree(r.branches, favorites, r.tags) }));
+  const trees = repositories.map((r) => ({ ...r, nodes: buildBranchTree(r.branches, favoritesOf(r.root), r.tags) }));
   const groups = [
     { key: "g:local", label: "Local" },
     { key: "g:remote", label: "Remote" },
@@ -532,38 +557,51 @@ export function buildMergedBranchTree(
   favorites: readonly string[] | null,
   current: string | null,
 ): BranchTreeNode[] {
-  const merged = new Map<string, { branch: Branch; roots: string[]; current: boolean }>();
+  const merged = new Map<string, { branch: Branch; byRoot: Map<string, Branch>; current: boolean }>();
   const tagRoots = new Map<string, string[]>();
   for (const r of repositories) {
     for (const b of r.branches) {
       const key = `${b.remote}:${b.name}`;
       const entry = merged.get(key);
-      if (!entry) merged.set(key, { branch: b, roots: [r.root], current: b.current });
+      if (!entry) merged.set(key, { branch: b, byRoot: new Map([[r.root, b]]), current: b.current });
       else {
-        entry.roots.push(r.root);
+        entry.byRoot.set(r.root, b);
         entry.current ||= b.current;
         if (r.root === current) entry.branch = b;
       }
     }
     for (const t of r.tags) tagRoots.set(t, [...(tagRoots.get(t) ?? []), r.root]);
   }
-  const branchRoots = new Map<string, string[]>();
-  const branches = [...merged.entries()].map(([key, m]) => {
-    branchRoots.set(key, m.roots);
-    return { ...m.branch, current: m.current };
-  });
+  const branches = [...merged.values()].map((m) => ({ ...m.branch, current: m.current }));
   const withRepos = (nodes: BranchTreeNode[]): BranchTreeNode[] =>
-    nodes.map((n) => ({
-      ...n,
-      repos:
-        n.kind === "branch"
-          ? branchRoots.get(`${n.branch!.remote}:${n.ref}`)
-          : n.kind === "tag"
-            ? tagRoots.get(n.ref!)
-            : undefined,
-      children: n.children && withRepos(n.children),
-    }));
+    nodes.map((n) => {
+      const byRoot = n.branch && merged.get(`${n.branch.remote}:${n.branch.name}`)?.byRoot;
+      return {
+        ...n,
+        repos: byRoot ? [...byRoot.keys()] : n.kind === "tag" ? tagRoots.get(n.ref!) : undefined,
+        branchesByRoot: byRoot,
+        children: n.children && withRepos(n.children),
+      };
+    });
   return withRepos(buildBranchTree(branches, favorites, [...tagRoots.keys()]));
+}
+
+/**
+ * Tooltip of a merged-tree ref in several repositories: one line per repository, sorted by
+ * name; a local branch also shows the branch it tracks there.
+ */
+export function mergedRefTooltip(n: BranchTreeNode, nameOf: (root: string) => string): string | undefined {
+  if (!n.repos || n.repos.length < 2) return undefined;
+  const local = n.branch && !n.branch.remote;
+  return n.repos
+    .map((root) => {
+      const name = nameOf(root);
+      if (!local) return name;
+      const upstream = n.branchesByRoot?.get(root)?.upstream;
+      return `${name}: ${n.ref} ${upstream ? `→ ${upstream}` : tx("(no tracking branch)")}`;
+    })
+    .sort((a, b) => a.localeCompare(b))
+    .join("\n");
 }
 
 /** Keys of the nodes on the way to branch `name` (to reveal it). */

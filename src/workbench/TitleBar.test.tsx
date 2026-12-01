@@ -21,11 +21,12 @@ afterEach(() => {
 });
 
 describe("title bar gear menu", () => {
-  it("lists Run Anything, Settings, Plugins, quick switches, toolbar customization and Check for Updates", () => {
+  it("lists Run Anything, Project Structure, Settings, Plugins, quick switches, toolbar customization and Check for Updates", () => {
     const items = gearMenuItems("dark", "intellij-macos", ["Mine"]);
     expect(items.map((i) => ("action" in i ? i.action : "label" in i ? i.label : i.kind))).toEqual([
       "runAnything.show",
       "separator",
+      "file.projectStructure",
       "file.settings",
       "plugins.settings",
       "separator",
@@ -38,13 +39,17 @@ describe("title bar gear menu", () => {
       "app.checkForUpdates",
     ]);
     type Sub = { submenu: Array<{ label?: string; checked?: boolean; action?: string }> };
-    const theme = (items[5] as Sub).submenu;
+    const theme = (items[6] as Sub).submenu;
     expect(theme.filter((i) => i.checked).map((i) => i.label)).toEqual(["Islands Dark"]);
-    const keymap = (items[6] as Sub).submenu;
+    const keymap = (items[7] as Sub).submenu;
     expect(keymap.map((i) => i.label)).toContain("Mine");
     expect(keymap.filter((i) => i.checked).map((i) => i.label)).toEqual(["macOS"]);
     // View Mode only switches the existing modes.
-    expect((items[7] as Sub).submenu.map((i) => i.action)).toEqual(["editor.toggleZen", "window.toggleFullScreen"]);
+    expect((items[8] as Sub).submenu.map((i) => i.action)).toEqual([
+      "editor.toggleZen",
+      "view.toggleZenMode",
+      "window.toggleFullScreen",
+    ]);
   });
 
   it("lists every widget with a checkbox in Customize Main Toolbar", () => {
@@ -86,6 +91,19 @@ describe("title bar gear menu", () => {
     fireEvent.click(screen.getByText("Theme"));
     fireEvent.click(await screen.findByText("High Contrast"));
     expect(useThemeOverride.getState().theme).toBe("dark-hc");
+  });
+});
+
+describe("project widget while a project opens", () => {
+  it("names the opening project before it is open", () => {
+    const saved = useProject.getState();
+    useProject.setState({ project: null, openingPath: "/work/new-project" });
+    try {
+      render(<TitleBar />);
+      expect(screen.getByRole("button", { name: "new-project" })).toBeInTheDocument();
+    } finally {
+      useProject.setState(saved);
+    }
   });
 });
 

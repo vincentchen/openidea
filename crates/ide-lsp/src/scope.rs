@@ -116,7 +116,8 @@ impl LspManager {
     /// Runs `query` on `t`; then again with the project files that mention the
     /// symbol at `pos` outside `covered(first)` and the server's analysis scope opened.
     /// A first answer that is empty while the server indexes is retried once
-    /// indexing ends.
+    /// indexing ends. `first_found` gets the first answer before the other files are searched.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn widened<R, F, Fut>(
         &self,
         snap: &DocSnap,
@@ -125,6 +126,7 @@ impl LspManager {
         cancel: &CancellationToken,
         query: F,
         covered: impl Fn(&R) -> Vec<PathBuf>,
+        first_found: impl Fn(&R),
     ) -> IdeResult<Widened<R>>
     where
         F: Fn() -> Fut,
@@ -156,6 +158,9 @@ impl LspManager {
         if candidates.limit_hit {
             incomplete = incomplete.or(Some(ReferencesIncomplete::TooManyFiles));
         }
+        // Opening the other candidate files and asking again takes the server a while: what it
+        // found in its own scope can be shown meanwhile.
+        first_found(&first);
         let known: HashSet<PathBuf> = covered(&first).into_iter().chain([snap.path.clone()]).collect();
         let files: Vec<PathBuf> = candidates.files.into_iter().filter(|f| !known.contains(f)).collect();
         let mut files = self.files_beyond_scope(t, files, cancel).await;
@@ -464,6 +469,22 @@ impl LspManager {
     }
 }
 
+/// A separate URI in the source directory, with the language's existing extension.
+pub(crate) fn snapshot_path(path: &Path, purpose: &str) -> IdeResult<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let name = path.file_name().ok_or_else(|| IdeError::invalid("a text snapshot requires a file path"))?;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut unique = std::ffi::OsString::from(format!(".openidea-{purpose}-{}-{serial}-", std::process::id()));
+        unique.push(name);
+        let candidate = path.with_file_name(unique);
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+}
+
 /// Files opened by [`LspManager::open_transient`]; closed on drop.
 pub(crate) struct TransientFiles<'a> {
     mgr: &'a LspManager,
@@ -477,9 +498,30 @@ pub(crate) struct TransientFiles<'a> {
 impl TransientFiles<'_> {
     /// Opens one file outside a references search (a file operation needs a loaded project).
     pub(crate) fn hold(&mut self, path: &Path, language: &LanguageId, text: &str) {
+        self.hold_file(path, language, text, false);
+    }
+
+    pub(crate) fn hold_for_diagnostics(
+        &mut self,
+        path: &Path,
+        language: &LanguageId,
+        text: &str,
+    ) -> tokio::sync::watch::Receiver<Vec<lsp::Diagnostic>> {
+        self.hold_file(path, language, text, true).expect("diagnostics subscription")
+    }
+
+    fn hold_file(
+        &mut self,
+        path: &Path,
+        language: &LanguageId,
+        text: &str,
+        diagnostics: bool,
+    ) -> Option<tokio::sync::watch::Receiver<Vec<lsp::Diagnostic>>> {
         let _docs = self.mgr.docs.lock();
         let uri = crate::uri::path_to_uri(path);
-        if self.server.hold_transient(path, self.run.generation) {
+        let open = self.server.hold_transient(path, self.run.generation);
+        let receiver = diagnostics.then(|| self.server.watch_transient_diagnostics(path));
+        if open {
             let params =
                 json!({ "textDocument": { "uri": uri, "languageId": language.as_str(), "version": 0, "text": text } });
             if let Err(e) = self.run.peer.notify("textDocument/didOpen", params) {
@@ -487,6 +529,7 @@ impl TransientFiles<'_> {
             }
         }
         self.files.push((path.to_owned(), uri));
+        receiver
     }
 }
 

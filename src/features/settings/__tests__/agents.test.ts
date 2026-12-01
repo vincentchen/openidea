@@ -8,7 +8,6 @@ describe("agent chat settings", () => {
       showWorkTime: true,
       showUsageLimits: true,
       showCost: false,
-      foldTurns: true,
       smoothText: true,
       fitWindowWidth: false,
       thinking: "auto",
@@ -17,9 +16,25 @@ describe("agent chat settings", () => {
       sendWith: "enter",
       whileRunning: "queue",
       newTaskApprovals: "bypass",
+      networkRetryWindow: "1h",
+      resumeInterrupted: "ask",
+      confirmTerminateOnClose: true,
+      chatUseUiFont: true,
+      chatFontFamily: "Inter",
+      chatFontFallback: "",
+      chatFontSize: 13,
+      codeUseDefaultFont: true,
+      codeFontFamily: "JetBrains Mono",
+      codeFontFallback: "",
+      codeFontSize: 13,
       defaults: {},
       mcpServers: {},
       skills: {},
+      memory: {
+        autoMemory: "inherit",
+        providers: {},
+        entries: {},
+      },
     });
     const stored = validateSettings({
       agents: { showUsageLimits: false, showCost: true, showWorkTime: "no", fitWindowWidth: true },
@@ -32,6 +47,11 @@ describe("agent chat settings", () => {
       fitWindowWidth: true,
     });
     expect(validateSettings({ agents: { fitWindowWidth: "yes" } }).agents.fitWindowWidth).toBe(false);
+    const fonts = validateSettings({
+      agents: { chatUseUiFont: false, chatFontFamily: "Maple Mono NF CN", chatFontSize: 16, codeFontSize: 999 },
+    }).agents;
+    expect(fonts).toMatchObject({ chatUseUiFont: false, chatFontFamily: "Maple Mono NF CN", chatFontSize: 16 });
+    expect(fonts.codeFontSize).toBe(72);
   });
 
   it("keeps valid chat choices and per-agent defaults", () => {
@@ -41,6 +61,9 @@ describe("agent chat settings", () => {
         toolCalls: "nope",
         sendWith: "modEnter",
         newTaskApprovals: "ask",
+        networkRetryWindow: "4h",
+        resumeInterrupted: "window",
+        confirmTerminateOnClose: false,
         defaults: { claude: { model: "opus", effort: 3 }, codex: "x" },
       },
     }).agents;
@@ -49,8 +72,13 @@ describe("agent chat settings", () => {
       toolCalls: "grouped",
       sendWith: "modEnter",
       newTaskApprovals: "ask",
+      networkRetryWindow: "4h",
+      resumeInterrupted: "window",
+      confirmTerminateOnClose: false,
       defaults: { claude: { model: "opus" }, codex: {} },
     });
     expect(validateSettings({ agents: { newTaskApprovals: "never" } }).agents.newTaskApprovals).toBe("bypass");
+    expect(validateSettings({ agents: { networkRetryWindow: "99h" } }).agents.networkRetryWindow).toBe("1h");
+    expect(validateSettings({ agents: { resumeInterrupted: "always" } }).agents.resumeInterrupted).toBe("ask");
   });
 });

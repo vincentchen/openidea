@@ -234,6 +234,34 @@ test("manages multi-level MCP servers in Settings and per-session overrides via 
       handlers.agent_mcp_list = () => servers;
       handlers.agent_mcp_discover_sources = () => discoveredSources;
       handlers.agent_mcp_test = () => probeResult;
+      handlers.mcp_server_tools = () => ({
+        ok: true,
+        serverName: "OpenIDEA",
+        serverVersion: "0.1.55",
+        protocolVersion: "2025-06-18",
+        durationMs: 1,
+        error: null,
+        tools: [
+          { name: "check_files", description: "Checks files with the language servers and returns their problems" },
+          { name: "search_text", description: "Searches for a text substring within project files" },
+        ],
+      });
+      handlers.mcp_server_status = () => ({
+        running: true,
+        error: null,
+        address: "127.0.0.1",
+        port: 26371,
+        portUnavailable: null,
+        project: "/dev/acme-api",
+        url: "http://127.0.0.1:26371/mcp?project=%2Fdev%2Facme-api",
+        token: "test-token",
+        stdioCommand: [
+          "/Applications/OpenIDEA.app/Contents/MacOS/openidea",
+          "--mcp-stdio",
+          "--project",
+          "/dev/acme-api",
+        ],
+      });
       handlers.agent_mcp_set_enabled = ({ id, enabled }) => {
         servers = servers.map((s) => (s.id === id ? { ...s, enabled: Boolean(enabled) } : s));
         return servers;
@@ -308,11 +336,21 @@ test("manages multi-level MCP servers in Settings and per-session overrides via 
   await sessionPopup.getByRole("button", { name: "Reset" }).click();
   await expect(sessionPopup.getByRole("button", { name: "Reset" })).toHaveCount(0);
 
-  // 2. Jump directly from the session MCP popover's gear button to Settings › External MCP Servers.
-  await sessionPopup.getByRole("button", { name: "External MCP Servers…" }).click();
+  // 2. Jump directly from the session MCP popover's gear button to Settings › Agents › MCP Connections.
+  await sessionPopup.getByRole("button", { name: "MCP Connections…", exact: true }).click();
   const settingsDialog = page.getByRole("dialog", { name: "Settings", exact: true });
   await expect(settingsDialog).toBeVisible();
-  await expect(settingsDialog.getByRole("heading", { name: "External MCP Servers" })).toBeVisible();
+  await expect(settingsDialog.getByRole("treeitem", { name: "MCP Connections", exact: true })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+
+  // Expand the built-in `openidea` MCP card and verify its tools are shown coherently.
+  await expect(settingsDialog.getByText("2 MCP tools")).toBeVisible();
+  await settingsDialog.getByRole("button", { name: "Test openidea" }).click();
+  await expect(settingsDialog.getByText("Tools (2)")).toBeVisible();
+  await expect(settingsDialog.getByText("check_files")).toBeVisible();
+  await expect(settingsDialog.getByText("Running on port 26371")).toBeVisible();
 
   // Probe `github-mcp-server` and inspect discovered tools inside the expandable card.
   await settingsDialog.getByRole("button", { name: "Test github-mcp-server" }).click();
@@ -320,11 +358,9 @@ test("manages multi-level MCP servers in Settings and per-session overrides via 
   await expect(settingsDialog.getByText("pull_request_read")).toBeVisible();
 
   if (screenshotDir) {
-    await settingsDialog
-      .getByRole("heading", { name: "External MCP Servers" })
-      .evaluate((el) => el.scrollIntoView({ block: "start" }));
     await settingsDialog.screenshot({ path: `${screenshotDir}/mcp-hub-levels.png` });
-    await settingsDialog.getByRole("button", { name: "Add from JSON" }).click();
+    await settingsDialog.getByRole("button", { name: "More Actions" }).click();
+    await page.getByRole("menuitem", { name: "Add from JSON…" }).click();
     const addDialog = page.getByRole("dialog", { name: "Add MCP Server" });
     await expect(addDialog).toBeVisible();
     await addDialog.screenshot({ path: `${screenshotDir}/mcp-hub-add-json.png` });

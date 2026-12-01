@@ -7,7 +7,14 @@ import clsx from "clsx";
 import { actionToggled, executeAction, executeActionFrom, getAction } from "@/platform/actions";
 import { onIdeEvent, type ProjectFileSet } from "@/platform/ipc";
 import { tx as translate, useTx } from "@/platform/i18n";
-import { formatBinding, hasPrimaryModifier, hostBinding, registerKeyClaim, shortcutLabel } from "@/platform/keymap";
+import {
+  formatBinding,
+  hasPrimaryModifier,
+  hostBinding,
+  isMacHost,
+  registerKeyClaim,
+  shortcutLabel,
+} from "@/platform/keymap";
 import {
   Checkbox,
   Dialog,
@@ -35,6 +42,7 @@ import { useFileDecoration } from "@/workbench/contributions";
 import { highlightTokens, languageForPath, type CodeToken } from "@/editor/lsp/markdown";
 import { badgeKind, basename, openInListOrder, openLocation, relDir } from "../common/open";
 import { parseLocationQuery } from "../common/query";
+import { setTextSearchOption, useFindPopup } from "../find/store";
 import { CodePreview, type PreviewHighlight } from "../find/parts";
 import { SeController, type SeSnapshot } from "./controller";
 import { ipcDeps, loadLanguages } from "./deps";
@@ -70,6 +78,7 @@ import {
 } from "./store";
 import styles from "./SearchEverywhere.module.css";
 import { isImeKey } from "@/platform/ime";
+import { nativePath } from "@/platform/paths";
 
 type SeScope = "allPlaces" | ProjectFileSet;
 
@@ -83,9 +92,31 @@ const SE_SCOPES: Array<{ value: SeScope; label: string }> = [
 /** Keys the query field handles itself (`onKeyDown`), in every modifier combination. */
 const SEARCH_KEYS: ReadonlySet<string> = new Set(["Enter", "Tab", "ArrowUp", "ArrowDown", "PageUp", "PageDown"]);
 
+const TEXT_OPTION_MNEMONICS: Readonly<Record<string, "caseSensitive" | "wholeWord" | "isRegex">> = {
+  KeyC: "caseSensitive",
+  KeyW: "wholeWord",
+  KeyX: "isRegex",
+};
+
+/**
+ * macOS's Ctrl+N / Ctrl+P (Emacs-style, as in the completion popup): the arrow key they stand for.
+ * Elsewhere Ctrl+N is a keymap action (Go to Class), so they stay unclaimed.
+ */
+function emacsArrow(e: {
+  key: string;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+}): "ArrowDown" | "ArrowUp" | null {
+  if (!isMacHost() || !e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return null;
+  const key = e.key.toLowerCase();
+  return key === "n" ? "ArrowDown" : key === "p" ? "ArrowUp" : null;
+}
+
 /** Keeps the global keymap off the keys the query field handles while it has focus. */
 export function claimSearchKeys(input: () => HTMLElement | null): () => void {
-  return registerKeyClaim((e) => e.target === input() && SEARCH_KEYS.has(e.key));
+  return registerKeyClaim((e) => e.target === input() && (SEARCH_KEYS.has(e.key) || emacsArrow(e) !== null));
 }
 const ROW = 24;
 const MIN_LIST_ROWS = 10;
@@ -113,6 +144,9 @@ function SearchEverywhereDialog() {
   const ctx = useSearchEverywhere((s) => s.ctx);
   const preview = useSearchEverywhere((s) => s.preview);
   const filters = useSearchEverywhere((s) => s.filters);
+  const caseSensitive = useFindPopup((s) => s.caseSensitive);
+  const wholeWord = useFindPopup((s) => s.wholeWord);
+  const isRegex = useFindPopup((s) => s.isRegex);
 
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -149,8 +183,13 @@ function SearchEverywhereDialog() {
     };
   }, [needsLanguages, byExt]);
   const filter = useMemo(
-    () => resolveFilter(filters, tab, byExt ? (path) => languageOf(path, byExt) : undefined),
-    [filters, tab, byExt],
+    () =>
+      resolveFilter(filters, tab, byExt ? (path) => languageOf(path, byExt) : undefined, {
+        caseSensitive,
+        wholeWord,
+        isRegex,
+      }),
+    [filters, tab, byExt, caseSensitive, wholeWord, isRegex],
   );
   const [toggleTick, setToggleTick] = useState(0);
   const bumpToggles = () => setToggleTick((t) => t + 1);
@@ -416,7 +455,7 @@ function SearchEverywhereDialog() {
             { label: "Open", run: () => activate(row) },
             { label: "Open to the Side", shortcut: formatBinding("Shift+Enter"), run: () => activate(row, true) },
             { kind: "separator" },
-            { label: "Copy Path", run: () => copy(row.path) },
+            { label: "Copy Path", run: () => copy(nativePath(row.path)) },
             { label: "Copy Path from Project Root", run: () => copy(row.rel) },
             ...(row.kind === "symbol" ? [{ label: "Copy Name", run: () => copy(row.name) }] : []),
             ...(row.kind === "file" || row.kind === "text"
@@ -433,6 +472,14 @@ function SearchEverywhereDialog() {
 
   const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
     if (isImeKey(e.nativeEvent)) return;
+    if (tab === "text" && e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+      const option = TEXT_OPTION_MNEMONICS[e.code] ?? TEXT_OPTION_MNEMONICS[`Key${e.key.toUpperCase()}`];
+      if (option) {
+        e.preventDefault();
+        setTextSearchOption(option, !useFindPopup.getState()[option]);
+        return;
+      }
+    }
     if (e.key === "Tab") {
       e.preventDefault();
       e.stopPropagation();
@@ -466,8 +513,9 @@ function SearchEverywhereDialog() {
         return;
       }
     }
-    if (!["ArrowDown", "ArrowUp", "PageDown", "PageUp"].includes(e.key)) return;
-    const next = listNavigate(e.key, { items: rows, active, isSection: isSectionRow, wrap: !e.shiftKey, pageSize: 10 });
+    const key = emacsArrow(e) ?? e.key;
+    if (!["ArrowDown", "ArrowUp", "PageDown", "PageUp"].includes(key)) return;
+    const next = listNavigate(key, { items: rows, active, isSection: isSectionRow, wrap: !e.shiftKey, pageSize: 10 });
     if (next === null) return;
     e.preventDefault();
     select(next, e);
@@ -521,7 +569,11 @@ function SearchEverywhereDialog() {
           activeIndex={active}
           onSelect={select}
           isSelected={(r) => !!sel.keys?.has(r.key)}
-          onActivate={(r, _i, e) => activate(r, (e as MouseEvent).shiftKey)}
+          onActivate={(r, _i, e) => {
+            // IDEA inspects previewable results on the first click; only a double-click opens them.
+            if (preview && previewOf(r) && e.type === "click" && e.detail !== 2) return;
+            activate(r, e.shiftKey);
+          }}
           focusable={false}
           rowHeight={rowHeight}
           sectionHeight={rowHeight}
@@ -671,6 +723,40 @@ function SearchEverywhereDialog() {
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={onKeyDown}
           />
+          {tab === "text" && (
+            <div className={styles.textOptions}>
+              <IconButton
+                icon="case"
+                size="small"
+                iconSize={14}
+                title={tx("Match Case")}
+                shortcut={formatBinding("Alt+C")}
+                pressed={caseSensitive}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => setTextSearchOption("caseSensitive", !caseSensitive)}
+              />
+              <IconButton
+                icon="word"
+                size="small"
+                iconSize={14}
+                title={tx("Words")}
+                shortcut={formatBinding("Alt+W")}
+                pressed={wholeWord}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => setTextSearchOption("wholeWord", !wholeWord)}
+              />
+              <IconButton
+                icon="regex"
+                size="small"
+                iconSize={14}
+                title={tx("Regex")}
+                shortcut={formatBinding("Alt+X")}
+                pressed={isRegex}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => setTextSearchOption("isRegex", !isRegex)}
+              />
+            </div>
+          )}
           {snap?.loading && !emptyQuery && <Spinner size={14} className={styles.spinner} />}
           {hint && (
             <span className={styles.hint} aria-hidden>
@@ -858,9 +944,11 @@ function ResultRow({
             <HighlightedText className={styles.name} text={row.display} indices={row.indices} tone={tone} />
             {row.container && <span className={styles.location}>{row.container}</span>}
           </span>
-          <span className={styles.right}>
-            {row.section === "classes" ? relDir(row.rel) || basename(row.rel) : basename(row.rel)}
-          </span>
+          {row.section === "classes" ? (
+            <ResultPath path={relDir(row.rel) || basename(row.rel)} className={styles.right} />
+          ) : (
+            <span className={styles.right}>{basename(row.rel)}</span>
+          )}
         </>
       );
     case "action": {
@@ -870,11 +958,16 @@ function ResultRow({
         <span
           className={clsx(styles.actionRow, !row.enabled && styles.disabled)}
           aria-disabled={!row.enabled || undefined}
+          title={row.title}
         >
           <span className={styles.icon}>{row.icon ? <Icon name={row.icon} size={16} /> : null}</span>
           <span className={styles.main}>
             <HighlightedText className={styles.name} text={row.title} indices={row.indices} tone={tone} />
-            {shortcut && <span className={styles.shortcut}>{shortcut}</span>}
+            {shortcut && (
+              <kbd className={styles.shortcut} title={shortcut}>
+                {shortcut}
+              </kbd>
+            )}
           </span>
           {toggled !== undefined ? (
             <span
@@ -894,7 +987,11 @@ function ResultRow({
               />
             </span>
           ) : (
-            row.category && <span className={styles.right}>{row.category}</span>
+            row.category && (
+              <span className={styles.right} title={row.category}>
+                {row.category}
+              </span>
+            )
           )}
         </span>
       );
@@ -923,8 +1020,11 @@ function ResultRow({
           <span className={styles.main}>
             <CodeText path={row.path} text={row.text} indices={row.indices} />
           </span>
-          <span className={clsx(styles.right, active && styles.rightActive)}>
-            <span className={clsx(repeat && !active && styles.repeat)}>{basename(row.rel)}</span> {row.line + 1}
+          <span className={clsx(styles.right, styles.textLocation, active && styles.rightActive)}>
+            <span className={clsx(styles.textFile, repeat && !active && styles.repeat)} title={row.rel}>
+              {basename(row.rel)}
+            </span>{" "}
+            <span className={styles.textLine}>{row.line + 1}</span>
           </span>
         </>
       );
@@ -974,6 +1074,16 @@ function CodeText({ path, text, indices }: { path: string; text: string; indices
   );
 }
 
+function ResultPath({ path, className }: { path: string; className?: string }) {
+  const separator = Math.max(0, path.lastIndexOf("/"));
+  return (
+    <span className={clsx(className, styles.path)} title={path}>
+      {separator > 0 && <span className={clsx(styles.pathPart, styles.pathPrefix)}>{path.slice(0, separator)}</span>}
+      <span className={styles.pathPart}>{path.slice(separator)}</span>
+    </span>
+  );
+}
+
 function FileRow({
   path,
   name,
@@ -995,11 +1105,11 @@ function FileRow({
     <>
       <Icon name={folder ? "folder" : icon} size={16} className={styles.icon} />
       <span className={styles.main}>
-        <span className={styles.name} style={deco.color ? { color: deco.color } : undefined}>
+        <span className={clsx(styles.name, styles.fileName)} style={deco.color ? { color: deco.color } : undefined}>
           <HighlightedText text={name} indices={indices} tone="strong" />
           {line !== null && <span className={styles.lineSuffix}>:{line + 1}</span>}
         </span>
-        {dir && <span className={styles.location}>{dir}</span>}
+        {dir && <ResultPath path={dir} className={styles.location} />}
       </span>
     </>
   );

@@ -34,6 +34,7 @@ import {
   mergeActionResults,
   mergeSymbols,
   sectionsFor,
+  splitSymbolQuery,
   textItems,
   type OutsideFile,
   type SeItem,
@@ -432,7 +433,8 @@ export class SeController {
     };
     const lspPromise = this.deps.workspaceSymbols
       ? this.deps
-          .workspaceSymbols(this.track(id), text)
+          // Servers match names, not `Class::method`: ask for the name and filter by container.
+          .workspaceSymbols(this.track(id), splitSymbolQuery(text).name || text)
           .then((r) => {
             lsp = r;
           })
@@ -472,9 +474,9 @@ export class SeController {
     const request = this.track(id);
     const query: SearchQuery = {
       pattern: text,
-      isRegex: false,
-      caseSensitive: false,
-      wholeWord: false,
+      isRegex: req?.filter?.isRegex ?? false,
+      caseSensitive: req?.filter?.caseSensitive ?? false,
+      wholeWord: req?.filter?.wholeWord ?? false,
       include: req?.filter?.mask ? [req.filter.mask] : [],
       exclude: [],
       scope: req?.fileSet && req.fileSet !== "all" ? { kind: "fileSet", set: req.fileSet } : { kind: "project" },

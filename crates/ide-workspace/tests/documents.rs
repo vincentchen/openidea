@@ -331,6 +331,81 @@ fn save_to_a_path_replaced_by_a_directory_preserves_the_dirty_buffer() {
 }
 
 #[test]
+fn autosave_checks_the_disk_before_the_watcher_reports_a_change() {
+    let f = fixture();
+    let path = f.root.join("notes.txt");
+    fs::write(&path, "alpha\nbeta\n").unwrap();
+    let info = f.docs.open(&path).unwrap();
+    f.docs.edit(info.id, 0, change(0, 5, "edited")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    // An external write (git checkout, another editor) whose watcher event has not arrived yet.
+    fs::write(&path, "alpha\nbeta external\n").unwrap();
+
+    assert!(!f.docs.autosave(info.id).unwrap());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "alpha\nbeta external\n");
+    assert!(f.docs.snapshot(info.id).unwrap().dirty);
+    assert!(
+        f.events.lock().iter().any(|e| matches!(e, IdeEvent::DocDiskConflict { doc, .. } if *doc == info.id)),
+        "the refused autosave must surface the conflict"
+    );
+}
+
+/// Writes `bytes` with an mtime clearly after the current one, whatever the filesystem's granularity.
+fn rewrite_later(path: &Path, bytes: &[u8]) {
+    let mtime = fs::metadata(path).unwrap().modified().unwrap() + std::time::Duration::from_secs(2);
+    fs::write(path, bytes).unwrap();
+    fs::File::options().write(true).open(path).unwrap().set_modified(mtime).unwrap();
+}
+
+#[test]
+fn rewriting_the_same_bytes_is_no_disk_conflict() {
+    let f = fixture();
+    let path = f.root.join("notes.txt");
+    fs::write(&path, "alpha\nbeta\n").unwrap();
+    let info = f.docs.open(&path).unwrap();
+    f.docs.edit(info.id, 0, change(0, 5, "edited")).unwrap();
+    // A touch, or a tool rewriting the file unchanged: only the mtime moves.
+    rewrite_later(&path, b"alpha\nbeta\n");
+    f.docs.on_disk_changed(std::slice::from_ref(&path));
+    assert!(f.docs.autosave(info.id).unwrap(), "autosave stopped on a file whose bytes did not change");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "edited\nbeta\n");
+    assert!(!f.events.lock().iter().any(|e| matches!(e, IdeEvent::DocDiskConflict { .. })));
+}
+
+#[test]
+fn autosave_ignores_a_rewrite_of_the_same_bytes_before_the_watcher_reports_it() {
+    let f = fixture();
+    let path = f.root.join("notes.txt");
+    fs::write(&path, "alpha\nbeta\n").unwrap();
+    let info = f.docs.open(&path).unwrap();
+    f.docs.edit(info.id, 0, change(0, 5, "edited")).unwrap();
+    rewrite_later(&path, b"alpha\nbeta\n");
+    assert!(f.docs.autosave(info.id).unwrap(), "autosave stopped on a file whose bytes did not change");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "edited\nbeta\n");
+}
+
+/// Opens `bytes`, edits the buffer, then rewrites the file as `external` (same text, other bytes).
+fn assert_other_bytes_conflict(name: &str, bytes: &[u8], external: &[u8]) {
+    let f = fixture();
+    let path = f.root.join(name);
+    fs::write(&path, bytes).unwrap();
+    let info = f.docs.open(&path).unwrap();
+    f.docs.edit(info.id, 0, change(0, 0, "x")).unwrap();
+    rewrite_later(&path, external);
+    f.docs.on_disk_changed(std::slice::from_ref(&path));
+    assert!(!f.docs.autosave(info.id).unwrap(), "{name}: autosave overwrote other bytes of the same text");
+    assert_eq!(fs::read(&path).unwrap(), external);
+}
+
+#[test]
+fn the_same_text_in_other_bytes_is_still_a_disk_conflict() {
+    assert_other_bytes_conflict("crlf.txt", b"alpha\nbeta\n", b"alpha\r\nbeta\r\n");
+    assert_other_bytes_conflict("bom.txt", b"alpha\n", b"\xEF\xBB\xBFalpha\n");
+    // Same length: only the byte comparison tells them apart.
+    assert_other_bytes_conflict("utf16.txt", b"\xFF\xFEa\x00\n\x00", b"\xFE\xFF\x00a\x00\n");
+}
+
+#[test]
 fn autosave_leaves_a_file_changed_on_disk_after_an_edit() {
     let f = fixture();
     let path = f.root.join("notes.txt");
@@ -735,6 +810,58 @@ fn external_changes_redetect_an_encoding_the_user_never_chose() {
     f.docs.on_disk_changed(std::slice::from_ref(&path));
     let snapshot = f.docs.snapshot(info.id).unwrap();
     assert_eq!((snapshot.text.as_str(), snapshot.encoding.as_str()), ("wide", "utf-16le"));
+}
+
+#[test]
+fn external_reload_tells_the_editor_the_new_encoding_and_line_ending() {
+    let f = fixture();
+    let path = f.root.join("plain.txt");
+    fs::write(&path, "a\r\nb\r\n").unwrap();
+    let info = f.docs.open(&path).unwrap();
+    fs::write(&path, ide_vfs::encode("a\nb\n", "utf-16le", true).unwrap()).unwrap();
+    f.docs.on_disk_changed(std::slice::from_ref(&path));
+    let seen: Vec<_> = f
+        .events
+        .lock()
+        .iter()
+        .filter_map(|e| match e {
+            IdeEvent::DocEncoding { doc, encoding, has_bom, line_ending } if *doc == info.id => {
+                Some((encoding.clone(), *has_bom, line_ending.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(seen, [("utf-16le".to_owned(), true, "lf".to_owned())]);
+
+    // A reload that changes none of them stays quiet.
+    fs::write(&path, ide_vfs::encode("a\nb\nc\n", "utf-16le", true).unwrap()).unwrap();
+    f.docs.on_disk_changed(std::slice::from_ref(&path));
+    assert_eq!(f.docs.snapshot(info.id).unwrap().text, "a\nb\nc\n");
+    let count = f.events.lock().iter().filter(|e| matches!(e, IdeEvent::DocEncoding { .. })).count();
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn load_changes_from_disk_tells_the_editor_a_new_bom() {
+    let f = fixture();
+    let path = f.root.join("plain.txt");
+    fs::write(&path, "text").unwrap();
+    let info = f.docs.open(&path).unwrap();
+    f.docs.replace_all(info.id, "edited").unwrap();
+    fs::write(&path, b"\xEF\xBB\xBFtext").unwrap();
+    f.docs.discard_and_reload(info.id).unwrap();
+    let seen: Vec<_> = f
+        .events
+        .lock()
+        .iter()
+        .filter_map(|e| match e {
+            IdeEvent::DocEncoding { doc, encoding, has_bom, .. } if *doc == info.id => {
+                Some((encoding.clone(), *has_bom))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(seen, [("utf-8".to_owned(), true)]);
 }
 
 #[test]
@@ -1197,7 +1324,7 @@ fn untitled_buffers_are_editable_and_saved_to_a_chosen_path() {
     assert_eq!(f.docs.by_path(&target), Some(info.id));
     assert_eq!(f.docs.by_path(Path::new("untitled:Untitled-1")), None);
     f.docs.edit(info.id, version, change(0, 0, "// hi\n")).unwrap();
-    f.docs.save(info.id).unwrap();
+    assert!(f.docs.autosave(info.id).unwrap(), "Save As records the disk state autosave checks");
     assert!(!f.docs.is_dirty(info.id).unwrap());
     assert_eq!(fs::read_to_string(&target).unwrap(), "// hi\nfn main() {}\n");
 
@@ -1208,6 +1335,66 @@ fn untitled_buffers_are_editable_and_saved_to_a_chosen_path() {
     assert!(f.docs.snapshot(info.id).is_ok());
     f.docs.close(info.id);
     assert!(f.docs.snapshot(info.id).is_err());
+}
+
+#[test]
+fn save_as_copies_dirty_file_without_saving_or_retargeting_source() {
+    let f = fixture();
+    let source = f.root.join("source.txt");
+    fs::write(&source, "saved\n").unwrap();
+    let info = f.docs.open(&source).unwrap();
+    let version = f.docs.edit(info.id, info.version, change(0, 0, "dirty ")).unwrap();
+    assert!(f.docs.is_dirty(info.id).unwrap());
+    f.rec.log.lock().clear();
+
+    let target = f.root.join("nested/copy.txt");
+    f.docs.copy_as(info.id, &target).unwrap();
+
+    assert_eq!(fs::read_to_string(&source).unwrap(), "saved\n");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "dirty saved\n");
+    let after = f.docs.snapshot(info.id).unwrap();
+    assert_eq!(after.id, info.id);
+    assert_eq!(after.path, source);
+    assert_eq!(after.version, version);
+    assert_eq!(after.text, "dirty saved\n");
+    assert!(after.dirty);
+    assert_eq!(f.docs.by_path(&source), Some(info.id));
+    assert_eq!(f.docs.by_path(&target), None, "the copy is opened through the normal document service");
+    assert!(!f.rec.log.lock().iter().any(|entry| entry.starts_with("save ")));
+
+    let copy = f.docs.open(&target).unwrap();
+    assert_ne!(copy.id, info.id);
+    assert_eq!(copy.text, "dirty saved\n");
+    assert!(!copy.dirty);
+    assert!(f.docs.is_dirty(info.id).unwrap());
+}
+
+#[test]
+fn save_as_same_path_is_a_noop_and_copy_failures_leave_the_source_unchanged() {
+    let f = fixture();
+    let source = f.root.join("source.txt");
+    fs::write(&source, "saved\n").unwrap();
+    let info = f.docs.open(&source).unwrap();
+    f.docs.edit(info.id, info.version, change(0, 0, "dirty ")).unwrap();
+    fs::create_dir(f.root.join("sub")).unwrap();
+
+    // A different spelling of the source must not write its dirty buffer to disk.
+    assert!(!f.docs.copy_as(info.id, &f.root.join("sub/../source.txt")).unwrap());
+    assert_eq!(fs::read_to_string(&source).unwrap(), "saved\n");
+    assert!(f.docs.is_dirty(info.id).unwrap());
+
+    let blocked = f.root.join("blocked");
+    fs::write(&blocked, "not a directory").unwrap();
+    assert!(f.docs.copy_as(info.id, &blocked.join("copy.txt")).is_err());
+    assert_eq!(fs::read_to_string(&source).unwrap(), "saved\n");
+    assert!(f.docs.is_dirty(info.id).unwrap());
+
+    let taken = f.root.join("taken.txt");
+    fs::write(&taken, "taken\n").unwrap();
+    let other = f.docs.open(&taken).unwrap();
+    assert!(f.docs.copy_as(info.id, &taken).is_err());
+    assert_eq!(fs::read_to_string(&taken).unwrap(), "taken\n");
+    assert_eq!(f.docs.snapshot(other.id).unwrap().text, "taken\n");
 }
 
 #[test]
@@ -1295,4 +1482,686 @@ fn language_of_a_closed_file_reads_the_hashbang() {
     let all = Range::new(Pos::new(0, 0), Pos::new(0, 19));
     docs.apply_edits(doc.id, &[TextEdit { range: all, new_text: "#!/usr/bin/env python3".into() }]).unwrap();
     assert_eq!(language(None), "python", "the open buffer's first line");
+}
+
+fn latin_project(f: &Fixture) {
+    let mut defaults = f.docs.file_defaults();
+    defaults.project_fallback = "iso-8859-15".into();
+    f.docs.set_file_defaults(defaults);
+}
+
+#[test]
+fn ascii_file_in_a_latin_project_saves_new_characters_in_the_project_encoding() {
+    let f = fixture();
+    latin_project(&f);
+    let path = f.root.join("A.java");
+    fs::write(&path, b"class A {}\n").unwrap();
+
+    let doc = f.docs.open(&path).unwrap();
+    assert_eq!(doc.encoding, "iso-8859-15");
+    f.docs.edit(doc.id, doc.version, change(0, 0, "// ação €\n")).unwrap();
+    f.docs.save(doc.id).unwrap();
+
+    assert_eq!(fs::read(&path).unwrap(), b"// a\xe7\xe3o \xa4\nclass A {}\n");
+}
+
+#[test]
+fn ascii_file_stays_utf8_when_the_project_encoding_is_utf8() {
+    let f = fixture();
+    let path = f.root.join("A.java");
+    fs::write(&path, b"class A {}\n").unwrap();
+
+    let doc = f.docs.open(&path).unwrap();
+    assert_eq!(doc.encoding, "utf-8");
+    f.docs.edit(doc.id, doc.version, change(0, 0, "// ç\n")).unwrap();
+    f.docs.save(doc.id).unwrap();
+
+    assert_eq!(fs::read(&path).unwrap(), "// ç\nclass A {}\n".as_bytes());
+}
+
+#[test]
+fn utf8_text_with_accents_keeps_utf8_in_a_latin_project() {
+    let f = fixture();
+    latin_project(&f);
+    let path = f.root.join("A.java");
+    fs::write(&path, "// ação\n").unwrap();
+
+    assert_eq!(f.docs.open(&path).unwrap().encoding, "utf-8");
+}
+
+#[test]
+fn typing_a_character_latin9_lacks_into_an_ascii_file_fails_the_save() {
+    let f = fixture();
+    latin_project(&f);
+    let path = f.root.join("A.java");
+    fs::write(&path, b"class A {}\n").unwrap();
+    let doc = f.docs.open(&path).unwrap();
+    f.docs.edit(doc.id, doc.version, change(0, 0, "// 漢\n")).unwrap();
+
+    let before = f.events.lock().len();
+    let err = f.docs.save(doc.id).expect_err("ISO-8859-15 cannot encode the edit");
+
+    assert_eq!(err.kind, ErrorKind::InvalidInput, "{err}");
+    assert_failed_save_preserves_edit(&f, doc.id, "// 漢\nclass A {}\n", before);
+    assert_eq!(fs::read(&path).unwrap(), b"class A {}\n");
+}
+
+#[test]
+fn editorconfig_utf8_charset_wins_over_a_latin_project_for_ascii_files() {
+    let f = fixture();
+    latin_project(&f);
+    fs::write(f.root.join(".editorconfig"), "root = true\n[*.java]\ncharset = utf-8\n").unwrap();
+    let path = f.root.join("A.java");
+    fs::write(&path, b"class A {}\n").unwrap();
+
+    let doc = f.docs.open(&path).unwrap();
+    assert_eq!(doc.encoding, "utf-8");
+    f.docs.edit(doc.id, doc.version, change(0, 0, "// é\n")).unwrap();
+    f.docs.save(doc.id).unwrap();
+
+    assert_eq!(fs::read(&path).unwrap(), "// é\nclass A {}\n".as_bytes());
+}
+
+#[test]
+fn ascii_properties_file_stays_utf8_by_default() {
+    let f = fixture();
+    let path = f.root.join("messages.properties");
+    fs::write(&path, b"greeting=Hello\n").unwrap();
+
+    let doc = f.docs.open(&path).unwrap();
+    assert_eq!(doc.encoding, "utf-8", "the properties encoding only decodes bytes that are not UTF-8");
+    f.docs.edit(doc.id, doc.version, change(9, 14, "Olá")).unwrap();
+    f.docs.save(doc.id).unwrap();
+
+    assert_eq!(fs::read(&path).unwrap(), "greeting=Olá\n".as_bytes());
+}
+
+#[test]
+fn latin_properties_file_still_decodes_with_the_properties_encoding() {
+    let f = fixture();
+    let path = f.root.join("messages.properties");
+    fs::write(&path, b"greeting=Ol\xe1\n").unwrap();
+
+    let doc = f.docs.open(&path).unwrap();
+    assert_eq!(doc.encoding, "windows-1252");
+    assert_eq!(f.docs.text_of(&path).as_deref(), Some("greeting=Olá\n"));
+}
+
+#[test]
+fn editorconfig_charset_leaves_a_bomless_utf16_file_alone() {
+    let f = fixture();
+    fs::write(f.root.join(".editorconfig"), "root = true\n[*.txt]\ncharset = latin1\n").unwrap();
+    let path = f.root.join("a.txt");
+    fs::write(&path, b"a\x00b\x00c\x00d\x00").unwrap();
+
+    let doc = f.docs.open(&path).unwrap();
+    assert_eq!(doc.encoding, "utf-16le");
+    f.docs.edit(doc.id, doc.version, change(4, 4, "e")).unwrap();
+    f.docs.save(doc.id).unwrap();
+
+    assert_eq!(fs::read(&path).unwrap(), b"a\x00b\x00c\x00d\x00e\x00");
+}
+
+#[test]
+fn an_external_change_keeps_the_editorconfig_charset_of_an_ascii_file() {
+    let f = fixture();
+    latin_project(&f);
+    fs::write(f.root.join(".editorconfig"), "root = true\n[*.java]\ncharset = utf-8\n").unwrap();
+    let path = f.root.join("A.java");
+    fs::write(&path, b"class A {}\n").unwrap();
+    let doc = f.docs.open(&path).unwrap();
+    assert_eq!(doc.encoding, "utf-8");
+
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(&path, b"class B {}\n").unwrap();
+    f.docs.on_disk_changed(std::slice::from_ref(&path));
+
+    let reloaded = f.docs.snapshot(doc.id).unwrap();
+    assert_eq!((reloaded.text.as_str(), reloaded.encoding.as_str()), ("class B {}\n", "utf-8"));
+}
+
+#[test]
+fn editorconfig_charset_applies_to_a_native_to_ascii_properties_file() {
+    let f = fixture();
+    let mut defaults = f.docs.file_defaults();
+    defaults.native_to_ascii = true;
+    f.docs.set_file_defaults(defaults);
+    fs::write(f.root.join(".editorconfig"), "root = true\n[*.properties]\ncharset = latin1\n").unwrap();
+    let path = f.root.join("messages.properties");
+    fs::write(&path, b"greeting=Ol\\u00e1\n").unwrap();
+
+    let doc = f.docs.open(&path).unwrap();
+    assert_eq!(doc.encoding, "windows-1252", "the escapes are ASCII bytes");
+    assert_eq!(f.docs.text_of(&path).as_deref(), Some("greeting=Olá\n"));
+}
+
+/// Undoing back to the text on disk leaves the document clean (as in IntelliJ);
+/// redo, a save in between, or a pending line-ending change make it modified again.
+#[test]
+fn undo_back_to_the_disk_text_leaves_the_document_clean() {
+    let f = fixture();
+    let path = f.root.join("undo.txt");
+    fs::write(&path, "alpha\n").unwrap();
+    let id = f.docs.open(&path).unwrap().id;
+    let v = f.docs.edit(id, 0, change(0, 0, "x")).unwrap();
+    assert!(f.docs.is_dirty(id).unwrap());
+    let v = f.docs.edit(id, v, change(0, 1, "")).unwrap();
+    assert!(!f.docs.is_dirty(id).unwrap(), "undo back to the disk text");
+    let v = f.docs.edit(id, v, change(0, 0, "x")).unwrap();
+    assert!(f.docs.is_dirty(id).unwrap(), "redo");
+    assert_eq!(dirty_events(&f.events.lock()), vec![true, false, true]);
+
+    // After saving "xalpha", undoing to "alpha" differs from the file again.
+    f.docs.save(id).unwrap();
+    let v = f.docs.edit(id, v, change(0, 1, "")).unwrap();
+    assert!(f.docs.is_dirty(id).unwrap(), "undo past a save");
+    let v = f.docs.edit(id, v, change(0, 0, "x")).unwrap();
+    assert!(!f.docs.is_dirty(id).unwrap(), "redo back to the saved text");
+
+    // A pending line-ending change is written on save whatever the text.
+    f.docs.set_line_ending(id, LineEnding::CrLf).unwrap();
+    let v = f.docs.edit(id, v, change(0, 0, "y")).unwrap();
+    f.docs.edit(id, v, change(0, 1, "")).unwrap();
+    assert!(f.docs.is_dirty(id).unwrap(), "line ending still differs from the file");
+}
+
+/// A buffer undone back to the disk text follows a checkout instead of warning about it.
+#[test]
+fn undo_back_to_the_disk_text_reloads_on_checkout() {
+    let f = fixture();
+    let path = f.root.join("undo.txt");
+    fs::write(&path, "alpha\n").unwrap();
+    let id = f.docs.open(&path).unwrap().id;
+    let v = f.docs.edit(id, 0, change(0, 0, "x")).unwrap();
+    f.docs.edit(id, v, change(0, 1, "")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    fs::write(&path, "checked out\n").unwrap();
+    f.docs.on_disk_changed(std::slice::from_ref(&path));
+    assert_eq!(f.docs.snapshot(id).unwrap().text, "checked out\n");
+}
+
+fn project_encoding(f: &Fixture, label: &str) {
+    let mut defaults = f.docs.file_defaults();
+    defaults.project_fallback = label.into();
+    f.docs.set_file_defaults(defaults);
+}
+
+fn latin9_editorconfig(f: &Fixture) {
+    fs::write(f.root.join(".editorconfig"), "root = true\n[*.java]\ncharset = iso-8859-15\n").unwrap();
+}
+
+#[test]
+fn editorconfig_charset_applies_to_an_existing_ascii_file_over_the_project_encoding() {
+    let f = fixture();
+    project_encoding(&f, "gbk");
+    latin9_editorconfig(&f);
+    let path = f.root.join("A.java");
+    fs::write(&path, b"class A {}\n").unwrap();
+
+    let doc = f.docs.open(&path).unwrap();
+    assert_eq!(doc.encoding, "iso-8859-15");
+    f.docs.edit(doc.id, doc.version, change(0, 0, "// ação €\n")).unwrap();
+    f.docs.save(doc.id).unwrap();
+
+    assert_eq!(fs::read(&path).unwrap(), b"// a\xe7\xe3o \xa4\nclass A {}\n");
+}
+
+#[test]
+fn editorconfig_charset_decodes_a_legacy_file_over_the_project_encoding() {
+    let f = fixture();
+    project_encoding(&f, "gbk");
+    latin9_editorconfig(&f);
+    let path = f.root.join("A.java");
+    let bytes = b"// a\xe7\xe3o \xa4\n";
+    fs::write(&path, bytes).unwrap();
+
+    assert_eq!(f.docs.detect_encoding(&path, bytes), encoding_rs::ISO_8859_15);
+    for loaded in [f.docs.load_file(&path).unwrap(), f.docs.load_file_bounded(&path, 1024).unwrap()] {
+        assert_eq!((loaded.text.as_str(), loaded.encoding.as_str()), ("// ação €\n", "iso-8859-15"));
+    }
+
+    let doc = f.docs.open(&path).unwrap();
+
+    assert_eq!((doc.text.as_str(), doc.encoding.as_str()), ("// ação €\n", "iso-8859-15"));
+}
+
+#[test]
+fn editorconfig_charset_survives_a_reload_from_disk() {
+    let f = fixture();
+    project_encoding(&f, "gbk");
+    latin9_editorconfig(&f);
+    let path = f.root.join("A.java");
+    fs::write(&path, b"class A {}\n").unwrap();
+    let doc = f.docs.open(&path).unwrap();
+
+    fs::write(&path, b"class A { int changed; }\n").unwrap();
+    f.docs.sync_from_disk();
+
+    let reloaded = f.docs.snapshot(doc.id).unwrap();
+    assert_eq!((reloaded.text.as_str(), reloaded.encoding.as_str()), ("class A { int changed; }\n", "iso-8859-15"));
+}
+
+#[test]
+fn editorconfig_without_a_usable_charset_leaves_the_encoding_alone() {
+    let open = |project: Option<&str>, editorconfig: &str, enabled: bool| {
+        let f = fixture();
+        let mut defaults = f.docs.file_defaults();
+        if let Some(project) = project {
+            defaults.project_fallback = project.into();
+        }
+        defaults.editorconfig = enabled;
+        f.docs.set_file_defaults(defaults);
+        fs::write(f.root.join(".editorconfig"), format!("root = true\n[*.java]\n{editorconfig}\n")).unwrap();
+        let path = f.root.join("A.java");
+        fs::write(&path, b"class A {}\n").unwrap();
+        f.docs.open(&path).unwrap().encoding
+    };
+
+    assert_eq!(open(None, "indent_size = 2", true), "utf-8", "nothing configured");
+    assert_eq!(open(None, "charset = ebcdic", true), "utf-8", "unknown charset");
+    assert_eq!(open(Some("iso-8859-15"), "indent_size = 2", true), "iso-8859-15", "no charset: the project's");
+    assert_eq!(open(Some("iso-8859-15"), "charset = ebcdic", true), "iso-8859-15", "unknown charset: the project's");
+    assert_eq!(open(Some("iso-8859-15"), "charset = gbk", false), "iso-8859-15", "EditorConfig support is off");
+    assert_eq!(open(Some("iso-8859-15"), "charset = utf-16le", true), "iso-8859-15", "UTF-16 is detected, not assumed");
+}
+
+#[test]
+fn utf16_text_without_a_bom_keeps_utf16_under_a_utf8_charset() {
+    let f = fixture();
+    fs::write(f.root.join(".editorconfig"), "root = true\n[*.java]\ncharset = utf-8\n").unwrap();
+    let path = f.root.join("A.java");
+    fs::write(&path, ide_vfs::encode("class A {}\n", "utf-16le", false).unwrap()).unwrap();
+
+    let doc = f.docs.open(&path).unwrap();
+
+    assert_eq!((doc.text.as_str(), doc.encoding.as_str()), ("class A {}\n", "utf-16le"));
+}
+
+#[test]
+fn valid_utf8_text_keeps_utf8_under_a_legacy_charset() {
+    let f = fixture();
+    latin9_editorconfig(&f);
+    let path = f.root.join("A.java");
+    fs::write(&path, "// ação\n").unwrap();
+
+    assert_eq!(f.docs.open(&path).unwrap().encoding, "utf-8");
+}
+
+#[test]
+fn editorconfig_utf8_charset_survives_a_reload_from_disk() {
+    let f = fixture();
+    latin_project(&f);
+    fs::write(f.root.join(".editorconfig"), "root = true\n[*.java]\ncharset = utf-8\n").unwrap();
+    let path = f.root.join("A.java");
+    fs::write(&path, b"class A {}\n").unwrap();
+    let doc = f.docs.open(&path).unwrap();
+
+    fs::write(&path, b"class A { int changed; }\n").unwrap();
+    f.docs.sync_from_disk();
+
+    let reloaded = f.docs.snapshot(doc.id).unwrap();
+    assert_eq!((reloaded.text.as_str(), reloaded.encoding.as_str()), ("class A { int changed; }\n", "utf-8"));
+}
+
+#[test]
+fn editorconfig_charset_wins_over_the_properties_encoding() {
+    let f = fixture();
+    fs::write(f.root.join(".editorconfig"), "root = true\n[*.properties]\ncharset = iso-8859-15\n").unwrap();
+    let path = f.root.join("messages.properties");
+    fs::write(&path, b"price=10 \xa4\n").unwrap();
+
+    let doc = f.docs.open(&path).unwrap();
+
+    assert_eq!((doc.text.as_str(), doc.encoding.as_str()), ("price=10 €\n", "iso-8859-15"));
+    assert_eq!(f.docs.detect_encoding(&path, b"price=10\n"), encoding_rs::ISO_8859_15);
+    assert_eq!(f.docs.detect_encoding(&f.root.join("unmatched.txt"), b"price=10\n"), encoding_rs::UTF_8);
+}
+
+#[test]
+fn switching_editorconfig_support_off_stops_the_charset_on_reload() {
+    let f = fixture();
+    project_encoding(&f, "gbk");
+    latin9_editorconfig(&f);
+    let path = f.root.join("A.java");
+    fs::write(&path, b"class A {}\n").unwrap();
+    let doc = f.docs.open(&path).unwrap();
+    let mut defaults = f.docs.file_defaults();
+    defaults.editorconfig = false;
+    f.docs.set_file_defaults(defaults);
+
+    fs::write(&path, b"class A { int changed; }\n").unwrap();
+    f.docs.sync_from_disk();
+
+    assert_eq!(f.docs.snapshot(doc.id).unwrap().encoding, "gbk");
+}
+
+#[test]
+fn a_file_declared_utf8_that_is_not_utf8_is_decoded_with_the_project_encoding() {
+    let f = fixture();
+    latin_project(&f);
+    fs::write(f.root.join(".editorconfig"), "root = true\n[*.java]\ncharset = utf-8\n").unwrap();
+    let path = f.root.join("A.java");
+    fs::write(&path, b"// a\xe7\xe3o \xa4\n").unwrap();
+
+    let doc = f.docs.open(&path).unwrap();
+
+    assert_eq!((doc.text.as_str(), doc.encoding.as_str()), ("// ação €\n", "iso-8859-15"));
+}
+
+/// `[editor.encodings.mappings]` as the host hands it over: project paths with their labels.
+fn encoding_mappings(f: &Fixture, entries: &[(&str, &str)]) {
+    let mut defaults = f.docs.file_defaults();
+    defaults.mappings = entries.iter().map(|(rel, label)| (in_root(f, rel), (*label).to_owned())).collect();
+    f.docs.set_file_defaults(defaults);
+}
+
+fn in_root(f: &Fixture, rel: &str) -> PathBuf {
+    rel.split('/').fold(f.root.clone(), |path, segment| path.join(segment))
+}
+
+#[test]
+fn encoding_mapping_of_a_file_survives_closing_and_reopening_it() {
+    let f = fixture();
+    let path = f.root.join("A.java");
+    fs::write(&path, "// ação\n").unwrap();
+    let doc = f.docs.open(&path).unwrap();
+    assert_eq!(doc.encoding, "utf-8");
+    f.docs.set_encoding(doc.id, "iso-8859-15", true).unwrap();
+    let chosen = f.docs.snapshot(doc.id).unwrap();
+    assert_eq!(chosen.text, "// aÃ§Ã£o\n");
+    f.docs.close(doc.id);
+
+    encoding_mappings(&f, &[("A.java", "iso-8859-15")]);
+    let reopened = f.docs.open(&path).unwrap();
+    assert_eq!((reopened.encoding.as_str(), reopened.text.as_str()), ("iso-8859-15", chosen.text.as_str()));
+    // A later change on disk is read in the remembered encoding too.
+    fs::write(&path, b"// a\xe7\xe3o \xa4\n").unwrap();
+    f.docs.on_disk_changed(std::slice::from_ref(&path));
+    let reloaded = f.docs.snapshot(reopened.id).unwrap();
+    assert_eq!((reloaded.encoding.as_str(), reloaded.text.as_str()), ("iso-8859-15", "// ação €\n"));
+    assert_eq!(f.docs.load_file(&path).unwrap().encoding, "iso-8859-15", "closed-file readers agree");
+}
+
+#[test]
+fn encoding_mapping_of_a_file_to_utf8_holds_in_a_latin_project() {
+    let f = fixture();
+    latin_project(&f);
+    let path = f.root.join("A.java");
+    fs::write(&path, b"class A {}\n").unwrap();
+    encoding_mappings(&f, &[("A.java", "utf-8")]);
+
+    let doc = f.docs.open(&path).unwrap();
+    assert_eq!(doc.encoding, "utf-8");
+    f.docs.edit(doc.id, doc.version, change(0, 0, "// é\n")).unwrap();
+    f.docs.save(doc.id).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), "// é\nclass A {}\n".as_bytes());
+}
+
+#[test]
+fn encoding_mapping_of_a_file_beats_editorconfig_and_a_folder_mapping_loses_to_it() {
+    let f = fixture();
+    let mut defaults = f.docs.file_defaults();
+    defaults.project_fallback = "gbk".into();
+    f.docs.set_file_defaults(defaults);
+    fs::write(f.root.join(".editorconfig"), "root = true\n[*.java]\ncharset = latin1\nend_of_line = crlf\n").unwrap();
+    fs::create_dir(f.root.join("src")).unwrap();
+    for name in ["src/A.java", "src/B.java", "src/notes.txt", "other.txt"] {
+        fs::write(in_root(&f, name), b"plain ascii\n").unwrap();
+    }
+    fs::write(in_root(&f, "src/new.txt"), b"").unwrap();
+    fs::write(in_root(&f, "src/latin.txt"), b"a\xe7\xe3o \xa4\n").unwrap();
+    encoding_mappings(&f, &[("src", "iso-8859-15"), ("src/A.java", "koi8-r")]);
+    let open = |name: &str| f.docs.open(&in_root(&f, name)).unwrap();
+
+    let file = open("src/A.java");
+    assert_eq!(file.encoding, "koi8-r", "the file's own mapping beats .editorconfig");
+    assert_eq!(file.line_ending, LineEnding::CrLf, ".editorconfig still sets the rest");
+    assert_eq!(open("src/B.java").encoding, "windows-1252", ".editorconfig beats the folder mapping");
+    assert_eq!(open("src/notes.txt").encoding, "iso-8859-15", "the folder mapping beats the project encoding");
+    assert_eq!(open("src/new.txt").encoding, "iso-8859-15", "a new file takes its folder's encoding");
+    assert_eq!(open("other.txt").encoding, "gbk");
+    let latin = open("src/latin.txt");
+    assert_eq!((latin.encoding.as_str(), latin.text.as_str()), ("iso-8859-15", "ação €\n"));
+}
+
+#[test]
+fn encoding_mapping_of_a_folder_is_left_out_where_editorconfig_sets_the_charset() {
+    let f = fixture();
+    let mut defaults = f.docs.file_defaults();
+    defaults.project_fallback = "gbk".into();
+    f.docs.set_file_defaults(defaults);
+    fs::write(f.root.join(".editorconfig"), "root = true\n[*.java]\ncharset = latin1\n").unwrap();
+    fs::create_dir(f.root.join("src")).unwrap();
+    let path = in_root(&f, "src/B.java");
+    fs::write(&path, b"// \xd6\xd0\n").unwrap();
+    let unmapped = f.docs.open(&path).unwrap();
+    f.docs.close(unmapped.id);
+
+    encoding_mappings(&f, &[("src", "koi8-r")]);
+    let mapped = f.docs.open(&path).unwrap();
+    assert_eq!((mapped.encoding, mapped.text), (unmapped.encoding, unmapped.text));
+    assert_eq!(f.docs.load_file(&path).unwrap().encoding, "windows-1252", "closed-file readers agree");
+}
+
+#[test]
+fn encoding_mapping_a_file_no_longer_decodes_in_falls_back_to_detection() {
+    let f = fixture();
+    latin_project(&f);
+    let path = f.root.join("A.java");
+    fs::write(&path, b"// a\xe7\xe3o\n").unwrap();
+    encoding_mappings(&f, &[("A.java", "utf-8")]);
+
+    let doc = f.docs.open(&path).unwrap();
+    assert_eq!((doc.encoding.as_str(), doc.text.as_str()), ("iso-8859-15", "// ação\n"));
+}
+
+#[test]
+fn without_encoding_mappings_files_open_as_before() {
+    let f = fixture();
+    let settings = ide_core::settings::Settings::default();
+    f.docs.set_file_defaults(ide_workspace::FileDefaults::from_settings(&settings, Some(&f.root)));
+    assert!(f.docs.file_defaults().mappings.is_empty());
+    for (name, bytes) in [
+        ("ascii.java", &b"class A {}\n"[..]),
+        ("utf8.java", "// ação\n".as_bytes()),
+        ("latin.java", &b"// a\xe7\xe3o de gra\xe7a, cora\xe7\xe3o\n"[..]),
+        ("empty.java", &b""[..]),
+    ] {
+        let path = f.root.join(name);
+        fs::write(&path, bytes).unwrap();
+        let detected = ide_vfs::load_text(&path).unwrap();
+        let doc = f.docs.open(&path).unwrap();
+        assert_eq!((doc.encoding, doc.text), (detected.encoding, detected.text), "{name}");
+    }
+}
+
+fn disk_conflicts(f: &Fixture, path: &Path) -> usize {
+    let path = path.to_string_lossy();
+    f.events.lock().iter().filter(|e| matches!(e, IdeEvent::DocDiskConflict { path: p, .. } if *p == path)).count()
+}
+
+#[test]
+fn a_file_replaced_by_binary_content_keeps_its_text_and_reports_the_change() {
+    // Valid UTF-8 and windows-1252, so only the binary check can tell it apart from text.
+    let binary = b"\x7FELF\x02\x01\x01\x00\x00\x00binary\x00".to_vec();
+    let mut failures = Vec::new();
+    for case in ["chosen", "remembered", "remembered, not text on open", "ide operation"] {
+        let f = fixture();
+        let path = f.root.join("notes.txt");
+        fs::write(&path, b"caf\xe9\n").unwrap();
+        match case {
+            "remembered" => encoding_mappings(&f, &[("notes.txt", "windows-1252")]),
+            // The file is not UTF-8, so it opens detected; reloads still try the mapping first.
+            "remembered, not text on open" => encoding_mappings(&f, &[("notes.txt", "utf-8")]),
+            _ => {}
+        }
+        let doc = f.docs.open(&path).unwrap();
+        if case == "chosen" {
+            f.docs.set_encoding(doc.id, "windows-1252", true).unwrap();
+        }
+        let before = f.docs.snapshot(doc.id).unwrap();
+        fs::write(&path, &binary).unwrap();
+        if case == "ide operation" {
+            f.docs.sync_after_disk_change();
+        } else {
+            f.docs.on_disk_changed(std::slice::from_ref(&path));
+        }
+        let after = f.docs.snapshot(doc.id).unwrap();
+        // The same disk state again, through every sync path: reported once.
+        f.docs.on_disk_changed(std::slice::from_ref(&path));
+        f.docs.sync_after_disk_change();
+        f.docs.sync_from_disk();
+        let conflicts = disk_conflicts(&f, &path);
+        f.docs.edit(doc.id, after.version, change(0, 0, "x")).unwrap();
+        let autosaved = f.docs.autosave(doc.id).unwrap();
+        let on_disk = fs::read(&path).unwrap();
+        if after.text != before.text || after.dirty || conflicts != 1 || autosaved || on_disk != binary {
+            failures.push(format!(
+                "{case}: text {:?} dirty {} conflicts {conflicts} autosaved {autosaved} disk kept {}",
+                after.text,
+                after.dirty,
+                on_disk == binary
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+fn nul_bytes_written_under_a_chosen_encoding_are_reported_and_can_be_loaded() {
+    let f = fixture();
+    let path = f.root.join("notes.txt");
+    fs::write(&path, "key=value\n").unwrap();
+    let doc = f.docs.open(&path).unwrap();
+    f.docs.set_encoding(doc.id, "windows-1252", true).unwrap();
+    fs::write(&path, b"key\0value\n").unwrap();
+    f.docs.on_disk_changed(std::slice::from_ref(&path));
+    assert_eq!(f.docs.snapshot(doc.id).unwrap().text, "key=value\n");
+    assert_eq!(disk_conflicts(&f, &path), 1);
+    f.docs.discard_and_reload(doc.id).unwrap();
+    let loaded = f.docs.snapshot(doc.id).unwrap();
+    assert_eq!((loaded.text.as_str(), loaded.dirty), ("key\0value\n", false));
+}
+
+#[test]
+fn a_utf16_document_reloads_mostly_non_ascii_text_without_a_bom() {
+    let utf16 = |text: &str| text.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+    // A NUL byte outside the ASCII-heavy UTF-16 pattern: the head check alone calls it binary.
+    let (first, changed) = (utf16("plain 中文\n"), utf16("中文中文中文\n"));
+    assert!(ide_vfs::looks_binary(&changed));
+    for remembered in [false, true] {
+        let f = fixture();
+        let path = f.root.join("wide.txt");
+        fs::write(&path, &first).unwrap();
+        if remembered {
+            encoding_mappings(&f, &[("wide.txt", "utf-16le")]);
+        }
+        let doc = f.docs.open(&path).unwrap();
+        if remembered {
+            assert_eq!(doc.text, "plain 中文\n");
+        } else {
+            f.docs.set_encoding(doc.id, "utf-16le", true).unwrap();
+        }
+        fs::write(&path, &changed).unwrap();
+        f.docs.on_disk_changed(std::slice::from_ref(&path));
+        let reloaded = f.docs.snapshot(doc.id).unwrap();
+        assert_eq!(
+            (reloaded.text.as_str(), reloaded.encoding.as_str()),
+            ("中文中文中文\n", "utf-16le"),
+            "{remembered}"
+        );
+    }
+}
+
+#[test]
+fn a_file_opened_as_text_despite_nul_bytes_keeps_reloading() {
+    let f = fixture();
+    let path = f.root.join("dump.txt");
+    fs::write(&path, b"key\0value\n").unwrap();
+    encoding_mappings(&f, &[("dump.txt", "windows-1252")]);
+    assert!(ide_vfs::looks_binary(b"key\0other value\n"));
+    let doc = f.docs.open(&path).unwrap();
+    assert_eq!(doc.text, "key\0value\n");
+    fs::write(&path, b"key\0other value\n").unwrap();
+    f.docs.on_disk_changed(std::slice::from_ref(&path));
+    assert_eq!(f.docs.snapshot(doc.id).unwrap().text, "key\0other value\n");
+    assert_eq!(disk_conflicts(&f, &path), 0);
+}
+
+#[test]
+fn a_detected_text_file_replaced_by_binary_content_is_reported_and_not_autosaved() {
+    let binary = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00".to_vec();
+    let mut failures = Vec::new();
+    for dirty in [false, true] {
+        let f = fixture();
+        let path = f.root.join("notes.txt");
+        fs::write(&path, "hello\n").unwrap();
+        let doc = f.docs.open(&path).unwrap();
+        if dirty {
+            f.docs.edit(doc.id, doc.version, change(0, 0, "x")).unwrap();
+        }
+        let before = f.docs.snapshot(doc.id).unwrap();
+        fs::write(&path, &binary).unwrap();
+        // The file watcher's path, as the editor sees it: reported on the first event, and
+        // the next edit is not autosaved over the file.
+        f.docs.on_disk_changed(std::slice::from_ref(&path));
+        let reported = disk_conflicts(&f, &path);
+        let after = f.docs.snapshot(doc.id).unwrap();
+        f.docs.edit(doc.id, after.version, change(0, 0, "y")).unwrap();
+        let autosaved = f.docs.autosave(doc.id).unwrap();
+        let on_disk = fs::read(&path).unwrap();
+        // The same disk state again, through every sync path: reported once.
+        f.docs.on_disk_changed(std::slice::from_ref(&path));
+        f.docs.sync_after_disk_change();
+        f.docs.sync_from_disk();
+        let conflicts = disk_conflicts(&f, &path);
+        if after.text != before.text || reported != 1 || conflicts != 1 || autosaved || on_disk != binary {
+            failures.push(format!(
+                "dirty {dirty}: text {:?} reported {reported} conflicts {conflicts} autosaved {autosaved} disk kept {}",
+                after.text,
+                on_disk == binary
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// A file deleted outside the editor is not recreated by an autosave.
+#[test]
+fn autosave_does_not_recreate_a_deleted_file() {
+    let f = fixture();
+    let path = f.root.join("gone.txt");
+    fs::write(&path, "old\n").unwrap();
+    let id = f.docs.open(&path).unwrap().id;
+    f.docs.edit(id, 0, change(0, 0, "x")).unwrap();
+    fs::remove_file(&path).unwrap();
+    let _ = f.docs.autosave(id);
+    assert!(!path.exists());
+    assert!(f.docs.is_dirty(id).unwrap());
+    // Saving it explicitly recreates it.
+    f.docs.save(id).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "xold\n");
+}
+
+/// The refused autosave reports the same conflict as an external write, and autosave works
+/// again once the user has saved the file back.
+#[test]
+fn a_deleted_file_is_reported_as_a_disk_conflict_until_saved() {
+    let f = fixture();
+    let path = f.root.join("gone.txt");
+    fs::write(&path, "old\n").unwrap();
+    let id = f.docs.open(&path).unwrap().id;
+    f.docs.edit(id, 0, change(0, 0, "x")).unwrap();
+    fs::remove_file(&path).unwrap();
+    assert!(!f.docs.autosave(id).unwrap());
+    assert!(!f.docs.autosave(id).unwrap());
+    assert!(!path.exists());
+    assert_eq!(
+        f.events.lock().iter().filter(|e| matches!(e, IdeEvent::DocDiskConflict { doc, .. } if *doc == id)).count(),
+        1
+    );
+    f.docs.save(id).unwrap();
+    f.docs.edit(id, 1, change(0, 0, "y")).unwrap();
+    assert!(f.docs.autosave(id).unwrap());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "yxold\n");
 }

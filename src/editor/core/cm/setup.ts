@@ -2,7 +2,7 @@
  * The base extension set of every text editor, with compartments for the
  * parts that change at runtime (language, settings, contributions).
  */
-import { Compartment, EditorState, Facet, Prec, type Extension, type Range } from "@codemirror/state";
+import { Compartment, EditorState, Facet, Prec, type StateEffect, type Extension, type Range } from "@codemirror/state";
 import {
   Decoration,
   EditorView,
@@ -23,7 +23,6 @@ import {
 } from "@codemirror/language";
 import { history, indentWithTab } from "@codemirror/commands";
 import { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
-import { highlightSelectionMatches } from "@codemirror/search";
 import type { EditorConfigProps } from "@/bindings";
 import type { EditorSettings } from "@/platform/ipc";
 import { editorPrefs, lineCommentStyleFor, type EditorExtras } from "@/platform/editorSettings";
@@ -33,18 +32,29 @@ import { distractionFreeWidth, isDistractionFree } from "@/workbench/distraction
 import { openideaHighlightStyle } from "./highlight";
 import { openideaTheme } from "./theme";
 import { caretRowHighlight } from "./caretRow";
+import { selectionMatches } from "./selectionMatches";
 import { changeLane, overviewLane } from "./lanes";
 import { cornerInset } from "./cornerInset";
 import { foldingExtension } from "./folding";
 import { syntaxHighlightField } from "./syntaxHighlight";
 import { indentGuides, rainbowIndentGuides } from "./indentGuides";
 import { rainbowBrackets } from "./rainbowBrackets";
+import { scopeContext } from "./scopeContext";
 import { stickyMaxLines, stickyScroll } from "./stickyScroll";
 import { findExtension } from "./find";
 import { codeLensExtension } from "./codeLens";
 import { iconAreaExtension } from "./iconArea";
 import { renderedDocsExtension } from "./renderedDocs";
-import { caretExtension, fontZoom, methodLinesField, prefsExtension, softWrapActive } from "./prefs";
+import {
+  caretExtension,
+  effectiveAppearance,
+  fontZoom,
+  localAppearanceField,
+  methodLinesField,
+  prefsExtension,
+  softWrapActive,
+  type LocalAppearanceOverride,
+} from "./prefs";
 import { bracketSyntax, commentTokens } from "./languages";
 import { multiCaretMouse } from "./multiCaret";
 import { columnModeExtension } from "./columnMode";
@@ -55,9 +65,12 @@ import { editorBaseKeymap } from "./baseKeymap";
 import { occurrenceSearch } from "./editing";
 import { gutterLineDrag } from "./gutterDrag";
 import { overwriteField } from "./overwrite";
+import { imeSyllableSpaces } from "./imeCommit";
+import { stickySelectionField } from "./stickySelection";
+import { horizontalScrollHold } from "./horizontalScrollHold";
 import { relativeLineNumbers } from "./relativeLineNumbers";
 import { clipboardDocumentPath, clipboardFilesExtension } from "./clipboard";
-import { clipboardHistoryExtension } from "../clipboardHistory";
+import { primarySelectionYield } from "./primarySelection";
 import type { LanguageInfo } from "../backend";
 import { tx } from "@/platform/i18n";
 
@@ -178,6 +191,15 @@ export const formatIndentFacet = Facet.define<EffectiveIndent | null>({
   combine: (values) => [values.find((v) => v !== null) ?? null],
 });
 
+// One theme per set of values: a theme made per call mounts new rules for every editor, and the page restyles.
+const fontThemes = new Map<string, Extension>();
+function fontVarsTheme(vars: Record<string, string>): Extension {
+  const key = JSON.stringify(vars);
+  let theme = fontThemes.get(key);
+  if (!theme) fontThemes.set(key, (theme = EditorView.theme({ "&": vars })));
+  return theme;
+}
+
 export function fontExtension(settings: EditorSettings | undefined): Extension {
   const vars: Record<string, string> = {};
   const prefs = prefsOf(settings);
@@ -202,7 +224,7 @@ export function fontExtension(settings: EditorSettings | undefined): Extension {
     Object.keys(attrs).length ? EditorView.editorAttributes.of(attrs) : [],
     // The same variables as a theme: tooltips (completion, parameter info, hover docs) render
     // in a container outside the editor that carries its theme classes, not its attributes.
-    entries.length ? EditorView.theme({ "&": vars }) : [],
+    entries.length ? fontVarsTheme(vars) : [],
   ];
 }
 
@@ -219,10 +241,11 @@ export function wrapExtension(
   return (override ?? softWrapActive(settings?.softWrap, prefsOf(settings), path)) ? EditorView.lineWrapping : [];
 }
 
-export function stickyExtension(settings: EditorSettings | undefined): Extension {
-  return settings?.stickyScroll === false || isDistractionFree()
+export function stickyExtension(settings: EditorSettings | undefined, language: string): Extension {
+  const { stickyLinesMax, stickyLinesDisabledLanguages } = prefsOf(settings).codeEditing;
+  return settings?.stickyScroll === false || isDistractionFree() || stickyLinesDisabledLanguages.includes(language)
     ? []
-    : [stickyScroll, stickyMaxLines.of(prefsOf(settings).codeEditing.stickyLinesMax)];
+    : [stickyScroll, stickyMaxLines.of(stickyLinesMax)];
 }
 
 const matchingBracket = Decoration.mark({ class: "cm-matchingBracket" });
@@ -238,22 +261,27 @@ function renderMatch(match: MatchResult, state: EditorState): readonly Range<Dec
   return out;
 }
 
-export function heavyExtension(docLength: number, settings?: EditorSettings): Extension {
+export function heavyExtension(
+  docLength: number,
+  settings?: EditorSettings,
+  appearanceOverride?: LocalAppearanceOverride | null,
+): Extension {
   if (docLength > HEAVY_LIMIT) return [];
   const prefs = prefsOf(settings);
+  const appearance = effectiveAppearance(prefs, settings?.showWhitespace, appearanceOverride);
   return [
-    prefs.codeEditing.highlightBraces ? bracketMatching({ renderMatch }) : [],
-    prefs.appearance.indentGuides ? (prefs.appearance.rainbowIndentGuides ? rainbowIndentGuides : indentGuides) : [],
+    prefs.codeEditing.highlightBraces ? [bracketMatching({ renderMatch }), scopeContext] : [],
+    appearance.indentGuides ? (prefs.appearance.rainbowIndentGuides ? rainbowIndentGuides : indentGuides) : [],
     prefs.rainbowBrackets
       ? rainbowBrackets({ ...prefs.rainbowBracketKinds, colors: prefs.rainbowBracketColors, syntax: bracketSyntax() })
       : [],
-    prefs.codeEditing.highlightSelection ? highlightSelectionMatches({ minSelectionLength: 2, maxMatches: 500 }) : [],
+    prefs.codeEditing.highlightSelection ? selectionMatches({ minSelectionLength: 2, maxMatches: 500 }) : [],
   ];
 }
 
-export function lineNumbersExtension(settings: EditorSettings | undefined): Extension {
+export function lineNumbersExtension(settings: EditorSettings | undefined, override?: boolean | null): Extension {
   const a = prefsOf(settings).appearance;
-  if (!a.lineNumbers || isDistractionFree()) return [];
+  if (!(override ?? a.lineNumbers) || isDistractionFree()) return [];
   return a.lineNumberMode === "relative" || a.lineNumberMode === "hybrid"
     ? relativeLineNumbers(a.lineNumberMode === "hybrid")
     : lineNumbers();
@@ -291,6 +319,7 @@ export function prefsFor(o: {
   readOnly: boolean;
   wrapOverride?: boolean | null;
   renderedDocsOverride?: boolean | null;
+  appearanceOverride?: LocalAppearanceOverride | null;
 }): Extension {
   return prefsExtension({
     prefs: prefsOf(o.settings),
@@ -298,6 +327,7 @@ export function prefsFor(o: {
     softWrap: o.settings?.softWrap,
     wrapOverride: o.wrapOverride,
     renderedDocsOverride: o.renderedDocsOverride,
+    appearanceOverride: o.appearanceOverride,
     showWhitespace: o.settings?.showWhitespace,
     hardWrapAt: hardWrapAt(o.settings, o.info),
     readOnly: o.readOnly,
@@ -305,6 +335,36 @@ export function prefsFor(o: {
     language: o.info?.id,
     commentStyle: lineCommentStyleFor(prefsOf(o.settings), o.info?.id),
   });
+}
+
+export interface AppearanceOptions {
+  settings: EditorSettings | undefined;
+  path: string;
+  info: LanguageInfo | undefined;
+  readOnly: boolean;
+  docLength: number;
+  appearanceOverride?: LocalAppearanceOverride | null;
+  wrapOverride?: boolean | null;
+  renderedDocsOverride?: boolean | null;
+}
+
+/** The single reconfiguration path for all four active-editor appearance overrides. */
+export function appearanceEffects(o: AppearanceOptions): StateEffect<unknown>[] {
+  return [
+    compartments.lineNumbers.reconfigure(lineNumbersExtension(o.settings, o.appearanceOverride?.lineNumbers)),
+    compartments.heavy.reconfigure(heavyExtension(o.docLength, o.settings, o.appearanceOverride)),
+    compartments.prefs.reconfigure(
+      prefsFor({
+        settings: o.settings,
+        path: o.path,
+        info: o.info,
+        readOnly: o.readOnly,
+        appearanceOverride: o.appearanceOverride,
+        wrapOverride: o.wrapOverride,
+        renderedDocsOverride: o.renderedDocsOverride,
+      }),
+    ),
+  ];
 }
 
 export function contributionExtensions(ctx: EditorDocContext): Extension {
@@ -371,6 +431,7 @@ const tooltipSpace = tooltips({
 export function baseExtensions(o: SetupOptions): Extension {
   return [
     tooltipSpace,
+    localAppearanceField,
     compartments.font.of(fontExtension(o.settings)),
     openideaTheme,
     compartments.lineNumbers.of(lineNumbersExtension(o.settings)),
@@ -389,10 +450,13 @@ export function baseExtensions(o: SetupOptions): Extension {
     visibleGoalColumns,
     occurrenceSearch,
     overwriteField,
+    imeSyllableSpaces,
+    stickySelectionField,
+    horizontalScrollHold,
     gutterLineDrag,
-    clipboardHistoryExtension,
     clipboardDocumentPath.of(o.ctx.path),
     clipboardFilesExtension,
+    primarySelectionYield,
     indentOnInput(),
     syntaxHighlightField,
     syntaxHighlighting(openideaHighlightStyle),
@@ -419,7 +483,7 @@ export function baseExtensions(o: SetupOptions): Extension {
     compartments.indent.of(indentExtension(o.indent ?? effectiveIndent(o.settings, o.info), o.formatIndent)),
     compartments.readOnly.of(readOnlyExtension(o.ctx.readOnly)),
     compartments.wrap.of(wrapExtension(o.settings, o.ctx.path, o.wrapOverride)),
-    compartments.sticky.of(stickyExtension(o.settings)),
+    compartments.sticky.of(stickyExtension(o.settings, o.ctx.language)),
     compartments.heavy.of(heavyExtension(o.docLength, o.settings)),
     compartments.prefs.of(
       prefsFor({

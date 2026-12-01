@@ -25,15 +25,18 @@ import { isSubmenuAim, type MenuPointer } from "./menuAim";
 
 export type MenuItem =
   | { kind: "separator" }
-  | { kind: "header"; label: string; asTitle?: boolean }
+  | { kind: "header"; label: string; asTitle?: boolean; verbatim?: boolean }
   | {
       kind: "action";
       action: string;
       arg?: unknown;
       label?: string;
+      /** The label is data (e.g. a shell path): shown as is, never looked up in the catalog. */
+      verbatim?: boolean;
       /** A check mark in this state instead of the action's own `toggled` (one row per argument). */
       checked?: boolean;
-      icon?: IconName | (string & {});
+      /** Overrides the action's icon; `null` shows the row without one. */
+      icon?: IconName | (string & {}) | null;
       disabled?: boolean;
     }
   | {
@@ -42,6 +45,8 @@ export type MenuItem =
       label: string;
       /** User text (e.g. a past query): shown as is, never looked up in the catalog. */
       verbatim?: boolean;
+      /** Keep the end of a long label visible when the menu has to truncate it. */
+      preserveLabelEnd?: boolean;
       icon?: IconName | (string & {});
       shortcut?: string;
       disabled?: boolean;
@@ -66,6 +71,7 @@ interface Resolved {
   kind: "item" | "separator" | "header" | "title";
   key: string;
   label: string;
+  preserveLabelEnd?: boolean;
   icon?: string;
   shortcut?: string;
   disabled?: boolean;
@@ -89,7 +95,11 @@ export function resolveMenuItems(items: MenuItem[]): Resolved[] {
       return;
     }
     if (item.kind === "header") {
-      out.push({ kind: item.asTitle ? "title" : "header", key: `h${i}`, label: tx(item.label) });
+      out.push({
+        kind: item.asTitle ? "title" : "header",
+        key: `h${i}`,
+        label: item.verbatim ? item.label : tx(item.label),
+      });
       return;
     }
     if (item.kind === "action") {
@@ -98,8 +108,8 @@ export function resolveMenuItems(items: MenuItem[]): Resolved[] {
       out.push({
         kind: "item",
         key: typeof item.arg === "string" ? `${item.action}|${item.arg}` : item.action,
-        label: tx(item.label) ?? a.title,
-        icon: item.icon ?? a.icon,
+        label: (item.verbatim ? item.label : tx(item.label)) ?? a.title,
+        icon: item.icon === null ? undefined : (item.icon ?? a.icon),
         shortcut: shortcutLabel(item.action),
         disabled: !!item.disabled || !isActionEnabled(a, undefined, item.arg),
         checked: item.checked ?? actionToggled(a),
@@ -115,6 +125,14 @@ export function resolveMenuItems(items: MenuItem[]): Resolved[] {
     });
   });
   while (out.length && out[out.length - 1]!.kind === "separator") out.pop();
+  // One action can appear several times with object args (Run with Coverage, Profile… all run
+  // `run.withExecutor`): suffix repeats so React keys stay unique.
+  const seen = new Map<string, number>();
+  for (const r of out) {
+    const n = seen.get(r.key) ?? 0;
+    seen.set(r.key, n + 1);
+    if (n) r.key = `${r.key}#${n}`;
+  }
   return out;
 }
 
@@ -386,6 +404,8 @@ export function MenuList({
             </div>
           );
         const hasSub = !!r.submenu;
+        const characters = r.preserveLabelEnd ? Array.from(r.label) : [];
+        const split = characters.length > 24 ? characters.length - 12 : 0;
         return (
           <Fragment key={r.key}>
             <button
@@ -394,6 +414,7 @@ export function MenuList({
               }}
               type="button"
               role={r.checked !== undefined ? "menuitemcheckbox" : "menuitem"}
+              aria-label={split ? r.label : undefined}
               aria-checked={r.checked}
               aria-current={r.current || undefined}
               aria-disabled={r.disabled || undefined}
@@ -426,8 +447,15 @@ export function MenuList({
                   {r.checked ? <Icon name="check" size={13} /> : r.icon ? <Icon name={r.icon} size={14} /> : null}
                 </span>
               )}
-              <span className={styles.label} title={r.hint ? undefined : r.label}>
-                {r.label}
+              <span className={clsx(styles.label, split > 0 && styles.splitLabel)} title={r.hint ? undefined : r.label}>
+                {split ? (
+                  <>
+                    <span className={styles.labelStart}>{characters.slice(0, split).join("")}</span>
+                    <span className={styles.labelEnd}>{characters.slice(split).join("")}</span>
+                  </>
+                ) : (
+                  r.label
+                )}
               </span>
               {r.shortcut && (
                 <span className={styles.shortcut} title={r.shortcut}>
@@ -478,6 +506,7 @@ export interface MenuProps {
   title?: string;
   iconColumn?: boolean;
   placement?: Placement;
+  maxWidthOverAnchor?: number;
   "aria-label"?: string;
   /** Numeric mnemonics on the first nine rows; see `MenuList`. */
   numbers?: boolean;
@@ -491,6 +520,7 @@ export function Menu({
   items,
   title,
   placement = "bottom-start",
+  maxWidthOverAnchor,
   iconColumn,
   numbers,
   ...aria
@@ -504,7 +534,12 @@ export function Menu({
       placement={placement}
       role="presentation"
       autoFocus={false}
-      className={clsx(styles.popup, heading && styles.titledPopup)}
+      maxWidthOverAnchor={maxWidthOverAnchor}
+      className={clsx(
+        styles.popup,
+        heading && styles.titledPopup,
+        maxWidthOverAnchor !== undefined && styles.anchorWidthPopup,
+      )}
     >
       {heading && <div className={styles.menuHeading}>{heading}</div>}
       <MenuList
@@ -570,8 +605,12 @@ function textSelection(): Range[] | null {
   if (!sel || sel.isCollapsed || !sel.rangeCount) return null;
   const node = sel.anchorNode;
   const el = node instanceof Element ? node : node?.parentElement;
-  if (!el || el.closest("input, textarea, [contenteditable]:not([contenteditable='false'])")) return null;
+  if (!el || isEditable(el)) return null;
   return Array.from({ length: sel.rangeCount }, (_, i) => sel.getRangeAt(i).cloneRange());
+}
+
+function isEditable(el: Element | null): boolean {
+  return !!el?.closest("input, textarea, [contenteditable]:not([contenteditable='false'])");
 }
 
 /**
@@ -582,6 +621,8 @@ function textSelection(): Range[] | null {
 function restoreSelection(ranges: readonly Range[]) {
   const sel = document.getSelection();
   if (!sel || !sel.isCollapsed) return;
+  // The chosen item moved focus into a field (Quote focuses the composer): its caret wins.
+  if (isEditable(document.activeElement)) return;
   if (!ranges.every((r) => r.startContainer.isConnected && r.endContainer.isConnected)) return;
   sel.removeAllRanges();
   for (const r of ranges) sel.addRange(r);

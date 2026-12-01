@@ -41,7 +41,9 @@ const ICONS = {
   "project-dart": "brands/dart",
   "project-django": "brands/django",
   "project-dotnet": "brands/dotnet",
+  "project-electron": "brands/electron",
   "project-elixir": "brands/elixir",
+  "project-expo": "brands/expo",
   "project-express": "brands/express",
   "project-fastapi": "brands/fastapi",
   "project-flask": "brands/flask",
@@ -68,6 +70,7 @@ const ICONS = {
   "project-sveltekit": "brands/sveltekit",
   "project-swift": "brands/swift",
   "project-symfony": "brands/symfony",
+  "project-vue": "brands/vue",
   "project-zig": "brands/zig",
   // Files & folders
   folder: "nodes/folder",
@@ -125,6 +128,7 @@ const ICONS = {
   "file-vue": "fileTypes/vue",
   "file-svelte": "openidea/fileTypes/svelte",
   "file-jsp": "openidea/fileTypes/jsp",
+  "file-freemarker": "openidea/fileTypes/freemarker",
   "file-astro": "fileTypes/astro",
   "file-yaml": "fileTypes/yaml",
   "file-toml": "fileTypes/toml",
@@ -169,6 +173,7 @@ const ICONS = {
   "file-fsharp": "openidea/fileTypes/fsharp",
   "file-swift": "fileTypes/swiftLang",
   "file-go": "openidea/fileTypes/go",
+  "file-go-test": "openidea/fileTypes/goTest",
   "file-gomod": "openidea/fileTypes/goMod",
   "file-gowork": "openidea/fileTypes/goWork",
   "file-rust": "fileTypes/rust",
@@ -271,14 +276,46 @@ const ICONS = {
   "agent-omp": "openidea/agents/omp",
   "agent-hermes": "openidea/agents/hermes",
   "agent-deepseek-harness": "brands/deepseek",
+  "agent-agoragentic-acp": "openidea/agents/agoragentic-acp",
+  "agent-amp-acp": "openidea/agents/amp-acp",
+  "agent-antigravity-acp": "openidea/agents/antigravity-acp",
+  "agent-autohand": "openidea/agents/autohand",
+  "agent-bob": "openidea/agents/bob",
+  "agent-cline": "openidea/agents/cline",
+  "agent-codebuddy-code": "openidea/agents/codebuddy-code",
+  "agent-cortex-code": "openidea/agents/cortex-code",
+  "agent-corust-agent": "openidea/agents/corust-agent",
+  "agent-crow-cli": "openidea/agents/crow-cli",
+  "agent-deepagents": "openidea/agents/deepagents",
+  "agent-devin": "openidea/agents/devin",
+  "agent-dimcode": "openidea/agents/dimcode",
+  "agent-dirac": "openidea/agents/dirac",
+  "agent-factory-droid": "openidea/agents/factory-droid",
+  "agent-fast-agent": "openidea/agents/fast-agent",
+  "agent-glm-acp-agent": "openidea/agents/glm-acp-agent",
+  "agent-grok-build": "openidea/agents/grok-build",
+  "agent-harn": "openidea/agents/harn",
+  "agent-junie": "openidea/agents/junie",
+  "agent-kilo": "openidea/agents/kilo",
+  "agent-kimchi": "openidea/agents/kimchi",
+  "agent-minimax-code": "openidea/agents/minimax-code",
+  "agent-minion-code": "openidea/agents/minion-code",
+  "agent-muse-code": "openidea/agents/muse-code",
+  "agent-nova": "openidea/agents/nova",
+  "agent-pi-acp": "openidea/agents/pi-acp",
+  "agent-poolside": "openidea/agents/poolside",
+  "agent-sigit": "openidea/agents/sigit",
+  "agent-stakpak": "openidea/agents/stakpak",
+  "agent-vtcode": "openidea/agents/vtcode",
   "toolwindow-maven": "toolwindows/maven",
   "toolwindow-gradle": "toolwindows/gradle",
   "toolwindow-build": "toolwindows/build",
-  // Python environment sources: virtualenv / conda / uv / Poetry, and version managers (pyenv, mise, asdf).
+  // Python environment sources: virtualenv / conda / uv / Poetry / Hatch, and version managers (pyenv, mise, asdf).
   "python-venv": "openidea/python/venv",
   "python-conda": "openidea/python/conda",
   "python-uv": "openidea/python/uv",
   "python-poetry": "openidea/python/poetry",
+  "python-hatch": "openidea/python/hatch",
   "python-versions": "openidea/python/versions",
   // General UI
   "chevron-right": "general/chevronRight",
@@ -308,6 +345,7 @@ const ICONS = {
   refresh: "general/refresh",
   quote: "openidea/general/quote",
   settings: "general/settings",
+  "project-structure": "general/projectStructure",
   help: "openidea/general/help",
   "page-first": "openidea/general/pageFirst",
   "page-last": "openidea/general/pageLast",
@@ -331,6 +369,7 @@ const ICONS = {
   "actual-size": "openidea/general/actualZoom",
   chessboard: "openidea/general/chessboard",
   eyedropper: "openidea/general/eyedropper",
+  archive: "openidea/general/archive",
   minimize: "general/openInToolWindow",
   "main-menu": "openidea/general/mainMenu",
   "window-minimize": "openidea/general/windowMinimize",
@@ -404,6 +443,7 @@ const ICONS = {
   "db-sqlite": "openidea/database/sqlite",
   "db-postgres": "openidea/database/postgres",
   "db-clickhouse": "openidea/database/clickhouse",
+  "db-duckdb": "openidea/database/duckdb",
   "db-mysql": "openidea/database/mysql",
   "db-sqlserver": "openidea/database/sqlserver",
   "db-oracle": "openidea/database/oracle",
@@ -423,6 +463,8 @@ const ICONS = {
   export: "openidea/general/export",
   artifact: "openidea/general/artifact",
   web: "openidea/general/web",
+  remote: "openidea/general/remote",
+  "file-new": "openidea/general/newFile",
   "browser-chrome": "openidea/browsers/chrome",
   "browser-chromium": "openidea/browsers/chromium",
   "browser-firefox": "openidea/browsers/firefox",
@@ -460,6 +502,8 @@ const ICONS = {
   "toolwindow-flutter-devtools": "flutter/devTools",
   "toolwindow-flutter-deep-links": "flutter/deepLinks",
   "toolwindow-flutter-extensions": "flutter/extensions",
+  "toolwindow-flutter-property-editor": "flutter/propertyEditor",
+  "toolwindow-flutter-widget-preview": "flutter/widgetPreview",
   "gutter-navigate": "general/autoscrollToSource",
   "gutter-run": "gutter/run",
   "gutter-run-all": "actions/runAll",
@@ -473,6 +517,7 @@ const ICONS = {
   "gutter-javadoc-edit": "gutter/javadocEdit",
   stop: "run/stop",
   rerun: "run/rerun",
+  "rerun-automatically": "actions/rerunAutomatically",
   "hot-reload": "openidea/general/hotReload",
   "rerun-filled": "run/rerun_stroke",
   "restart-debug": "run/restartDebug",
@@ -483,6 +528,7 @@ const ICONS = {
   "thread-running": "openidea/debugger/threadRunning",
   "thread-suspended": "openidea/debugger/threadSuspended",
   "thread-breakpoint": "openidea/debugger/threadBreakpoint",
+  "thread-dump": "openidea/debugger/threadDump",
   "step-over": "run/stepOver",
   "step-into": "run/stepInto",
   "step-out": "run/stepOut",
@@ -537,6 +583,8 @@ const ICONS = {
   "vcs-outgoing": "vcs/changesPush@12x12",
   diff: "vcs/diff",
   revert: "vcs/revert",
+  patch: "vcs/patch",
+  "cherry-pick": "vcs/cherryPick",
   // The merge tool's own controls (IntelliJ's AllIcons.Diff)
   "diff-side-by-side": "diff/sideBySide",
   "diff-unified": "diff/unified",
@@ -1067,7 +1115,7 @@ const FILE_NAMES = table({
   "file-makefile": "makefile gnumakefile bsdmakefile makefile.am makefile.in kbuild",
   "file-cmake": "cmakelists.txt cmakecache.txt",
   "file-perl": "makefile.pl build.pl cpanfile",
-  "file-git": ".gitattributes .gitmodules .gitconfig .git-blame-ignore-revs .mailmap",
+  "file-git": ".gitattributes .gitmodules .gitconfig .git-blame-ignore-revs .mailmap .worktreeinclude",
   "file-ignored":
     ".gitignore .gitignore_global .dockerignore .npmignore .prettierignore .eslintignore .stylelintignore .hgignore .ignore .rgignore " +
     ".fdignore .helmignore .vscodeignore .gcloudignore .slugignore .cfignore .bzrignore .containerignore",
@@ -1130,18 +1178,20 @@ const EXT_ICONS = table({
   "file-vue": "vue",
   "file-svelte": "svelte",
   "file-jsp": "jsp jspx jspf jsph tag tagf tagx",
+  "file-freemarker": "ftl ftlh ftlx",
   "file-astro": "astro",
-  "file-json": "json jsonc json5 jsonl ndjson geojson topojson webmanifest har avsc code-workspace code-snippets map",
+  "file-json":
+    "json jsonc json5 jsonl ndjson geojson topojson webmanifest har avsc code-workspace code-snippets map uproject uplugin",
   "file-md": "md mdx markdown mdown mkd mkdn mdwn ronn workbook",
   "file-word": "doc docx rtf odt",
   "file-pdf": "pdf",
   "file-rst": "rst",
-  "file-yaml": "yaml yml gotmpl",
+  "file-yaml": "yaml yml",
   "file-toml": "toml",
   "file-text": "txt text",
   "file-log": "log",
   "file-csv": "csv tsv",
-  "file-html": "html htm shtml html.tmpl djhtml",
+  "file-html": "html htm shtml html.tmpl djhtml jinja jinja2 j2",
   "file-xhtml": "xhtml",
   "file-css": "css pcss postcss",
   "file-less": "less",
@@ -1183,7 +1233,7 @@ const EXT_ICONS = table({
   "file-csharp": "cs csx",
   "file-fsharp": "fs fsi fsx",
   "file-swift": "swift swiftinterface",
-  "file-go": "go",
+  "file-go": "go gotmpl tmpl",
   "file-rust": "rs",
   "file-ruby": "rb rake gemspec ru rbi jbuilder podspec erb rhtml",
   "file-lua": "lua luau rockspec",
@@ -1221,6 +1271,8 @@ const EXT_ICONS = table({
 
 /** Source files for languages without a file-type icon. */
 const CODE_EXT = new Set(["nim", "wit", "wat", "sol", "v", "sv"]);
+const JINJA_EXT = new Set(["jinja", "jinja2", "j2"]);
+const GENERIC_ICONS: ReadonlySet<IconName> = new Set(["file-text", "file-unknown", "file-code"]);
 
 let iconOverride: ((fileName: string) => IconName | null) | null = null;
 
@@ -1277,12 +1329,19 @@ export function fileIconName(fileName: string, path: string | null = null): Icon
   }
   const themed = fileIconTheme?.file(fileName, path);
   if (themed) return themed as IconName;
+  // A file `go test` builds as a test: the name is case-sensitive, and `_…` / `.…` files are ignored.
+  if (/^[^._].*_test\.go$/.test(fileName)) return "file-go-test";
   const lower = fileName.toLowerCase();
   const named = FILE_NAMES[lower] ?? NAME_PATTERNS.find(([re]) => re.test(lower))?.[1];
   if (named) return named;
   const dot = lower.lastIndexOf(".");
   if (dot <= 0) return "file-text";
   const ext = lower.slice(dot + 1);
+  // A Jinja2 template has the icon of what it renders (`nginx.conf.j2`); HTML when the name doesn't tell.
+  if (JINJA_EXT.has(ext)) {
+    const inner = fileIconName(fileName.slice(0, dot));
+    if (!GENERIC_ICONS.has(inner)) return inner;
+  }
   const prev = lower.lastIndexOf(".", dot - 1);
   const ext2 = prev > 0 ? lower.slice(prev + 1) : undefined;
   const icon = (ext2 && EXT_ICONS[ext2]) || EXT_ICONS[ext];

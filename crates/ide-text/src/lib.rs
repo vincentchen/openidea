@@ -36,6 +36,15 @@ impl LineEnding {
         }
     }
 
+    /// The serialized form (`serde(rename_all = "camelCase")`) the frontend's `LineEnding` uses.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Lf => "lf",
+            Self::CrLf => "crLf",
+            Self::Cr => "cr",
+        }
+    }
+
     /// The dominant line ending of `text`; ties and text without any line
     /// break resolve to [`LineEnding::Lf`].
     pub fn detect(text: &str) -> Self {
@@ -266,6 +275,11 @@ impl Document {
             out.push_str(rest);
         }
         out
+    }
+
+    /// Whether both documents hold the same (normalized) text.
+    pub fn same_text(&self, other: &Document) -> bool {
+        self.rope == other.rope
     }
 
     pub fn len_utf16(&self) -> u32 {

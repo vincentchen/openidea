@@ -4,7 +4,8 @@ use super::theme::ThemeDef;
 use ide_extension::package::PluginIcon;
 use ide_extension::{CapabilityInfo, ContributionInfo, UiContribution};
 pub use ide_plugin::{
-    ActionPerformed, ActionSource, EventKind, NotificationLevel, PickItem, Prompt, StatusItem, WorkbenchEvent,
+    ActionPerformed, ActionSource, CaretMoved, EventKind, NotificationLevel, PickItem, Prompt, StatusItem,
+    WorkbenchEvent,
 };
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -69,6 +70,24 @@ pub struct PluginJavaAgent {
     pub jdk: Option<String>,
     /// The jar still has the hash recorded when `java.agent` was granted.
     pub approved: bool,
+    /// The title of the executor the agent is bound to (API 1.18): "Run with <title>" and
+    /// "Debug with <title>" launch with it; other launches leave it out.
+    #[serde(default)]
+    pub executor: Option<String>,
+}
+
+/// A `net:setting:` grant's host for Settings › Plugins: the approved one while the setting holds it, else the pending one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginNetSetting {
+    /// The setting key the host comes from (`server` of `net:setting:server`).
+    pub setting: String,
+    /// Plain HTTP (`net.http:setting:`) instead of HTTPS (and loopback HTTP).
+    pub http: bool,
+    /// The approved host, while the setting still holds it.
+    pub host: Option<String>,
+    /// The host the setting holds now when it is not the approved one.
+    pub pending: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Type)]
@@ -78,9 +97,13 @@ pub struct PluginInfo {
     pub name: String,
     pub version: String,
     pub description: String,
+    #[serde(default)]
+    pub description_locales: BTreeMap<String, String>,
     pub authors: Vec<String>,
     pub homepage: Option<String>,
     pub change_notes: Option<String>,
+    #[serde(default)]
+    pub change_notes_locales: BTreeMap<String, String>,
     pub icon: Option<PluginIcon>,
     /// The Java agent this plugin declares, and whether it is still approved.
     pub java_agent: Option<PluginJavaAgent>,
@@ -96,6 +119,8 @@ pub struct PluginInfo {
     /// HTTPS hosts the user allowed through `net:ask` ("always allow"),
     /// none of them declared by the manifest; each can be revoked.
     pub net_hosts: Vec<String>,
+    /// Setting-derived hosts (`net:setting:`), approved in Settings, listed next to the `net:ask` ones.
+    pub net_settings: Vec<PluginNetSetting>,
     /// What it contributes while live (point + label).
     pub contributions: Vec<ContributionInfo>,
     /// `activation` events of the manifest.
@@ -186,9 +211,13 @@ pub struct CatalogPlugin {
     pub name: String,
     pub version: String,
     pub description: String,
+    #[serde(default)]
+    pub description_locales: BTreeMap<String, String>,
     pub authors: Vec<String>,
     pub homepage: Option<String>,
     pub change_notes: Option<String>,
+    #[serde(default)]
+    pub change_notes_locales: BTreeMap<String, String>,
     pub icon: Option<PluginIcon>,
     /// Package directory; install with `install_from_dir(path)`.
     pub path: ide_core::IpcPath,
@@ -248,8 +277,9 @@ pub enum PluginEvent {
     /// Complete replacement of one plugin's console highlight rules (empty: none).
     #[serde(rename_all = "camelCase")]
     ConsoleRulesChanged { plugin_id: String, rules: Vec<ide_plugin::ConsoleRule> },
-    /// Open a file in the invoking window.
-    EditorOpen { path: ide_core::IpcPath, selection: Option<ide_core::Range> },
+    /// Open a file in the invoking window; `as_text` in the text editor even when a custom editor claims it.
+    #[serde(rename_all = "camelCase")]
+    EditorOpen { path: ide_core::IpcPath, selection: Option<ide_core::Range>, as_text: bool },
     /// Change selection or scrolling only in this window's already open editor.
     EditorRanges { path: ide_core::IpcPath, ranges: Vec<ide_core::Range>, reveal: bool },
     /// A bounded output channel snapshot, or withdrawal when the plugin stops.
@@ -355,6 +385,10 @@ pub enum PluginEvent {
     /// Bring the tool window of the plugin's view `view` to the front.
     #[serde(rename_all = "camelCase")]
     RevealView { plugin_id: String, view: String },
+    /// Open Settings at the plugin's own page: its settings node (`page` none), the declared
+    /// sub-page `page`, or (`permissions`) Settings › Plugins with its permissions in view.
+    #[serde(rename_all = "camelCase")]
+    OpenSettings { plugin_id: String, page: Option<String>, permissions: bool },
     /// A command needs the window's Commit view: answer with
     /// `plugin_answer_commit(request_id, …)`. Closed like a prompt (`PromptClosed`).
     #[serde(rename_all = "camelCase")]

@@ -50,10 +50,12 @@ Content-Type: application/json
 
 Write `{{name}}` anywhere in the URL, headers or body. A name is looked up in this order:
 
-1. File variables: `@name = value` lines. They apply to the whole file; a later definition wins.
-2. The selected environment in `http-client.private.env.json`.
-3. The selected environment in `http-client.env.json`.
-4. `$shared` in the private file, then `$shared` in the public file.
+1. The selected environment in `http-client.private.env.json`.
+2. The selected environment in `http-client.env.json`.
+3. `$shared` in the private file, then `$shared` in the public file.
+4. File variables: `@name = value` lines. They apply to the whole file; a later definition wins.
+
+So a selected environment overrides a file variable of the same name, as in the JetBrains HTTP Client. With no environment selected, file variables come before `$shared`.
 
 Variables can refer to other variables. A request with an unresolved variable is not sent; the error lists the missing names. Variables inside a file inserted with `<` are not substituted.
 
@@ -126,6 +128,17 @@ OpenIDEA indexes Spring Web endpoints (`@RestController` / `@Controller` classes
 - Generated requests use `http://localhost:<server.port>` plus the context path from `application.properties` or `application.yml` (port 8080 by default). Path variables become `{{var}}`, and a JSON skeleton of the `@RequestBody` type is filled in.
 - Search Everywhere has an **Endpoints** tab.
 - In a `.http` file, URL completion after the method suggests known endpoints.
+
+### Flask and FastAPI
+
+Flask and FastAPI routes are indexed too, from the Python files that import either framework (virtualenvs and excluded folders are skipped):
+
+- Flask: `@app.route(path, methods=[...])`, `@app.get` / `post` / `put` / `patch` / `delete` and `app.add_url_rule(...)`, on the app and on blueprints, with the blueprint's `url_prefix` or the one `register_blueprint(...)` gives it.
+- FastAPI: `@app.get` / `post` / `put` / `patch` / `delete` / `head` / `options` and `@app.api_route(path, methods=[...])`, on the app and on `APIRouter`s, with the router's `prefix` plus the one `include_router(...)` adds, through nested routers and sub-applications (`app.mount(...)`).
+- Blueprints and routers registered from another module are followed through its imports. A path, prefix or method list may be a module constant or a settings attribute (`settings.API_V1_STR` with `settings = Settings()`); a route whose path or prefix is only known at runtime (an f-string, a computed value) is left out rather than shown under a wrong URL.
+- Only decorators on a known app, blueprint or router count, so `@mock.patch(...)` in a test is not a route.
+- Path parameters are written `{name}` (Flask's `<int:id>` becomes `{id}`). The routes show in the **Endpoints** tab of Search Everywhere, complete in `.http` files, and a request URL navigates to its view function.
+- Each route gets an **Open in HTTP Client** gutter icon, which follows the file as you type; the request goes to `http://127.0.0.1:5000` (Flask) or `http://127.0.0.1:8000` (FastAPI).
 
 Plugins can contribute endpoints of other frameworks; they get an **Open in HTTP Client** gutter icon.
 

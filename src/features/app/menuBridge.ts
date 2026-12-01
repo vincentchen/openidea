@@ -20,8 +20,12 @@ import {
   useKeymap,
 } from "@/platform/keymap";
 import { useProject } from "@/platform/project";
+import { hiddenMenuEntries, onWorkflowSettingsChange } from "@/platform/workflowSettings";
+import { syncRemoteRecentMenu } from "@/platform/remote";
 import { useContributions, useMenuSlotItems, useStandaloneEditor } from "@/workbench/contributions";
-import { isDistractionFree, useDistractionFree } from "@/workbench/distractionFree";
+import { useDistractionFree } from "@/workbench/distractionFree";
+import { useFullscreen } from "@/workbench/zenMode";
+import { javaFileNameOf, menuLabelParams } from "@/workbench/menuLabels";
 import { orderStatusItems } from "@/workbench/StatusBar";
 import { statusWidgetRows } from "@/workbench/statusBarWidgets";
 import { useToolWindowLayouts } from "@/workbench/toolwindows/layouts";
@@ -101,11 +105,7 @@ export function menuAccelerator(binding: string): string | undefined {
 export function buildMenuConfig(os: HostOs): MenuConfig {
   const labels: Record<string, string> = {};
   // Per-window state some labels follow (View › Appearance › Enter / Exit Distraction Free Mode).
-  const params = {
-    os,
-    distractionFree: isDistractionFree() ? "on" : "off",
-    toolWindows: toolWindowsRestorable() ? "hidden" : "shown",
-  };
+  const params = menuLabelParams(os);
   for (const key of keysWithPrefix("menu.")) labels[key] = t(key, params);
   labels["menu.layout.applyNamed"] = tx("Apply");
   labels["menu.layout.restoreNamed"] = tx("Restore");
@@ -127,6 +127,7 @@ export function buildMenuConfig(os: HostOs): MenuConfig {
     accelerators,
     dynamic: dynamicMenuItems(),
     checked: toggledActions(),
+    hidden: hiddenMenuEntries(),
   };
 }
 
@@ -261,6 +262,7 @@ export function installMenuBridge(): () => void {
     .catch(() => {});
 
   push();
+  syncRemoteRecentMenu();
   const onFocus = () => {
     push();
     pushEnablement(true);
@@ -279,6 +281,10 @@ export function installMenuBridge(): () => void {
     useDistractionFree.subscribe((s, prev) => {
       if (s.active !== prev.active) push();
     }),
+    // View › Appearance › Enter / Exit Zen Mode also follows full screen.
+    useFullscreen.subscribe((s, prev) => {
+      if (s.on !== prev.on && useDistractionFree.getState().active) push();
+    }),
     // Window › Hide All Tool Windows reads "Restore Tool Windows" while it would restore them.
     useToolWindowLayout.subscribe((s, prev) => {
       if (toolWindowsRestorable(s) !== toolWindowsRestorable(prev)) push();
@@ -288,7 +294,10 @@ export function installMenuBridge(): () => void {
     }),
     useToolWindowLayouts.subscribe(push),
     useMenuSlotItems.subscribe(push),
-    useContextKeys.subscribe(() => pushEnablement()),
+    useContextKeys.subscribe((s, prev) => {
+      pushEnablement();
+      if (javaFileNameOf(s.editorPath) !== javaFileNameOf(prev.editorPath)) push();
+    }),
     useActions.subscribe(() => pushEnablement()),
     // Project membership and names also change the Open Recent list.
     useProject.subscribe((s, prev) => {
@@ -297,6 +306,8 @@ export function installMenuBridge(): () => void {
       // View › Appearance check marks and Status Bar Widgets.
       if (s.settings?.appearance !== prev.settings?.appearance) push();
     }),
+    // Settings › Git › Enable Git integration shows or hides the Git menu.
+    onWorkflowSettingsChange((w) => w.vcs.git.enabled, push),
   ];
   return () => {
     disposed = true;

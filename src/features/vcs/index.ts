@@ -4,6 +4,8 @@
  * merge and Local History editors, remote operations.
  */
 import { onWorkflowSettingsChange, workflowSettings } from "@/platform/workflowSettings";
+import { installGitEnabledContext, whileGitEnabled } from "@/platform/gitEnabled";
+import { useTodoSettings } from "@/platform/todo";
 import { editorsFor, registerEditorContribution } from "@/editor/api";
 import {
   notifications,
@@ -11,6 +13,7 @@ import {
   registerEditorKind,
   registerMenuGroup,
   registerOverlay,
+  registerStatusItem,
   registerTitleItem,
   registerToolWindow,
 } from "@/workbench/contributions";
@@ -21,17 +24,30 @@ import { commitWindowFocused, registerVcsActions } from "./actions";
 import { installChangelists } from "./changelists";
 import { registerHistoryActions, trackOperationContext } from "./historyActions";
 import { registerLogPaneActions } from "./logPaneActions";
+import {
+  BRANCH_COMPARISON_KIND,
+  branchComparisonTitle,
+  comparisonPaneIds,
+  type BranchComparisonData,
+} from "./CompareBranches";
 import { controlLabel, controlOperation, inProgress, installOperationNoticeExpiry } from "./operations";
 import { annotationsShown, blameSlot } from "./blame";
 import { activateRevisionAnnotations } from "./annotateRevisionProvider";
 import { inlineBlame } from "./inlineBlame";
-import { BranchWidget, BranchesPopupHost, useBranchesPopup } from "./BranchWidget";
+import {
+  BranchWidget,
+  BranchesPopupHost,
+  STATUS_BRANCH_WIDGET,
+  StatusBranchWidget,
+  useBranchesPopup,
+} from "./BranchWidget";
 import { SyncCommitsPopupHost } from "./SyncCommitsPopup";
-import { showConflictsDialog, takeContinueWhenResolved } from "./conflictsUi";
+import { clearUnstashConflictNotices, showConflictsDialog } from "./conflictsUi";
 import { registerCompareActions } from "./compare";
 import { activateDiffViewer } from "./diffViewer";
 import { installDiffEditorHost } from "./DiffWindow";
 import { VcsDialogHost } from "./dialogs";
+import { installCloneHandoff } from "./clone";
 import { changeMarkers } from "./gutter";
 import { installHunkPopup } from "./HunkPopup";
 import { LOCAL_HISTORY_KIND } from "./localHistoryKind";
@@ -41,21 +57,39 @@ import { registerLocalHistoryActions } from "./localHistoryActions";
 import { MERGE_KIND, type MergeData } from "./mergeKind";
 import { registerMergeActions } from "./mergeActions";
 import { baseName, stripSlash } from "./model";
-import { installCommitChecks, installDiagnosticsTracking } from "./commitChecks";
-import { installPreparedMessage, useCommit } from "./commitStore";
+import { installCommitChecks } from "./commitChecks";
+import { installDiagnosticsTracking } from "./commitAnalysis";
+import { installPostCommitChecks } from "./postCommitChecks";
+import { installCommitMessages, useCommit } from "./commitStore";
 import { installDraftRevision, provideCommit } from "./commitSelection";
 import { activate as activateConflictBanner } from "./conflictBanner";
+import { registerWorktreeIncludeEditor } from "./worktreeInclude";
 import { activate as activateConflictMarkers } from "./conflictMarkers";
 import { MergeRebaseWidget } from "./MergeRebaseWidget";
 import { installFileConfirmations } from "./confirmations";
 import { installIncomingCheck } from "./incoming";
 import { closeLogTab, installGitLog, selectGitTab, useGitLog } from "./logStore";
-import { existsOnDisk, installVcsStore, onConflictsAppeared, onConflictsCleared, useVcs } from "./store";
+import {
+  currentRepoRoot,
+  existsOnDisk,
+  installVcsStore,
+  onConflictsChanged,
+  onConflictsCleared,
+  repoName,
+  repoOf,
+  selectRepo,
+  useVcs,
+} from "./store";
 import { installRootSync } from "./rootSync";
 import { tx } from "@/platform/i18n";
+import { call, commands, nextRequestId } from "@/platform/ipc";
+import { openExternalUrl } from "@/platform/openUrl";
+import { useProject } from "@/platform/project";
 import { openOnRemoteActions, registerOpenOnRemote } from "./openOnRemote";
+import { copyBranchNameActions } from "./copyBranchName";
 import { copyRepositoryPathActions, registerCopyRepositoryPath } from "./copyRepositoryPath";
 import { activateSettingsPages } from "./settingsPages";
+import { registerStagedEditor } from "./StagedEditor";
 
 /** The Resolve/Continue/Abort buttons exist in the title bar only while there is something to resolve. */
 function trackMergeRebaseItem(): () => void {
@@ -89,13 +123,17 @@ function trackTitleItem(): () => void {
   let dispose: (() => void) | null = null;
   const sync = (available: boolean) => {
     if (available && !dispose) {
-      dispose = registerTitleItem({
-        id: "vcs.branch",
-        title: "VCS Widget",
-        align: "left",
-        priority: 10,
-        component: BranchWidget,
-      });
+      const disposers = [
+        registerTitleItem({
+          id: "vcs.branch",
+          title: "VCS Widget",
+          align: "left",
+          priority: 10,
+          component: BranchWidget,
+        }),
+        registerStatusItem({ ...STATUS_BRANCH_WIDGET, align: "right", priority: 60, component: StatusBranchWidget }),
+      ];
+      dispose = () => disposers.forEach((d) => d());
     } else if (!available && dispose) {
       dispose();
       dispose = null;
@@ -126,7 +164,7 @@ function trackCommitWindow(): () => void {
         icon: "toolwindow-commit",
         anchor: "left",
         order: 1,
-        component: lazyComponent(() => import("./CommitView").then((m) => m.CommitToolWindow)),
+        component: lazyComponent(() => import("./CommitView").then((m) => m.CommitToolWindow), { prefetch: true }),
         headerContent: lazyComponent(() => import("./CommitView").then((m) => m.CommitTabs)),
         tabsReplaceTitle: true,
         useBadge: () => {
@@ -156,8 +194,120 @@ function conflictsBody(names: string[]): string {
     : tx`${names.length} files have conflicts: ${list}`;
 }
 
+/** The Git tool windows, actions, menus, editor markers and background checks. */
+function registerGitContributions(): () => void {
+  const disposers = [
+    installIncomingCheck(),
+    registerActions(openOnRemoteActions),
+    registerOpenOnRemote(),
+    registerActions(copyRepositoryPathActions),
+    registerActions(copyBranchNameActions),
+    registerCopyRepositoryPath(),
+    registerHistoryActions(),
+    registerLogPaneActions(),
+    trackTitleItem(),
+    trackMergeRebaseItem(),
+    installHunkPopup(),
+    installCloneHandoff(),
+    registerOverlay({ id: "vcs.branches", component: BranchesPopupHost }),
+    registerOverlay({ id: "vcs.syncCommits", component: SyncCommitsPopupHost }),
+    activateConflictBanner(),
+    trackCommitWindow(),
+    registerToolWindow({
+      id: "git",
+      title: "Git",
+      icon: "toolwindow-git",
+      anchor: "bottom",
+      order: 5,
+      component: lazyComponent(() => import("./GitLog").then((m) => m.GitToolWindow), { prefetch: true }),
+      headerContent: lazyComponent(() => import("./GitLog").then((m) => m.GitTabs)),
+    }),
+    registerEditorContribution({
+      id: "vcs.changeMarkers",
+      order: 60,
+      extensions: (ctx) => [changeMarkers(ctx), blameSlot(), inlineBlame(ctx)],
+    }),
+    registerMenuGroup({
+      id: "vcs.gutter",
+      menus: ["editorGutter"],
+      order: 10,
+      items: (_menu, { paths: [path] }) => {
+        if (!path || !getContext().vcsAvailable) return [];
+        const shown = editorsFor(path).some((h) => annotationsShown(h.view));
+        return [
+          {
+            label: shown ? "Close Annotations" : "Annotate with Git Blame",
+            run: () => void executeAction("vcs.annotate", path),
+          },
+        ];
+      },
+    }),
+  ];
+  return () => disposers.reverse().forEach((d) => d());
+}
+
+/** Once per repository and session, names the LFS files still checked out as pointer files. */
+function installLfsNotice(): () => void {
+  // A repository counts as checked once it answered; a failed check runs again on the next update.
+  const checked = new Set<string>();
+  const running = new Set<string>();
+  return useVcs.subscribe(({ heads }) => {
+    if (!useProject.getState().project?.trusted) return;
+    for (const [root, head] of Object.entries(heads)) {
+      if (!head.lfs || checked.has(root) || running.has(root)) continue;
+      running.add(root);
+      void call(commands.vcsLfsStatus(root, nextRequestId())).then(
+        ({ installed, pointers }) => {
+          running.delete(root);
+          checked.add(root);
+          if (!pointers.length) return;
+          const name = repoName(root);
+          const shown = pointers.slice(0, 10).join("\n") + (pointers.length > 10 ? "\n…" : "");
+          notifications().notify({
+            group: "vcs",
+            level: "warning",
+            key: `vcs.lfs:${root}`,
+            title: tx`LFS files of ${name} are not downloaded`,
+            body: installed ? shown : `${tx("Git LFS is not installed.")}\n${shown}`,
+            actions: installed
+              ? [{ label: "Pull LFS Objects", run: () => void executeAction("vcs.lfsPull", { repo: root }) }]
+              : [{ label: "Install Git LFS…", run: () => void openExternalUrl("https://git-lfs.com") }],
+          });
+        },
+        () => running.delete(root),
+      );
+    }
+  });
+}
+
+/** Offers to initialize the submodules a repository records but never checked out, once per session. */
+function installSubmoduleNotice(): () => void {
+  const offered = new Set<string>();
+  return useVcs.subscribe(({ heads }) => {
+    if (!useProject.getState().project?.trusted) return;
+    for (const [root, head] of Object.entries(heads)) {
+      const missing = head.uninitializedSubmodules ?? [];
+      const key = `vcs.submodules:${root}`;
+      if (!missing.length) notifications().expire?.(key);
+      if (!missing.length || offered.has(root)) continue;
+      offered.add(root);
+      const name = repoName(root);
+      notifications().notify({
+        group: "vcs",
+        level: "info",
+        key,
+        title: tx`Submodules of ${name} are not initialized`,
+        body: missing.join("\n"),
+        actions: [{ label: "Initialize", run: () => void executeAction("vcs.initSubmodules", { repo: root }) }],
+      });
+    }
+  });
+}
+
 export function activate(): () => void {
-  onConflictsAppeared((files) =>
+  let resolvedNoticeRepo: string | null = null;
+  onConflictsChanged((files) => {
+    resolvedNoticeRepo = null;
     notifications().notify({
       group: "vcs",
       level: "warning",
@@ -166,19 +316,18 @@ export function activate(): () => void {
       body: conflictsBody(files.map((f) => baseName(f.path))),
       sticky: true,
       actions: [{ label: "Resolve…", run: showConflictsDialog }],
-    }),
-  );
+    });
+  });
 
-  onConflictsCleared(() => {
+  onConflictsCleared((files) => {
     notifications().expire?.("vcs.conflicts");
-    const op = inProgress();
-    // Resolved from the Conflicts dialog: the stopped rebase / cherry-pick goes on by itself.
-    if (op && takeContinueWhenResolved() === op) {
-      void controlOperation("continue", op);
-      return;
-    }
-    // Otherwise, as IDEA does once the last conflict is resolved: offer to continue it.
-    if (op)
+    const { operations, resolvedConflicts } = useVcs.getState();
+    const roots = files.map((file) => repoOf(file.path)).filter((root) => root && inProgress(operations[root] ?? null));
+    const selected = currentRepoRoot();
+    const repo = selected && roots.includes(selected) ? selected : (roots[0] ?? null);
+    const op = repo && inProgress(operations[repo] ?? null);
+    resolvedNoticeRepo = op ? repo : null;
+    if (op && repo)
       notifications().notify({
         group: "vcs",
         level: "info",
@@ -186,23 +335,32 @@ export function activate(): () => void {
         title: "All conflicts resolved",
         sticky: true,
         actions: [
+          ...(resolvedConflicts.size ? [{ label: "Review Resolved Conflicts…", run: showConflictsDialog }] : []),
           op === "merge"
-            ? { label: "Commit…", run: () => void executeAction("vcs.commit") }
-            : { label: controlLabel(op, "continue"), run: () => void controlOperation("continue", op) },
-          { label: controlLabel(op, "abort"), run: () => void controlOperation("abort", op) },
+            ? { label: "Commit…", run: () => void selectRepo(repo).then(() => executeAction("vcs.commit")) }
+            : { label: controlLabel(op, "continue"), run: () => void controlOperation("continue", op, repo) },
+          { label: controlLabel(op, "abort"), run: () => void controlOperation("abort", op, repo) },
         ],
       });
   });
 
   useCommit.setState({ signOff: workflowSettings().vcs.git.signOff });
   const disposers = [
+    installGitEnabledContext(),
     installVcsStore(),
-    installOperationNoticeExpiry(),
+    installLfsNotice(),
+    installSubmoduleNotice(),
+    clearUnstashConflictNotices,
+    installOperationNoticeExpiry(() => resolvedNoticeRepo),
     installRootSync(),
     installGitLog(),
     installDiagnosticsTracking(),
     installCommitChecks(),
-    installPreparedMessage(),
+    useTodoSettings.subscribe(() => {
+      if (workflowSettings().vcs.commit.checkTodo) useCommit.setState({ checkResult: null });
+    }),
+    installPostCommitChecks(),
+    installCommitMessages(),
     installDraftRevision(),
     provideCommit(),
     // Deployment shortcuts (and similar) use this while Commit / Local Changes is focused.
@@ -220,7 +378,6 @@ export function activate(): () => void {
         .selection.filter((p) => !deleted.has(p))
         .map(stripSlash);
     }),
-    installIncomingCheck(),
     installFileConfirmations(),
     installDiffEditorHost(),
     // Settings › Git › Sign-off commit: the default of Commit Options › Sign-off Commit.
@@ -229,36 +386,15 @@ export function activate(): () => void {
       (signOff) => useCommit.setState({ signOff }),
     ),
     registerVcsActions(),
-    registerActions(openOnRemoteActions),
-    registerOpenOnRemote(),
-    registerActions(copyRepositoryPathActions),
-    registerCopyRepositoryPath(),
-    registerHistoryActions(),
-    registerLogPaneActions(),
     activateSettingsPages(),
     registerLocalHistoryActions(),
     installChangelists(),
     trackOperationContext(),
     registerCompareActions(),
     registerMergeActions(),
-    trackTitleItem(),
-    trackMergeRebaseItem(),
-    installHunkPopup(),
     registerOverlay({ id: "vcs.dialogs", component: VcsDialogHost }),
-    registerOverlay({ id: "vcs.branches", component: BranchesPopupHost }),
-    registerOverlay({ id: "vcs.syncCommits", component: SyncCommitsPopupHost }),
-    activateConflictBanner(),
+    registerWorktreeIncludeEditor(),
     activateConflictMarkers(),
-    trackCommitWindow(),
-    registerToolWindow({
-      id: "git",
-      title: "Git",
-      icon: "toolwindow-git",
-      anchor: "bottom",
-      order: 5,
-      component: lazyComponent(() => import("./GitLog").then((m) => m.GitToolWindow)),
-      headerContent: lazyComponent(() => import("./GitLog").then((m) => m.GitTabs)),
-    }),
     registerEditorKind({
       kind: "git-revision",
       standalone: true,
@@ -280,6 +416,14 @@ export function activate(): () => void {
       onClose: (input) => closeLogTab((input.data as { id: string }).id),
     }),
     registerEditorKind({
+      kind: BRANCH_COMPARISON_KIND,
+      component: lazyComponent(() => import("./BranchComparisonEditor").then((m) => m.BranchComparisonEditor)),
+      title: (input) => branchComparisonTitle(input.data as BranchComparisonData),
+      icon: () => "diff",
+      restorable: true,
+      onClose: (input) => comparisonPaneIds(input.key).forEach(closeLogTab),
+    }),
+    registerEditorKind({
       kind: "git-merge-diff",
       standalone: true,
       component: lazyComponent(() => import("./GitMergeDiff").then((m) => m.GitMergeDiff)),
@@ -288,6 +432,7 @@ export function activate(): () => void {
       restorable: true,
     }),
     activateDiffViewer(),
+    registerStagedEditor(),
     activateRevisionAnnotations(),
     registerEditorKind({
       kind: MERGE_KIND,
@@ -317,29 +462,11 @@ export function activate(): () => void {
       },
       icon: () => "history",
     }),
-    registerEditorContribution({
-      id: "vcs.changeMarkers",
-      order: 60,
-      extensions: (ctx) => [changeMarkers(ctx), blameSlot(), inlineBlame(ctx)],
-    }),
-    registerMenuGroup({
-      id: "vcs.gutter",
-      menus: ["editorGutter"],
-      order: 10,
-      items: (_menu, { paths: [path] }) => {
-        if (!path || !getContext().vcsAvailable) return [];
-        const shown = editorsFor(path).some((h) => annotationsShown(h.view));
-        return [
-          {
-            label: shown ? "Close Annotations" : "Annotate with Git Blame",
-            run: () => void executeAction("vcs.annotate", path),
-          },
-        ];
-      },
-    }),
+    // Everything that shows or runs Git: registered only while Settings › Git › Enable Git integration is on.
+    whileGitEnabled(registerGitContributions),
   ];
   return () => {
-    onConflictsAppeared(() => undefined);
+    onConflictsChanged(() => undefined);
     disposers.reverse().forEach((d) => d());
   };
 }

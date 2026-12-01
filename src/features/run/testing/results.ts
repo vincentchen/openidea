@@ -168,6 +168,15 @@ export class TestResults {
         case "summary":
           this.summary = { ...this.summary, ...stripUndefined(e) };
           break;
+        case "reset":
+          this.roots.length = 0;
+          this.byId.clear();
+          this.summary = {};
+          this.finished = false;
+          break;
+        case "end":
+          this.finished = true;
+          break;
       }
     }
   }
@@ -179,6 +188,17 @@ export class TestResults {
     for (const n of this.byId.values()) {
       if (n.own === "running") n.own = n.children.length > 0 ? null : exitCode === 0 ? "passed" : "skipped";
     }
+  }
+
+  /** The run's total time: the runner's own summary, else the sum of the tests' times. */
+  totalDurationMs(): number | undefined {
+    if (this.summary.durationMs !== undefined) return this.summary.durationMs;
+    let sum: number | undefined;
+    for (const r of this.roots) {
+      const d = nodeDuration(r);
+      if (d !== undefined) sum = (sum ?? 0) + d;
+    }
+    return sum;
   }
 
   counts(): TestCounts {

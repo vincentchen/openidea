@@ -67,12 +67,12 @@ export function cancelBusy() {
   if (b) void commands.cancelRequest(b.request);
 }
 
-/** "Checkout Branch": fetches and checks out the pull request's branch (gh's local name). */
-export async function checkoutPullRequest(number: number): Promise<boolean> {
+/** "Checkout Branch": fetches and checks out the pull request's branch (gh's local name) in `root`. */
+export async function checkoutPullRequest(number: number, root: string | null = connectedRoot()): Promise<boolean> {
   // The command resolves with nothing (`null`), which `withBusy` reports as a failure.
   const op = { title: tx`Checking out #${number}…`, failure: tx`Couldn't check out #${number}` };
   const done = await withBusy(op, async (r, out) => {
-    await call(commands.ghPrCheckout(connectedRoot(), r, number, out));
+    await call(commands.ghPrCheckout(root, r, number, out));
     return true;
   });
   if (done === null) return false;
@@ -196,7 +196,7 @@ export async function openInWorktree(number: number): Promise<void> {
     failure: tx`Couldn't create the worktree for #${number}`,
   };
   const added = await withBusy(op, async () => {
-    await call(commands.vcsAddWorktree(revs.root, path, pr.headRefOid, null));
+    await call(commands.vcsAddWorktree(revs.root, path, pr.headRefOid, null, null, null));
     return true;
   });
   if (added) await executeAction("file.openInNewWindow", path);

@@ -8,6 +8,8 @@ import type { ChangedFile, Commit, FileLineStats, LinkTarget, RevisionChange } f
 import { call, commands } from "@/platform/ipc";
 import { editorService } from "@/workbench/contributions";
 import { tx } from "@/platform/i18n";
+import { workflowSettings } from "@/platform/workflowSettings";
+import { combinedOf } from "./allInOneDiff";
 import {
   commitFileDiffData,
   openDiff,
@@ -67,7 +69,7 @@ export interface LineStatRange {
 /** One commit's files (`commit` given) or several commits' combined changes. */
 export function toLogChanges(
   files: readonly (ChangedFile | RevisionChange)[],
-  commit: Commit | null,
+  commit: Pick<Commit, "id" | "shortId" | "parents"> | null,
   repo = currentRepoRoot(),
   readOnly = false,
 ): LogChange[] {
@@ -223,6 +225,23 @@ export function changesArg(arg: unknown): LogChange[] {
 }
 
 /**
+ * The first file's diff with every file of the pane in the chain (F7 moves along); null without
+ * files, or for a merge commit's file, which shows a merge diff of its own.
+ */
+export function changesDiffData(
+  changes: readonly LogChange[],
+  chainChanges: readonly LogChange[] = useLogChanges.getState().all,
+): DiffData | null {
+  const first = changes[0];
+  if (!first || (first.mergeParents?.length === 2 && first.after)) return null;
+  const chain = chainChanges.includes(first) ? chainChanges : [...changes];
+  return withChain(
+    chain.map((c) => c.diff),
+    Math.max(0, chain.indexOf(first)),
+  );
+}
+
+/**
  * Show Diff: the first file, with every file of the pane in the chain (F7 moves along), in the
  * editor's preview tab, so looking through a commit's files reuses one tab.
  * `preview`: without taking focus (selection in the pane).
@@ -249,34 +268,45 @@ export async function showChangesDiff(
     else await editorService().openInput(input, { preview: true, focus: !preview });
     return;
   }
-  const chain = chainChanges.includes(first) ? chainChanges : [...changes];
-  const data = withChain(
-    chain.map((c) => c.diff),
-    Math.max(0, chain.indexOf(first)),
-  );
+  const data = changesDiffData(changes, chainChanges)!;
   // Selection preview stays a preview tab even under the modal interface; an explicit
-  // diff opens where the commit interface puts it.
-  if (preview) await openDiff(data, { preview: true, focus: false });
-  else await openVcsDiff(data, { preview: true });
+  // diff opens where the commit interface puts it. With "Open diff as editor tab" off
+  // (and no all-in-one diff) that is a separate window, so there is no tab to preview in.
+  if (preview) {
+    if (!vcsDiffInFront() && !workflowSettings().vcs.diffAsEditorTab && !combinedOf(data)) return;
+    await openDiff(data, { preview: true, focus: false });
+  } else await openVcsDiff(data, { preview: true });
 }
 
-/** Compare with Local (`side` after) / Compare Before with Local: the revision ↔ the working file. */
-export async function compareChangeWithLocal(change: LogChange, side: "after" | "before" = "after") {
-  if (change.readOnly) return;
-  const rev = side === "after" ? change.after : change.before;
-  if (!rev) return;
-  const revPath = side === "before" && change.oldPath ? absolutePath(change.oldPath, change.repo) : undefined;
-  await openVcsDiff({
-    path: absolutePath(change.path, change.repo),
-    left: { type: "rev", rev, path: revPath, label: rev.slice(0, 8) },
-    right: { type: "worktree" },
+/** Compare the selected files' saved revisions with their working copies. */
+export async function compareChangesWithLocal(changes: readonly LogChange[], side: "after" | "before" = "after") {
+  const diffs = changes.flatMap((change): DiffData[] => {
+    const rev = change[side];
+    if (!rev || change.readOnly) return [];
+    const revPath = side === "before" && change.oldPath ? absolutePath(change.oldPath, change.repo) : undefined;
+    return [
+      {
+        path: absolutePath(change.path, change.repo),
+        left: { type: "rev", rev, path: revPath, label: rev.slice(0, 8) },
+        right: { type: "worktree" },
+      },
+    ];
   });
+  if (diffs.length) await openVcsDiff(withChain(diffs, 0));
 }
 
 /** Jump to Source: the working file. */
 export async function openChangeSource(change: LogChange) {
   if (change.readOnly) return;
   await editorService().openFile(absolutePath(change.path, change.repo), { focus: true });
+}
+
+/**
+ * Open Repository Version: files that exist after the change. Directory rows are flattened
+ * to their files before actions run; readOnly prevents working-tree edits, not revision viewing.
+ */
+export function canOpenRepositoryVersion(changes: readonly LogChange[]): boolean {
+  return changes.some((change) => !!change.after && change.link !== "dir" && !!(change.repo ?? currentRepoRoot()));
 }
 
 /**
@@ -303,12 +333,16 @@ export async function getFromRevision(changes: readonly LogChange[]) {
       for (const c of changes) {
         const path = absolutePath(c.path, c.repo);
         if (!c.after) {
+          // oxlint-disable-next-line no-await-in-loop -- a deleted file is removed only after checking it still exists; working-tree operations stay ordered
           if ((await readWorkingText(path)) !== null) await call(commands.fsDelete(path));
           continue;
         }
+        // oxlint-disable-next-line no-await-in-loop -- the file's revision text must be read before it can be written to the working tree
         const text = await call(commands.vcsFileAt(path, c.after));
         if (text === null) continue;
+        // oxlint-disable-next-line no-await-in-loop -- a missing working file is created before its content is written, one file at a time
         if ((await readWorkingText(path)) === null) await call(commands.fsCreateFile(path));
+        // oxlint-disable-next-line no-await-in-loop -- files are written in selection order so the working tree is updated deterministically
         await writeFileText(path, text, { save: true });
       }
       return changes.length;
@@ -336,18 +370,54 @@ export async function revertSelectedChanges(changes: readonly LogChange[], commi
     async () => {
       const patch = filterPatch(
         await call(
-          commands.vcsCreatePatch(changes[0]!.repo ?? currentRepoRoot(), {
-            from: "commits",
-            commits: ids,
-            reverse: true,
-          }),
+          commands.vcsCreatePatch(
+            changes[0]!.repo ?? currentRepoRoot(),
+            { from: "commits", commits: ids, reverse: true },
+            null,
+          ),
         ),
         paths,
       );
       if (!patch.trim()) throw new Error(tx("Nothing to revert"));
-      return call(commands.vcsApplyPatch(changes[0]!.repo ?? currentRepoRoot(), patch));
+      return call(commands.vcsApplyPatch(changes[0]!.repo ?? currentRepoRoot(), patch, null));
     },
     { refresh: false },
   );
   if (outcome) await reportApply(outcome, "Changes reverted");
+}
+
+export function canApplySelectedChanges(changes: readonly LogChange[]): boolean {
+  if (!changes.length || changes.some((change) => change.readOnly || change.statsFrom === change.statsTo)) return false;
+  const repo = changes[0]!.repo ?? currentRepoRoot();
+  if (!repo || changes.some((change) => (change.repo ?? currentRepoRoot()) !== repo)) return false;
+  const paths = new Set<string>();
+  for (const change of changes) {
+    if (paths.has(change.path) || (change.oldPath && paths.has(change.oldPath))) return false;
+    paths.add(change.path);
+    if (change.oldPath) paths.add(change.oldPath);
+  }
+  return true;
+}
+
+export async function applySelectedChanges(changes: readonly LogChange[]) {
+  if (!canApplySelectedChanges(changes)) return;
+  const repo = changes[0]!.repo ?? currentRepoRoot();
+  if (!repo) return;
+  const ranges = lineStatRanges(changes);
+  await saveAll();
+  const outcome = await runOp(
+    tx("Apply Selected Changes"),
+    async () => {
+      const patches = await Promise.all(
+        ranges.map(({ from, to, paths }) =>
+          call(commands.vcsCreatePatch(repo, { from: "revisions", before: from, after: to, paths }, null)),
+        ),
+      );
+      const patch = patches.join("");
+      if (!patch.trim()) throw new Error(tx("Nothing to apply"));
+      return call(commands.vcsApplyPatch(repo, patch, null));
+    },
+    { refresh: false },
+  );
+  if (outcome) await reportApply(outcome, tx("Changes applied"));
 }

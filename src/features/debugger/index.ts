@@ -32,7 +32,8 @@ import { breakpointGutter } from "./editor/breakpointGutter";
 import { executionPoint } from "./editor/execution";
 import { runToCursorInlay } from "./editor/runToCursor";
 import { installSmartStepPicking, smartStepTargets } from "./editor/smartStep";
-import { hotSwapMenuItems, onHotCodeReplace } from "./hotswap";
+import { exceptionBreakpointIntention } from "./editor/exceptionBreakpointIntention";
+import { hotSwapMenuItems, installBuildHotSwap, onHotCodeReplace } from "./hotswap";
 import { installFlutterHotReloadOnSave } from "./flutterReload";
 import {
   activeSession,
@@ -54,6 +55,8 @@ import { heapEditorKind } from "./heap/heapEditorKind";
 import { streamTraceKind } from "./streams/streamTraceKind";
 import { installHeapContext } from "./heap/heapDumpFiles";
 import { forgetMemory } from "./memory/memoryState";
+import { forgetMemoryView } from "./memoryView/memoryViewState";
+import { forgetDisassembly } from "./disassembly/disassemblyState";
 import { closeStaleStreamChooser, forgetStreamTrace } from "./streams/streamState";
 
 /** Whether a breakpoint popover, debugger dialog or chooser is open. */
@@ -68,7 +71,8 @@ const useAnyOverlay = () =>
         s.attach ||
         s.smartStep ||
         s.streamChooser ||
-        s.streamAbort != null
+        s.streamAbort != null ||
+        s.tableView
       ),
   );
 
@@ -155,10 +159,14 @@ export function activate(): () => void {
         selectionValueTooltip(),
         quickEvaluateMouse(),
         smartStepTargets(ctx),
+        exceptionBreakpointIntention(ctx),
       ],
+      // Notebook code cells: breakpoints and the execution line (Debug Cell).
+      cellExtensions: (ctx) => [breakpointGutter(ctx), executionPoint(ctx)],
     }),
     installSmartStepPicking(),
     installFlutterHotReloadOnSave(),
+    installBuildHotSwap(),
     onIdeEvent("debug", (e) => {
       if (e.event.kind === "hotCodeReplace") onHotCodeReplace(e.session, e.event);
       else handleDebugEvent(e.session, e.event);
@@ -169,6 +177,8 @@ export function activate(): () => void {
       for (const id of Object.keys(prev.sessions)) {
         if (id in s.sessions) continue;
         forgetMemory(Number(id));
+        forgetMemoryView(Number(id));
+        forgetDisassembly(Number(id));
         forgetInstances(Number(id));
         forgetHeapCapture(Number(id));
         forgetStreamTrace(Number(id));
