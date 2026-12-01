@@ -117,7 +117,8 @@ jobs:
           # musl-tools only ships `musl-gcc`; cc-rs would look for
           # `<arch>-linux-musl-gcc`.
           export "CC_${TARGET//-/_}=musl-gcc"
-          cargo build --release --locked -p ide-host --bin openidea-server --target "$TARGET"
+          cargo build --release --locked -p ide-host \
+            --bin openidea-server --bin openidea-install-tools --target "$TARGET"
         env:
           TARGET: ${{ matrix.target }}
 
@@ -128,7 +129,8 @@ jobs:
           bash scripts/kylin/bundle-tools.sh \
             '${{ matrix.arch }}' \
             "target/${{ matrix.target }}/release/openidea-server" \
-            kylin-server-dist
+            kylin-server-dist \
+            "target/${{ matrix.target }}/release/openidea-install-tools"
           cp "kylin-server-dist/OpenIDEA-server-${{ needs.version.outputs.version }}-kylin-${{ matrix.arch }}/data/install-report.tsv" \
              "kylin-server-dist/install-report-${{ matrix.arch }}.tsv"
           ls -lh kylin-server-dist
@@ -192,6 +194,8 @@ jobs:
             "import sys; sys.path.insert(0, '$home/data/tools/debugpy/lib'); import debugpy; print('debugpy', debugpy.__version__)"
 
           echo "== server =="
+          test -x "$pack/bin/openidea-install-tools"
+          test -x "$home/bin/openidea-install-tools"
           OPENIDEA_SERVER_HOME="$home" "$home/bin/openidea-server" --version
           # EOF on stdin: the RPC loop ends and the server shuts down.
           set +e

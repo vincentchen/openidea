@@ -4,7 +4,11 @@
 # and Python runtimes those tools need. The result runs on a machine with no
 # network and no Node/Python/Java of its own.
 #
-# Usage: bundle-tools.sh <amd64|arm64> <openidea-server> <output-dir>
+# Usage: bundle-tools.sh <amd64|arm64> <openidea-server> <output-dir> [install-tools]
+#
+# `install-tools` defaults to `openidea-install-tools` next to the server
+# binary. It is a separate binary so the pack does not have to patch
+# `server.rs`, which upstream keeps changing.
 #
 # Must run on the same architecture as the target (the tools are downloaded for
 # this machine). `openidea-server` has to be the musl build: a glibc build from
@@ -18,10 +22,11 @@ set -euo pipefail
 log() { printf '  %s\n' "$*" >&2; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
-[ $# -eq 3 ] || die "usage: $0 <amd64|arm64> <openidea-server> <output-dir>"
+[ $# -eq 3 ] || [ $# -eq 4 ] || die "usage: $0 <amd64|arm64> <openidea-server> <output-dir> [install-tools]"
 arch=$1
 server=$2
 out_dir=$3
+installer=${4:-$(dirname "$server")/openidea-install-tools}
 
 case "$arch" in
   amd64)
@@ -40,6 +45,7 @@ case "$arch" in
 esac
 
 [ -f "$server" ] || die "no such binary: $server"
+[ -f "$installer" ] || die "no such installer binary: $installer"
 mkdir -p "$out_dir"
 out_dir=$(cd "$out_dir" && pwd)
 
@@ -61,6 +67,8 @@ mkdir -p "$stage/bin" "$stage/runtime" "$stage/scripts"
 
 log "server: $server"
 install -m 755 "$server" "$stage/bin/openidea-server"
+log "install tools: $installer"
+install -m 755 "$installer" "$stage/bin/openidea-install-tools"
 printf '%s\n' "$version" > "$stage/VERSION"
 
 # The runtimes first: the installer creates the Python virtualenvs with this
@@ -107,7 +115,7 @@ export PATH="$stage/runtime/node/bin:$stage/runtime/python/bin:$PATH"
 export OPENIDEA_SERVER_HOME="$stage"
 export npm_config_update_notifier=false
 set +e
-"$stage/bin/openidea-server" --install-tools 2>&1 | tee "$out_dir/install-tools.log"
+"$stage/bin/openidea-install-tools" 2>&1 | tee "$out_dir/install-tools.log"
 rc=${PIPESTATUS[0]}
 set -e
 report="$stage/data/install-report.tsv"
@@ -170,6 +178,10 @@ export PATH
 if [ -f "$home/data/.openidea-pack-root" ]; then
   "$dir/scripts/repair-tools-paths.sh" "$home" >&2 || true
 fi
+# `--install-tools` lives in its own binary now; keep the old spelling working.
+case " $* " in
+  *" --install-tools "*) exec "$dir/bin/openidea-install-tools" "$@" ;;
+esac
 exec "$dir/bin/openidea-server" "$@"
 LAUNCHER
 chmod +x "$stage/openidea-server"
@@ -205,6 +217,7 @@ cp -a "$dir/runtime" "$dest/runtime"
 # (`$dest/bin/openidea-server`); the desktop keeps downloading its own copy.
 mkdir -p "$dest/bin"
 cp -a "$dir/bin/openidea-server" "$dest/bin/"
+cp -a "$dir/bin/openidea-install-tools" "$dest/bin/"
 mkdir -p "$dest/scripts"
 cp "$dir/scripts/repair-tools-paths.sh" "$dest/scripts/"
 chmod +x "$dest/scripts/repair-tools-paths.sh"
@@ -259,8 +272,9 @@ is static (musl); the bundled Node and Python are built for glibc 2.17+.
 
 Contents
 --------
-  bin/openidea-server      static server binary
-  openidea-server          launcher: uses this directory as its home
+  bin/openidea-server         static server binary
+  bin/openidea-install-tools  installs or refreshes the tools (needs network)
+  openidea-server             launcher: uses this directory as its home
   data/tools/              $tools_ok tools (language servers, debuggers, plugins)
   data/tools/jdks/         Eclipse Temurin 21
   runtime/node/            Node.js $node_version

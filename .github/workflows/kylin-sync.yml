@@ -11,6 +11,12 @@ name: Kylin sync
 #     kylin-v* tag push would not trigger the build.
 # A token push does trigger it, so no separate dispatch is needed.
 #
+# kylin only adds files; it does not edit upstream's, apart from the short
+# `install_venv` change in `crates/ide-tools/src/lib.rs`. That is why a merge is
+# normally clean. If upstream ever rewrites a file kylin does change, the merge
+# step keeps upstream's version and replays kylin's change as a patch, and stops
+# with the file named when that no longer applies, rather than dropping either.
+#
 # Scheduled workflows run from the default branch, which is why this file also
 # lives on `main`; it checks out `kylin` itself.
 #
@@ -84,9 +90,44 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           if git merge-base --is-ancestor "$tag" HEAD; then
             echo "kylin already contains $tag"
-          else
-            git merge --no-edit "$tag"
+            exit 0
           fi
+          if git merge --no-edit "$tag"; then
+            exit 0
+          fi
+          # A conflict means upstream rewrote a file kylin also carries. Keep
+          # upstream's version and replay kylin's own change as a patch, so
+          # neither side is dropped silently. If the patch no longer applies the
+          # run stops and names the file instead of committing a broken branch.
+          merge_base=$(git merge-base HEAD MERGE_HEAD)
+          patch=$(mktemp)
+          take_upstream() {
+            if ! git checkout --theirs -- "$1" 2>/dev/null; then
+              echo "::error::$1 was deleted on one side; merge $tag into kylin by hand"
+              git merge --abort
+              exit 1
+            fi
+          }
+          for file in $(git diff --name-only --diff-filter=U); do
+            if git diff --quiet "$merge_base" HEAD -- "$file"; then
+              echo "keeping upstream's $file (kylin does not change it)"
+              take_upstream "$file"
+              git add -- "$file"
+              continue
+            fi
+            git diff "$merge_base" HEAD -- "$file" > "$patch"
+            take_upstream "$file"
+            git add -- "$file"
+            if git apply --3way "$patch" >/dev/null 2>&1; then
+              git add -- "$file"
+              echo "replayed the kylin change to $file"
+            else
+              echo "::error::the kylin change to $file cannot be replayed automatically; merge $tag into kylin by hand"
+              git merge --abort
+              exit 1
+            fi
+          done
+          git commit --no-edit
 
       # Two packages come from one merge: the desktop app and the offline
       # language pack. Each tag is checked on its own, so a run that only
