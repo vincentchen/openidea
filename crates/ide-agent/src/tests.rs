@@ -69,6 +69,8 @@ struct FakeAgent {
     prompts: Mutex<Vec<Value>>,
     /// Queued errors returned on the next `session/prompt` calls before succeeding.
     prompt_errors: Mutex<VecDeque<(i64, String)>>,
+    /// Recorded `(method, _meta.openidea.memory)` payloads across `session/new`, `session/load`, and `session/fork`.
+    memory_calls: Mutex<Vec<(String, Option<Value>)>>,
 }
 
 impl FakeAgent {
@@ -179,6 +181,7 @@ impl Handler for FakeAgent {
                 })
                 .unwrap_or_default();
             self.mcp_calls.lock().push((method.to_owned(), names));
+            self.memory_calls.lock().push((method.to_owned(), params.pointer("/_meta/openidea/memory").cloned()));
             if params.pointer("/_meta/openidea/ephemeral") == Some(&json!(true)) {
                 self.calls.lock().push("ephemeral".into());
             }
@@ -1286,6 +1289,7 @@ async fn commands_are_remembered_per_project_and_merged_with_skills_on_disk() {
             "plan",
             "mcp",
             "skills",
+            "memories",
             "status",
             "review",
             "review-branch",
@@ -1325,6 +1329,7 @@ async fn builtin_commands_only_fill_verified_gaps_and_preserve_advertised_metada
             "plan",
             "mcp",
             "skills",
+            "memories",
             "status",
             "review",
             "review-branch",
@@ -3236,6 +3241,58 @@ fn plant_codex_session(root: &Path, session_id: &str) {
     .unwrap();
 }
 
+/// Plants a recorded Copilot session below the test home.
+fn plant_copilot_session(root: &Path, session_id: &str) {
+    let dir = root.join(".copilot").join("session-state").join(session_id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("workspace.yaml"),
+        format!("id: {session_id}\ncwd: {}\nname: Fix the Copilot parser\n", root.to_string_lossy()),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("events.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "type": "user.message",
+                "data": {"content": "fix the Copilot parser"}
+            })
+        ),
+    )
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn imports_copilot_sessions_and_loads_their_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let agent = Arc::new(FakeAgent::default());
+    let mgr = manager(tmp.path(), agent.clone());
+    plant_copilot_session(tmp.path(), NATIVE_SOURCE);
+
+    let sessions = mgr.external_sessions();
+    assert!(sessions.iter().any(|session| session.provider == "copilot" && session.session_id == NATIVE_SOURCE));
+    let task = mgr.import_session("copilot", NATIVE_SOURCE).unwrap();
+    assert_eq!(task.provider, "copilot");
+
+    for _ in 0..200 {
+        if agent.calls.lock().iter().any(|call| call == "session/load")
+            && mgr.entries(&task.id, None).unwrap().len() >= 2
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(agent.calls.lock().iter().any(|call| call == "session/load"));
+    assert!(
+        mgr.entries(&task.id, None)
+            .unwrap()
+            .iter()
+            .any(|entry| matches!(entry, AgentEntry::User { text, .. } if text == "earlier question"))
+    );
+    mgr.shutdown();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn fork_session_uses_the_id_codex_assigns() {
     let tmp = tempfile::tempdir().unwrap();
@@ -3252,6 +3309,28 @@ async fn fork_session_uses_the_id_codex_assigns() {
     assert_eq!(forks.len(), 1);
     assert_eq!(forks[0]["sessionId"], NATIVE_SOURCE);
     assert!(forks[0].pointer("/_meta/openidea/forkSessionId").is_none(), "codex names its own fork");
+    assert_eq!(mgr.task(&task.id).unwrap().state.lock().session_id.as_deref(), Some("s2"));
+    mgr.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fork_session_uses_the_id_copilot_assigns() {
+    let tmp = tempfile::tempdir().unwrap();
+    let agent = Arc::new(FakeAgent::default());
+    let mgr = manager(tmp.path(), agent.clone());
+    plant_copilot_session(tmp.path(), NATIVE_SOURCE);
+
+    let task = mgr.fork_session("copilot", NATIVE_SOURCE, tmp.path()).unwrap();
+    for _ in 0..200 {
+        if !agent.forks.lock().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let forks = agent.forks.lock().clone();
+    assert_eq!(forks.len(), 1);
+    assert_eq!(forks[0]["sessionId"], NATIVE_SOURCE);
+    assert!(forks[0].pointer("/_meta/openidea/forkSessionId").is_none(), "copilot names its own fork");
     assert_eq!(mgr.task(&task.id).unwrap().state.lock().session_id.as_deref(), Some("s2"));
     mgr.shutdown();
 }
@@ -5971,6 +6050,7 @@ async fn per_session_mcp_overrides_filter_session_and_reload_when_idle() {
             mcp_overrides: BTreeMap::from([("slack".into(), false)]),
             idle: false,
             skill_overrides: BTreeMap::new(),
+            memory_overrides: None,
             ephemeral: false,
         })
         .await
@@ -5996,6 +6076,127 @@ async fn per_session_mcp_overrides_filter_session_and_reload_when_idle() {
     assert_eq!(reloaded.0, "session/load");
     assert!(!reloaded.1.contains(&"github".to_string()));
     assert!(reloaded.1.contains(&"slack".to_string()));
+    mgr.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn per_session_memory_overrides_deliver_across_claude_codex_copilot_acp_cursor_and_hermes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("AGENTS.md"), "# Workspace Rules\nRun vitest first.\n").unwrap();
+    std::fs::write(root.join("CLAUDE.local.md"), "Noisy local draft\n").unwrap();
+
+    let agent = Arc::new(FakeAgent::default());
+    let mgr = manager(root, agent.clone());
+    mgr.set_memory_policy_hook(Box::new({
+        let root = root.to_path_buf();
+        move || memory::MemoryPolicy {
+            user: AgentMemorySettings { auto_memory: AutoMemoryMode::ReadWrite, ..Default::default() },
+            workspace: AgentMemorySettings::default(),
+            workspace_trusted: true,
+            workspace_roots: vec![root.clone()],
+        }
+    }));
+
+    // 1. Claude task with initial `ReadOnly` + muted `CLAUDE.local.md`, then updated while idle, forked, and deleted.
+    let claude_task = mgr
+        .create(NewAgentTask {
+            project_root: None,
+            prompt: text("again"),
+            provider: "claude".into(),
+            config: Vec::new(),
+            isolation: Isolation::Local,
+            base: None,
+            mcp_overrides: BTreeMap::new(),
+            skill_overrides: BTreeMap::new(),
+            memory_overrides: Some(AgentMemoryOverrides {
+                auto_memory: Some(AutoMemoryMode::ReadOnly),
+                entries: BTreeMap::from([("claudeWorkspace::CLAUDE.local.md".into(), AgentMemoryMode::Off)]),
+            }),
+            idle: false,
+            ephemeral: false,
+        })
+        .await
+        .unwrap();
+    wait_for(&mgr, &claude_task.id, AgentStatus::Ready).await;
+    {
+        let (method, payload) = agent.memory_calls.lock().last().cloned().unwrap();
+        assert_eq!(method, "session/new");
+        let mem = payload.unwrap();
+        assert_eq!(mem["autoMemory"], "readOnly");
+        assert_eq!(mem["claudeAutoMemory"], false);
+        assert!(
+            mem["claudeMdExcludes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str().is_some_and(|s| s.ends_with("CLAUDE.local.md")))
+        );
+    }
+
+    // Updating `set_memory_overrides` while idle recycles the session so the next turn reloads (`session/load`) with `Off`.
+    let updated = mgr
+        .set_memory_overrides(
+            &claude_task.id,
+            AgentMemoryOverrides { auto_memory: Some(AutoMemoryMode::Off), entries: BTreeMap::new() },
+        )
+        .unwrap();
+    assert_eq!(updated.memory_overrides.as_ref().unwrap().auto_memory, Some(AutoMemoryMode::Off));
+    mgr.prompt(&claude_task.id, text("again"), false).await.unwrap();
+    wait_for(&mgr, &claude_task.id, AgentStatus::Ready).await;
+    {
+        let (method, payload) = agent.memory_calls.lock().last().cloned().unwrap();
+        assert_eq!(method, "session/load");
+        assert_eq!(payload.unwrap()["autoMemory"], "off");
+    }
+
+    // Forking carries `memory_overrides` onto the forked task and sends `_meta.openidea.memory` on `session/fork`.
+    let forked = mgr.fork(&claude_task.id, None).await.unwrap();
+    assert_eq!(forked.memory_overrides.as_ref().unwrap().auto_memory, Some(AutoMemoryMode::Off));
+    {
+        let (method, payload) = agent.memory_calls.lock().last().cloned().unwrap();
+        assert_eq!(method, "session/fork");
+        assert_eq!(payload.unwrap()["autoMemory"], "off");
+    }
+    mgr.delete(&claude_task.id, false).await.unwrap();
+    assert!(!memory::farm_dir(&mgr.shared.paths.store_dir, &claude_task.id).exists());
+
+    // 2. Codex, Copilot, Cursor (ACP), and Hermes (ACP) each receive their normalized `_meta.openidea.memory`.
+    for (provider, expected_field) in [
+        ("codex", Some("codexUseMemories")),
+        ("copilot", Some("copilotEnableMemory")),
+        ("cursor", None),
+        ("hermes", None),
+    ] {
+        let t = mgr
+            .create(NewAgentTask {
+                project_root: None,
+                prompt: text("again"),
+                provider: provider.into(),
+                config: Vec::new(),
+                isolation: Isolation::Local,
+                base: None,
+                mcp_overrides: BTreeMap::new(),
+                skill_overrides: BTreeMap::new(),
+                memory_overrides: Some(AgentMemoryOverrides {
+                    auto_memory: Some(AutoMemoryMode::ReadOnly),
+                    entries: BTreeMap::new(),
+                }),
+                idle: false,
+                ephemeral: false,
+            })
+            .await
+            .unwrap();
+        wait_for(&mgr, &t.id, AgentStatus::Ready).await;
+        let (method, payload) = agent.memory_calls.lock().last().cloned().unwrap();
+        assert_eq!(method, "session/new", "provider {provider}");
+        let mem = payload.expect("memory delivery present");
+        assert_eq!(mem["autoMemory"], "readOnly", "provider {provider}");
+        if let Some(field) = expected_field {
+            assert!(mem.get(field).is_some(), "provider {provider} missing {field}: {mem}");
+        }
+    }
+
     mgr.shutdown();
 }
 
@@ -6034,6 +6235,7 @@ async fn per_session_skill_overrides_filter_commands_persist_and_reload_when_idl
                 ("tdd".into(), AgentSkillMode::Auto),
                 ("noisy".into(), AgentSkillMode::Off),
             ]),
+            memory_overrides: None,
             ephemeral: false,
         })
         .await
@@ -6178,6 +6380,7 @@ async fn copilot_falls_back_to_acp_when_headless_probe_session_or_prompt_fails()
             mcp_overrides: BTreeMap::new(),
             idle: false,
             skill_overrides: BTreeMap::new(),
+            memory_overrides: None,
             ephemeral: false,
         })
         .await
@@ -6205,6 +6408,7 @@ async fn copilot_falls_back_to_acp_when_headless_probe_session_or_prompt_fails()
             mcp_overrides: BTreeMap::new(),
             idle: false,
             skill_overrides: BTreeMap::new(),
+            memory_overrides: None,
             ephemeral: false,
         })
         .await
@@ -6284,20 +6488,20 @@ done
 #[test]
 fn session_params_name_the_servers_off() {
     let mcp = McpForSession { servers: vec![json!({ "name": "docs" })], off: vec!["github".into()] };
-    let params = session_params("/p", &mcp, None, &[]);
+    let params = session_params("/p", &mcp, None, None, &[]);
     assert_eq!(params["cwd"], "/p");
     assert_eq!(params["mcpServers"][0]["name"], "docs");
     assert_eq!(params["_meta"]["openidea"]["mcpServersOff"], json!(["github"]));
     let none = McpForSession { servers: Vec::new(), off: Vec::new() };
-    assert!(session_params("/p", &none, None, &[]).get("_meta").is_none());
+    assert!(session_params("/p", &none, None, None, &[]).get("_meta").is_none());
 }
 
 #[test]
 fn session_params_offer_the_workspace_roots() {
     let none = McpForSession { servers: Vec::new(), off: Vec::new() };
-    let params = session_params("/w/api", &none, None, &["/w/web".to_owned()]);
+    let params = session_params("/w/api", &none, None, None, &["/w/web".to_owned()]);
     assert_eq!(params["additionalDirectories"], json!(["/w/web"]));
-    assert!(session_params("/w/api", &none, None, &[]).get("additionalDirectories").is_none());
+    assert!(session_params("/w/api", &none, None, None, &[]).get("additionalDirectories").is_none());
 }
 
 #[tokio::test]
@@ -6797,4 +7001,37 @@ async fn network_outage_window_off_or_expired_degrades_to_interrupted_and_auth_e
     mgr.shutdown();
     mgr2.shutdown();
     mgr3.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn metadata_edits_do_not_bump_updated_ms() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = manager(tmp.path(), Arc::new(FakeAgent::default()));
+    let _down = ShutDown(&mgr);
+    let task = mgr
+        .create(NewAgentTask { provider: "claude".into(), prompt: text("again"), ..Default::default() })
+        .await
+        .unwrap();
+    wait_for(&mgr, &task.id, AgentStatus::Ready).await;
+    let handle = mgr.task(&task.id).unwrap();
+    let fixed_ms = 1_234.0;
+    handle.state.lock().task.updated_ms = fixed_ms;
+
+    mgr.rename(&task.id, "Custom Title").unwrap();
+    assert_eq!(handle.state.lock().task.updated_ms, fixed_ms);
+
+    let after_mcp = mgr.set_mcp_overrides(&task.id, BTreeMap::from([("github".into(), false)])).unwrap();
+    assert_eq!(after_mcp.updated_ms, fixed_ms);
+
+    let after_skill =
+        mgr.set_skill_overrides(&task.id, BTreeMap::from([("triage".into(), AgentSkillMode::Off)])).unwrap();
+    assert_eq!(after_skill.updated_ms, fixed_ms);
+
+    let after_memory = mgr
+        .set_memory_overrides(
+            &task.id,
+            AgentMemoryOverrides { auto_memory: Some(AutoMemoryMode::Off), entries: BTreeMap::new() },
+        )
+        .unwrap();
+    assert_eq!(after_memory.updated_ms, fixed_ms);
 }

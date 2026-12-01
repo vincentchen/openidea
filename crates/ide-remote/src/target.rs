@@ -72,7 +72,8 @@ fn replace_root(s: &str, root: &str, remote: &str) -> String {
             out.push_str(remote);
             if root.contains('\\') {
                 let end = after
-                    .find(|c: char| c.is_whitespace() || matches!(c, ';' | ',' | '"' | '\''))
+                    // `:` too: past the drive letter, it only separates a POSIX path list.
+                    .find(|c: char| c.is_whitespace() || matches!(c, ';' | ':' | ',' | '"' | '\''))
                     .unwrap_or(after.len());
                 out.push_str(&after[..end].replace('\\', "/"));
                 after = &after[end..];
@@ -153,6 +154,18 @@ pub fn ssh_debug_command(
     })
 }
 
+/// `command` (an SSH target's Node.js command) with the inspector waiting on the host's loopback
+/// `port`, which the IDE reaches through an SSH forward.
+pub fn ssh_node_debug_command(command: &RemoteCommand, port: u16) -> IdeResult<RemoteCommand> {
+    if command.shell_line.is_some() {
+        return Err(IdeError::invalid(
+            "a shell command line can't be debugged on a run target: set the Node interpreter to node and the JavaScript file to the script",
+        ));
+    }
+    let line = crate::docker::node_debug_command(&command.program, &command.args, "127.0.0.1", port)?;
+    Ok(RemoteCommand { program: line[0].clone(), args: line[1..].to_vec(), shell_line: None, ..command.clone() })
+}
+
 /// The interpreter of an [`ssh_debug_command`] (with its options, or behind `uv run`).
 pub fn debug_interpreter(debug: &RemoteCommand, bootstrap: &str) -> RemoteCommand {
     let end = debug.args.iter().position(|a| a == bootstrap).unwrap_or(debug.args.len());
@@ -179,7 +192,7 @@ pub fn debugpy_probe(debug: &RemoteCommand, bootstrap: &str) -> String {
 /// `java` flags whose value is a path list that may point outside the project
 /// (`~/.m2` jars, `--module-path` entries): deployment sync only uploads the
 /// project root, so these entries need their own sync + rewrite (#2641).
-const PATH_LIST_FLAGS: [&str; 6] =
+pub(crate) const PATH_LIST_FLAGS: [&str; 6] =
     ["-cp", "-classpath", "--class-path", "-p", "--module-path", "--upgrade-module-path"];
 
 /// The separator of a `-cp` value on this (client) machine.
@@ -358,6 +371,8 @@ pub struct RemoteStart {
 pub struct RemoteDebug {
     pub command: RemoteCommand,
     pub tunnel: ide_ssh::Tunnel,
+    /// Printed right before the program starts (`docker::NODE_DEBUG_FOLDER`).
+    pub note: Option<String>,
 }
 
 impl RemoteRuns {
@@ -485,6 +500,9 @@ async fn run_remote(
         return Err(IdeError::cancelled());
     }
     on_output(OutputChunk::System { text: format!("{}\n", command.display()) });
+    if let Some(note) = start.debug.as_ref().and_then(|d| d.note.as_ref()) {
+        on_output(OutputChunk::System { text: format!("{note}\n") });
+    }
     let out = on_output.clone();
     let process = start
         .session
@@ -558,6 +576,26 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn debugs_node_on_an_ssh_host_through_its_loopback_port() {
+        let target = RunTarget { node: "/opt/node/bin/node".into(), ..Default::default() };
+        let plain = remote_command(
+            &config("/usr/local/bin/node", &["--enable-source-maps", "/work/proj/src/main.js"], None),
+            &target,
+            Path::new("/work/proj"),
+            "/home/me/proj",
+        );
+        let debug = ssh_node_debug_command(&plain, 50123).unwrap();
+        assert_eq!(debug.program, "/opt/node/bin/node");
+        assert_eq!(debug.args, ["--inspect-brk=127.0.0.1:50123", "--enable-source-maps", "/home/me/proj/src/main.js"]);
+        assert_eq!((debug.cwd.as_str(), &debug.env), (plain.cwd.as_str(), &plain.env));
+        let tsx = RemoteCommand { program: "tsx".into(), ..plain.clone() };
+        assert!(ssh_node_debug_command(&tsx, 50123).unwrap_err().message.contains("--experimental-strip-types"));
+        let shell = RemoteCommand { shell_line: Some("node main.js".into()), ..plain };
+        assert!(ssh_node_debug_command(&shell, 50123).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn debugs_python_on_an_ssh_host_through_its_loopback_port() {
         let target = RunTarget { python: "/opt/py/bin/python".into(), ..Default::default() };
         let root = Path::new("/work/proj");
@@ -598,6 +636,11 @@ mod tests {
         assert_eq!(replace_root("/work/proj2/x:/work/proj/y", "/work/proj", "/srv"), "/work/proj2/x:/srv/y");
         assert_eq!(replace_root("/work/proj", "/work/proj", "/srv"), "/srv");
         assert_eq!(replace_root(r"C:\p\src/a.py C:\p2", r"C:\p", "/srv"), r"/srv/src/a.py C:\p2");
+        assert_eq!(
+            replace_root(r"C:\work\proj:C:\work\proj\src", r"C:\work\proj", "/mnt/c/work/proj"),
+            "/mnt/c/work/proj:/mnt/c/work/proj/src",
+            "each root of a PYTHONPATH list"
+        );
     }
 
     /// Unix/Windows spellings of the same layout: one inside-root entry, one

@@ -140,6 +140,15 @@ pub async fn debug_start(host: &Host, window: &str, config: LaunchConfig) -> Ide
         config = add_java_source_paths(config, &roots);
     }
     let root = config.cwd.clone().map(PathBuf::from).unwrap_or_default();
+    // No lldb-dap on this host (most Linux hosts): CodeLLDB, else GDB 14+.
+    if config.adapter == "lldb-dap" {
+        let (root, settings) = (root.clone(), settings.clone());
+        config = ide_dap::native::choose(config, move |command| {
+            ide_sdk::apply::tool_command(&root, &settings, command)
+                .or_else(|| ide_dap::adapter::resolve_binary(command, &root))
+        })
+        .await?;
+    }
     let mut ruby_tools = Vec::new();
     if config.adapter == "rdbg" && config.request == "launch" {
         let project_root = host.project(window).map(|p| p.root.clone()).unwrap_or_else(|_| root.clone());
@@ -598,6 +607,26 @@ pub async fn debug_disassemble(
 #[command(trust = trusted)]
 pub fn debug_breakpoint_states(host: &Host, path: PathBuf) -> IdeResult<Vec<BreakpointState>> {
     Ok(host.debugger.breakpoint_states(&path))
+}
+
+/// This window's stored breakpoints, with their full attributes (not just verification states).
+/// Kept as a plain function: the MCP tools list and edit them under the window's owner, so they
+/// are sent to this window's sessions just like breakpoints set in the editor.
+pub fn debug_breakpoints(
+    host: &Host,
+    window: &str,
+) -> (std::collections::BTreeMap<PathBuf, Vec<Breakpoint>>, Vec<FunctionBreakpoint>, Vec<DataBreakpoint>) {
+    host.debugger.breakpoints(host.owner_window(window))
+}
+
+/// Whether a live session is suspended; `None` once it has ended. Used by tools that wait for a pause.
+pub fn debug_session_suspended(host: &Host, session: DebugSessionId) -> Option<bool> {
+    host.debugger.session_suspended(session)
+}
+
+/// The thread the session last stopped in, when the adapter named one. Frame tools default to it.
+pub fn debug_stopped_thread(host: &Host, session: DebugSessionId) -> Option<i64> {
+    host.debugger.stopped_thread(session)
 }
 
 /// This window's live sessions, including adapter-started child sessions.

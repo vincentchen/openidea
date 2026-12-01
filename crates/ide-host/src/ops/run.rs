@@ -448,18 +448,26 @@ async fn start_inner(
         }
         let target = ide_remote::service::run_target(&settings, id)?;
         if target.kind != RunTargetKind::Ssh {
-            // A local run of the docker CLI: the command is resolved in the container, and
-            // this machine's toolchains and `PYTHONPATH` don't apply.
-            let mut config = config;
-            if ide_run::is_python_kind(&config.kind) {
-                container_python_path(&mut config.env, &super::python::paths(&project), &project.root);
+            // A local run of the docker CLI or `wsl.exe`: the command is resolved in the
+            // container or distribution, and this machine's toolchains and `PYTHONPATH` don't apply.
+            // The settings of the workspace member it belongs to derived its values.
+            let mut member = config.clone();
+            let (member_root, member_settings, fallback) = settings_for(host, &project, &mut member)?;
+            let derived = Derived { root: &member_root, fallback: fallback.as_deref(), settings: &member_settings };
+            let config = remote_config(&config, derived, &project.root, &super::python::paths(&project));
+            let (config, note) = if target.kind == RunTargetKind::Wsl {
+                (container::prepare_wsl(host, &project.root, target, config).await?, None)
+            } else {
+                container::prepare(host, &project.root, target, config).await?
+            };
+            if let Some(note) = note {
+                on_output(OutputChunk::System { text: format!("{note}\n") });
             }
-            let config = container::prepare(host, &project.root, target, config).await?;
             let encoding = settings.console.encoding;
             let options = StartOptions {
                 encoding: Some(encoding).filter(|e| !e.trim().is_empty()),
                 python_paths: Vec::new(),
-                // A folder on this machine: not in the container.
+                // A folder on this machine: not in the container or distribution.
                 ruby_reporter: None,
                 plots: None,
                 capture_junit_reports: false,
@@ -540,11 +548,23 @@ async fn start_inner(
         .await
         .map_err(|e| IdeError::internal(e.to_string()))??;
     }
+    let xcode_container = matches!(config.kind.as_str(), "xcode" | "xcode-test")
+        .then(|| xcode_container(&config).map(|c| run_dir.join(c)))
+        .flatten();
     if config.kind == "xcode" {
         let (dir, cache) = (run_dir.clone(), project.cache_dir.clone());
         config = host
             .blocking(move || {
                 ide_run::xcode::prepare(&dir, &cache, &mut config)?;
+                Ok(config)
+            })
+            .await?;
+    }
+    if config.kind == ide_run::xcode_clean::KIND {
+        let (dir, cache) = (run_dir.clone(), project.cache_dir.clone());
+        config = host
+            .blocking(move || {
+                ide_run::xcode_clean::prepare(&dir, &cache, &mut config)?;
                 Ok(config)
             })
             .await?;
@@ -560,9 +580,10 @@ async fn start_inner(
     }
     if config.kind == "xcode-test" {
         let bundles = project.cache_dir.join("xcresult");
+        let dir = project.root.clone();
         config = host
             .blocking(move || {
-                ide_run::xcode::prepare_test(&mut config, &bundles)?;
+                ide_run::xcode::prepare_test(&mut config, &dir, &bundles)?;
                 Ok(config)
             })
             .await?;
@@ -600,7 +621,128 @@ async fn start_inner(
             previous.emit(event);
         });
     }
+    let on_output = match xcode_container {
+        Some(container) => {
+            let (output, problems) = xcodebuild_problems(&project, &config.id, &run_dir, container, on_output, sink);
+            sink = problems;
+            output
+        }
+        None => on_output,
+    };
     host.processes.start(&project.root, &config, &options, sink, Box::new(move |c| on_output(c)))
+}
+
+/// The `-project` / `-workspace` an Xcode configuration builds, relative to its folder.
+fn xcode_container(config: &RunConfig) -> Option<String> {
+    config.extras.params.get("container").cloned().or_else(|| {
+        let at = config.args.iter().position(|a| a == "-project" || a == "-workspace")?;
+        config.args.get(at + 1).cloned()
+    })
+}
+
+const XCODEBUILD_SOURCE: &str = "xcodebuild";
+
+/// Sends the compiler messages in an Xcode configuration's `xcodebuild` output to Problems as they
+/// arrive, after clearing the ones its previous run reported. Messages without a location (linker
+/// errors) are listed on the project file (`project.pbxproj` / `contents.xcworkspacedata`).
+fn xcodebuild_problems(
+    project: &crate::project::Project,
+    config_id: &str,
+    cwd: &Path,
+    container: PathBuf,
+    on_output: Emit<OutputChunk>,
+    sink: ide_core::SharedSink,
+) -> (Emit<OutputChunk>, ide_core::SharedSink) {
+    use ide_build::compile::{BuildMessage, XcodebuildMessages, diagnostics_from};
+    use ide_core::IdeEvent;
+    use std::collections::BTreeMap;
+
+    let project_file = container.join(if container.extension().is_some_and(|e| e == "xcworkspace") {
+        "contents.xcworkspacedata"
+    } else {
+        "project.pbxproj"
+    });
+    let reported = project.xcodebuild_problems.clone();
+    let previous = reported.lock().insert(config_id.to_owned(), Vec::new()).unwrap_or_default();
+    for path in previous {
+        sink.emit(IdeEvent::Diagnostics { path: path.into(), source: XCODEBUILD_SOURCE.into(), items: Vec::new() });
+    }
+    struct State {
+        parser: XcodebuildMessages,
+        /// Unfinished lines of stdout and stderr.
+        partial: [String; 2],
+        files: BTreeMap<PathBuf, Vec<BuildMessage>>,
+    }
+    let state = Arc::new(parking_lot::Mutex::new(State {
+        parser: XcodebuildMessages::new(&project.root, cwd),
+        partial: Default::default(),
+        files: BTreeMap::new(),
+    }));
+    let config_id = config_id.to_owned();
+    let publish = {
+        let sink = sink.clone();
+        move |state: &mut State, messages: Vec<BuildMessage>| {
+            let mut changed = Vec::new();
+            for mut m in messages {
+                if m.path.is_none() {
+                    m.path = Some(project_file.clone().into());
+                    m.range = Some(ide_core::Range::default());
+                }
+                let Some(path) = m.path.clone().map(PathBuf::from) else { continue };
+                if !state.files.contains_key(&path) {
+                    reported.lock().entry(config_id.clone()).or_default().push(path.clone());
+                }
+                state.files.entry(path.clone()).or_default().push(m);
+                if !changed.contains(&path) {
+                    changed.push(path);
+                }
+            }
+            for path in changed {
+                let items = diagnostics_from(&state.files[&path], XCODEBUILD_SOURCE).remove(&path).unwrap_or_default();
+                sink.emit(IdeEvent::Diagnostics { path: path.into(), source: XCODEBUILD_SOURCE.into(), items });
+            }
+        }
+    };
+    let publish = Arc::new(publish);
+    let output: Emit<OutputChunk> = {
+        let (state, publish) = (state.clone(), publish.clone());
+        Arc::new(move |chunk: OutputChunk| {
+            let stream = match &chunk {
+                OutputChunk::Stdout { text } => Some((0, text)),
+                OutputChunk::Stderr { text } => Some((1, text)),
+                OutputChunk::System { .. } => None,
+            };
+            if let Some((i, text)) = stream {
+                let mut guard = state.lock();
+                let s = &mut *guard;
+                s.partial[i].push_str(text);
+                let mut messages = Vec::new();
+                while let Some(end) = s.partial[i].find('\n') {
+                    let line: String = s.partial[i].drain(..=end).collect();
+                    messages.extend(s.parser.feed(line.trim_end_matches(['\n', '\r'])));
+                }
+                publish(s, messages);
+            }
+            on_output(chunk);
+        })
+    };
+    let problems: ide_core::SharedSink = Arc::new(move |event: IdeEvent| {
+        if matches!(event, IdeEvent::RunExited { .. }) {
+            let mut guard = state.lock();
+            let s = &mut *guard;
+            let mut messages = Vec::new();
+            for i in 0..2 {
+                let rest = std::mem::take(&mut s.partial[i]);
+                if !rest.is_empty() {
+                    messages.extend(s.parser.feed(rest.trim_end_matches('\r')));
+                }
+            }
+            messages.extend(s.parser.finish());
+            publish(s, messages);
+        }
+        sink.emit(event);
+    });
+    (output, problems)
 }
 
 /// Plugins' Java agents (`[[contributes.javaAgents]]`, granted `java.agent`) for the JVM of an
@@ -726,6 +868,44 @@ pub use commands::*;
 #[cfg(test)]
 mod ownership_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_remote_run_gets_none_of_this_machines_derived_values() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let venv = root.join(".venv");
+        std::fs::create_dir_all(venv.join("bin")).unwrap();
+        std::fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        std::fs::write(venv.join("bin/python"), "").unwrap();
+        let mut settings = ide_core::settings::Settings::default();
+        settings.languages.python.interpreter = venv.join("bin/python").to_string_lossy().into_owned();
+        let mut config = RunConfig {
+            id: "app".into(),
+            name: "app".into(),
+            kind: "python".into(),
+            command: "python".into(),
+            args: vec!["main.py".into()],
+            cwd: None,
+            env: [("FOO".to_owned(), "bar".to_owned())].into(),
+            detected: false,
+            is_test: false,
+            debug_adapter: None,
+            allow_parallel: false,
+            extras: Default::default(),
+        };
+        config.extras.target = Some("wsl".into());
+        ide_sdk::apply::apply_to_run_configs(std::slice::from_mut(&mut config), root, &settings);
+        assert!(config.env.contains_key("VIRTUAL_ENV") && config.env.contains_key("PATH"), "{:?}", config.env);
+        config.env.insert("GOFLAGS".into(), "-mod=mod".into());
+        let derived = Derived { root, fallback: None, settings: &settings };
+        let out = remote_config(&config, derived, root, &[root.to_path_buf()]);
+        assert_eq!(out.env.keys().collect::<Vec<_>>(), ["FOO", "GOFLAGS", "PYTHONPATH"], "{:?}", out.env);
+        assert_eq!(out.command, "python", "the interpreter is the target's");
+        assert_eq!(out.extras.target.as_deref(), Some("wsl"));
+        assert!(has_local_path("/opt/go") && has_local_path("/a/bin:/b/bin"));
+        assert!(!has_local_path("-mod=mod") && !has_local_path("https://proxy.golang.org,direct"), "kept: not paths");
+    }
 
     #[cfg(unix)]
     #[test]
@@ -925,6 +1105,9 @@ pub async fn run_container_path(
         if !path.starts_with('/') {
             return Ok(None);
         }
+        if run_target.kind == RunTargetKind::Wsl {
+            return Ok(ide_remote::wsl::local_file(&path, &run_target, &root).filter(|f| f.is_file()).map(Into::into));
+        }
         let library = snapshots
             .and_then(|dir| ide_sdk::container_python::current(&dir))
             .and_then(|(dir, snapshot)| ide_sdk::container_python::snapshot_file(&dir, &snapshot, &path));
@@ -937,9 +1120,39 @@ pub async fn run_container_path(
     .await
 }
 
-/// The project's source roots on `PYTHONPATH` in a container, as a local run gets them:
-/// they are mounted with the project, and `container::prepare` maps their paths. The
-/// container's separator is `:`, whatever this machine's is.
+/// `config` for a container or WSL distribution: without what settings derived from this
+/// machine (its `PATH`, `VIRTUAL_ENV`, toolchain homes, resolved interpreter paths), which
+/// would replace the values there, and with the project's source roots on `PYTHONPATH`.
+/// Values that settings derive but that are not paths of this machine (`GOPROXY`, `GOFLAGS`)
+/// still apply there and are kept.
+fn remote_config(config: &RunConfig, derived: Derived<'_>, root: &Path, python_roots: &[PathBuf]) -> RunConfig {
+    let plain = ide_sdk::apply::without_derived_in(config, derived.root, derived.fallback, derived.settings);
+    let mut out = config.clone();
+    out.command = plain.command;
+    out.env.retain(|key, value| plain.env.contains_key(key) || !has_local_path(value));
+    if ide_run::is_python_kind(&out.kind) {
+        container_python_path(&mut out.env, python_roots, root);
+    }
+    out
+}
+
+/// The settings a configuration's derived values come from (see [`settings_for`]).
+#[derive(Clone, Copy)]
+struct Derived<'a> {
+    root: &'a Path,
+    fallback: Option<&'a Path>,
+    settings: &'a ide_core::settings::Settings,
+}
+
+/// `value` is an absolute path of this machine, alone or first in a path list (a URL such
+/// as `GOPROXY`'s is not: its first part is `https`).
+fn has_local_path(value: &str) -> bool {
+    std::env::split_paths(value).find(|p| !p.as_os_str().is_empty()).is_some_and(|p| p.is_absolute())
+}
+
+/// The project's source roots on `PYTHONPATH` in a container or WSL distribution, as a local
+/// run gets them: they are mounted with the project, and `container::prepare` /
+/// `prepare_wsl` map their paths. The separator there is `:`, whatever this machine's is.
 fn container_python_path(env: &mut std::collections::BTreeMap<String, String>, roots: &[PathBuf], root: &Path) {
     let mut paths: Vec<String> =
         roots.iter().filter(|p| p.starts_with(root)).map(|p| p.to_string_lossy().into_owned()).collect();

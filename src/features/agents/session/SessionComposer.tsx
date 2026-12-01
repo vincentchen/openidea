@@ -11,6 +11,7 @@ import { Composer } from "../Composer";
 import { ConfigPickers } from "../ConfigPickers";
 import { HermesProfilePicker } from "../HermesProfilePicker";
 import { McpPicker } from "../McpPicker";
+import { MemoryPicker } from "../MemoryPicker";
 import { SkillsPicker } from "../SkillsPicker";
 import styles from "../Session.module.css";
 import { SessionAssets } from "../SessionAssets";
@@ -32,6 +33,7 @@ import {
   sendQueuedNow,
   setTaskConfig,
   setTaskMcpOverrides,
+  setTaskMemoryOverrides,
   setTaskRecoveryWindow,
   setTaskSkillOverrides,
   stopBackgroundTask,
@@ -93,7 +95,7 @@ function InterruptedBanner({ task }: { task: AgentTask }) {
         <Button
           size="small"
           variant="primary"
-          icon="resume"
+          icon="agent-resume"
           disabled={resuming}
           onClick={() => {
             setResuming(true);
@@ -140,7 +142,7 @@ function WaitingForNetworkBanner({ task }: { task: AgentTask }) {
         <Button
           size="small"
           variant="primary"
-          icon="resume"
+          icon="agent-resume"
           onClick={() =>
             void resumeTask(task.id).catch((e: unknown) =>
               notifications().notify({
@@ -322,6 +324,7 @@ export function SessionComposer({
   const [configuring, setConfiguring] = useState<typeof configChange.current>(null);
   const [mcpOpenRequest, setMcpOpenRequest] = useState(0);
   const [skillsOpenRequest, setSkillsOpenRequest] = useState(0);
+  const [memoryOpenRequest, setMemoryOpenRequest] = useState(0);
   const [assetFocus, setAssetFocus] = useState(0);
   const agentCommands = useAgentCommands(task.provider, task.id, task.commands);
   const busy = isBusy(task.status);
@@ -378,12 +381,13 @@ export function SessionComposer({
   };
   const openMcp = () => setMcpOpenRequest((n) => n + 1);
   const openSkills = () => setSkillsOpenRequest((n) => n + 1);
+  const openMemory = () => setMemoryOpenRequest((n) => n + 1);
   const shown = useEditorShown();
   const effortAnnouncement = useEffortFocus(focusRoot, shown && task.status !== "archived", task.config, setOption);
   return (
     <div className={styles.composerArea}>
       {task.status === "archived" && (
-        <div className={styles.banner}>
+        <div className={clsx(styles.banner, styles.bannerNeutral)}>
           <span className={styles.bannerText}>
             <T>This task is archived. Unarchive it to continue the conversation.</T>
           </span>
@@ -425,10 +429,12 @@ export function SessionComposer({
         onSubmit={send}
         onOpenMcp={openMcp}
         onOpenSkills={openSkills}
+        onOpenMemory={openMemory}
         disabled={task.status === "archived"}
         addMenu={[
           { id: "mcp", label: "MCP Servers…", icon: "plugin", disabled: task.status === "archived", run: openMcp },
-          { id: "skills", label: "Skills…", icon: "bulb", disabled: task.status === "archived", run: openSkills },
+          { id: "skills", label: "Skills…", icon: "skills", disabled: task.status === "archived", run: openSkills },
+          { id: "memory", label: "Memory…", icon: "history", disabled: task.status === "archived", run: openMemory },
         ]}
         toolbar={
           <>
@@ -483,6 +489,23 @@ export function SessionComposer({
                 )
               }
             />
+            <MemoryPicker
+              provider={task.provider}
+              overrides={task.memoryOverrides}
+              disabled={task.status === "archived"}
+              busy={busy}
+              openRequest={memoryOpenRequest}
+              hideTrigger
+              onChange={(next) =>
+                void setTaskMemoryOverrides(task.id, next).catch((e: unknown) =>
+                  notifications().notify({
+                    level: "error",
+                    title: "Couldn't change the setting",
+                    body: String(e),
+                  }),
+                )
+              }
+            />
           </>
         }
         actions={
@@ -504,6 +527,7 @@ export function SessionComposer({
         changes={changes}
         commits={commits}
         onOpenChanges={onOpenChanges}
+        onOpenMemory={task.status === "archived" ? undefined : openMemory}
         effortAnnouncement={effortAnnouncement}
       />
     </div>

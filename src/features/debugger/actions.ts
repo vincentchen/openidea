@@ -9,6 +9,7 @@ import {
   type AttachableProcess,
   type DebugSessionId,
   type LaunchConfig,
+  type McpBreakpoint,
   type RunConfig,
   type RunId,
 } from "@/platform/ipc";
@@ -25,14 +26,18 @@ import { lineHasCode } from "./breakpoints/codeLines";
 import { canPlaceBreakpoint, templateBreakpoints } from "./breakpoints/languages";
 import {
   breakpointsOf,
+  flushBreakpoints,
   removeAllBreakpoints,
+  removeBreakpoint,
   removeFileBreakpoints,
+  setFileBreakpoints,
   setMuted,
   toggleBreakpoint,
   toggleTemporaryBreakpoint,
   updateBreakpoint,
   useBreakpoints,
 } from "./breakpoints/store";
+import { makeBreakpoint, sortByLine } from "./breakpoints/model";
 import {
   removeAllSpecial,
   removeSpecialIn,
@@ -68,9 +73,9 @@ import { DEVTOOLS_WINDOWS, devToolsUrl, refreshDevTools, WIDGET_PREVIEW_WINDOW }
 import { debugUnsupportedReason, launchConfigFor, withEnvFiles } from "./launch";
 import { attachConfig } from "./attach";
 import {
-  isPythonAttachTarget,
+  isTargetAttach,
   isRemoteConfig,
-  pythonAttachConfig,
+  targetAttachConfig,
   REMOTE_JVM,
   remoteAttachConfig,
   remoteJvmTarget,
@@ -522,6 +527,9 @@ async function warnWithoutXdebug(launch: LaunchConfig) {
   });
 }
 
+/** How long an agent-started debug configuration may take to attach after its Debug action. */
+const MCP_START_WAIT_MS = 120_000;
+
 export function registerDebugActions(): () => void {
   // A stream trace runs the program from the paused thread, so nothing may move it until the trace ends.
   const paused = "debugSessionPaused && !debugStreamTracing";
@@ -615,12 +623,109 @@ export function registerDebugActions(): () => void {
       run: ({ arg }) => report(tx("Cannot start debugging"), startConfig(arg)),
     },
     {
+      id: "debug.mcpStart",
+      title: "Debug Configuration for an Agent",
+      description:
+        "Starts the configuration chosen by the MCP server's xdebug_start_debugger_session with the IDE's Debug action and reports the session it started.",
+      category: "Debug",
+      hidden: true,
+      when: "projectOpen",
+      run: async ({ arg }) => {
+        const { config, onStarted } = arg as { config: unknown; onStarted?: (id: number) => void };
+        const before = new Set(Object.keys(useDebug.getState().sessions));
+        const name = config && typeof config === "object" && "name" in config ? String(config.name) : undefined;
+        const fresh = () =>
+          Object.values(useDebug.getState().sessions).find(
+            (s) => !before.has(String(s.id)) && (name == null || s.name === name),
+          );
+        // The Run feature's Debug action runs before-launch tasks and prepares the launch;
+        // fall back to the debugger's own start when Run is not loaded.
+        if (getAction("run.debugConfig")) await executeAction("run.debugConfig", config);
+        else await startConfig(config);
+        // A build tool's JVM attaches once it is up, after the action returns.
+        const started =
+          fresh() ??
+          (await new Promise<ReturnType<typeof fresh>>((resolve) => {
+            const timer = setTimeout(() => {
+              off();
+              resolve(undefined);
+            }, MCP_START_WAIT_MS);
+            const off = useDebug.subscribe(() => {
+              const s = fresh();
+              if (!s) return;
+              clearTimeout(timer);
+              off();
+              resolve(s);
+            });
+          }));
+        if (!started) throw new Error("The debug session did not start");
+        onStarted?.(started.id);
+      },
+    },
+    {
+      id: "debug.mcpSetBreakpoint",
+      title: "Set a Breakpoint for an Agent",
+      description: "Applies one breakpoint edit to the editor's current list and mirrors it to the backend.",
+      category: "Debug",
+      hidden: true,
+      when: "projectOpen",
+      run: async ({ arg }) => {
+        const { path, breakpoint } = arg as { path: string; breakpoint: McpBreakpoint };
+        await flushBreakpoints();
+        const line = Math.max(0, breakpoint.line - 1);
+        const list = breakpointsOf(path).filter((b) => b.line !== line);
+        setFileBreakpoints(
+          path,
+          sortByLine([
+            ...list,
+            makeBreakpoint(line, {
+              enabled: breakpoint.enabled !== false,
+              condition: breakpoint.condition ?? null,
+              hitCondition: breakpoint.hitCondition ?? null,
+              logMessage: breakpoint.logMessage ?? null,
+              // A log message makes a logpoint (DAP never suspends for it).
+              suspend: breakpoint.logMessage ? false : undefined,
+            }),
+          ]),
+        );
+        await flushBreakpoints();
+      },
+    },
+    {
+      id: "debug.mcpRemoveBreakpoints",
+      title: "Remove Breakpoints for an Agent",
+      description: "Removes one line, a file's breakpoints or all of them from the editor's current list.",
+      category: "Debug",
+      hidden: true,
+      when: "projectOpen",
+      run: async ({ arg }) => {
+        const { path, line } = arg as { path: string | null; line: number | null };
+        await flushBreakpoints();
+        if (path == null) removeAllBreakpoints();
+        else if (line == null) removeFileBreakpoints(path);
+        else {
+          const found = breakpointsOf(path).find((b) => b.line === line - 1);
+          if (found) removeBreakpoint(path, found.id);
+        }
+        await flushBreakpoints();
+      },
+    },
+    {
+      id: "debug.mcpFlushBreakpoints",
+      title: "Flush Agent Breakpoints",
+      description: "Mirrors the editor's pending breakpoint edits to the backend before an agent reads them.",
+      category: "Debug",
+      hidden: true,
+      when: "projectOpen",
+      run: () => flushBreakpoints(),
+    },
+    {
       id: "debug.attach",
       title: "Attach Debugger",
       category: "Debug",
       hidden: true,
-      // Also debugpy to a Python program in a run target's container
-      // (arg: { name, adapter: "debugpy", hostName, port, remoteRoot, process }).
+      // Also debugpy or js-debug to a Python or Node.js program on a run target
+      // (arg: { name, adapter: "debugpy" | "js-debug", hostName, port, remoteRoot, process }).
       // Also a process from Attach to Process (arg: { attachable, process, runConfig }).
       description:
         "Attach the Java debugger to a JVM listening for JDWP (arg: { name, module, hostName, port, process })",
@@ -632,7 +737,7 @@ export function registerDebugActions(): () => void {
             if (!root) return;
             let launch: LaunchConfig;
             if (isAttachableTarget(arg)) launch = await attachConfig(arg.attachable, root);
-            else if (isPythonAttachTarget(arg)) launch = pythonAttachConfig(arg, root);
+            else if (isTargetAttach(arg)) launch = targetAttachConfig(arg, root);
             else if (isJavaAttachTarget(arg)) launch = await javaAttachConfig(arg, root);
             else return;
             const process = (arg.process ?? null) as RunId | null;

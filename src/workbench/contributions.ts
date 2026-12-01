@@ -146,6 +146,11 @@ export interface EditorKindContribution {
   /** Small marker rendered in the tab's trailing slot (a status dot for live state). */
   trailing?: (input: EditorInput) => ReactNode;
   /**
+   * CSS colour tinting the tab, for kinds that are not files and so have no path for
+   * `setFileDecorations` to hang a decoration on (a table shows its data source's colour).
+   */
+  tabTint?: (input: EditorInput) => string | undefined;
+  /**
    * Its tabs are saved with the editor session and reopened with the project (their
    * `data` must be plain JSON). The editor closes tabs whose target is gone itself.
    */
@@ -164,6 +169,11 @@ export interface EditorKindContribution {
    * `splitInput`, or moves the tab instead.
    */
   singleton?: boolean;
+  /**
+   * A preview tab its opener asks for is granted even with Opening Policy › Enable preview tab
+   * off, so stepping through a change set's diffs reuses one tab. Pinned or kept tabs stay.
+   */
+  reusesPreviewTab?: boolean;
   /** Fresh input opened when splitting a `singleton` tab (e.g. a new shell in the same cwd). */
   splitInput?(input: EditorInput): EditorInput | Promise<EditorInput | null> | null;
   /** Last tab showing this input closed (including split tabs and tab-limit eviction). */
@@ -235,6 +245,18 @@ export const useEditorTabTitles = create<{ revision: number }>(() => ({ revision
 /** An editor kind's tab title may have changed outside the tab state (e.g. a renamed agent task). */
 export function notifyTabTitlesChanged() {
   useEditorTabTitles.setState((s) => ({ revision: s.revision + 1 }));
+}
+
+/**
+ * Bumped by `notifyTabTintsChanged`; tabs whose kind supplies `tabTint` re-render. The tint
+ * lives in the kind's own store (a data source's colour), not in the contributions state, so
+ * nothing else would tell the tab row it changed.
+ */
+export const useEditorTabTints = create<{ revision: number }>(() => ({ revision: 0 }));
+
+/** A `tabTint` kind's colour may have changed (a data source's colour was edited). */
+export function notifyTabTintsChanged() {
+  useEditorTabTints.setState((s) => ({ revision: s.revision + 1 }));
 }
 
 /** Bumped by `notifyEditorDocumentChanged`; selectors reading `isDirty` re-run on it. */
@@ -709,6 +731,7 @@ export interface TextEditorWrapperContribution {
   /** Yields to any other wrapper matching the file (a plugin's editor for `*.diagram.svg`). */
   fallback?: boolean;
   matches(path: string): boolean;
+  matchesVirtual?(uri: string): boolean;
   component: ComponentType<{ path: string; tabId: string; children: ReactNode; actionsInTabs?: boolean }>;
   /** Layout controls in the tab strip; the wrapper supplies a floating fallback when tabs are hidden. */
   tabActions?: ComponentType<{ path: string; tabId: string }>;
@@ -734,10 +757,11 @@ export function registerTextEditorWrapper(w: TextEditorWrapperContribution): () 
 export function textEditorWrapperFor(
   wrappers: ReadonlyMap<string, TextEditorWrapperContribution>,
   path: string,
+  virtual = false,
 ): TextEditorWrapperContribution | undefined {
   let fallback: TextEditorWrapperContribution | undefined;
   for (const w of wrappers.values()) {
-    if (!w.matches(path)) continue;
+    if (!(virtual ? w.matchesVirtual?.(path) : w.matches(path))) continue;
     if (!w.fallback) return w;
     fallback ??= w;
   }

@@ -27,10 +27,12 @@ pub mod relay;
 mod requests;
 pub mod rpc;
 pub mod shell_env;
+mod swiftlint;
 pub mod trust;
 mod ts_code_style;
 mod tsc_watch;
 pub mod web_server;
+mod xcode_env;
 
 pub use project::{Project, history_retention};
 
@@ -108,6 +110,7 @@ pub struct Host {
     pub data_dir: PathBuf,
     /// Machine-local tools and rebuildable caches.
     pub local_data_dir: PathBuf,
+    home_dir: Option<PathBuf>,
     pub languages: Arc<LanguageRegistry>,
     syntax: Arc<OnceLock<Arc<Syntax>>>,
     pub global_settings: SettingsStore,
@@ -206,6 +209,11 @@ impl Host {
         self
     }
 
+    /// User home directory used by agent memory discovery.
+    pub fn home_dir(&self) -> Option<PathBuf> {
+        self.home_dir.clone()
+    }
+
     pub fn new(config: HostConfig) -> Self {
         let HostConfig {
             config_dir,
@@ -268,6 +276,7 @@ impl Host {
             config_dir,
             data_dir,
             local_data_dir,
+            home_dir: dirs::home_dir(),
             sink_for,
             owner,
             runtime,
@@ -456,6 +465,9 @@ impl Host {
         if let Some(phpstan) = &project.phpstan {
             phpstan.stop();
         }
+        if let Some(swiftlint) = &project.swiftlint {
+            swiftlint.stop();
+        }
         if let Some(watch) = &project.tsc_watch {
             watch.stop();
         }
@@ -539,6 +551,8 @@ impl Host {
             if let Some(retired) = retired {
                 let _ = retired.join();
             }
+            // The project's buffers, index and caches are dropped: hand their pages back.
+            ide_core::memory::release_free_pages_soon();
         })
     }
 
@@ -695,6 +709,9 @@ impl Host {
             }
             if let Some(phpstan) = &project.phpstan {
                 phpstan.stop();
+            }
+            if let Some(swiftlint) = &project.swiftlint {
+                swiftlint.stop();
             }
             if let Some(watch) = &project.tsc_watch {
                 watch.stop();

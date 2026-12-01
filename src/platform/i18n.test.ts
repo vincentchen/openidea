@@ -284,10 +284,14 @@ describe("catalogs", () => {
   const OWN_SCRIPT = new Set(["zh", "ko"]);
   /** Product names intentionally kept as written in every locale. */
   const SAME_AS_ENGLISH = new Set([
+    "SCREAMING_SNAKE_CASE",
+    "camelCase",
     // PostgreSQL storage parameters, the placeholder of Modify Table's Storage options field.
     "fillfactor=70, autovacuum_enabled=false",
     // The placeholder of an Xcode run configuration's project or workspace field.
     "App.xcodeproj",
+    // The Swift settings field naming the Xcode a project uses.
+    "Xcode",
     // GitHub's product name, the title of its tool window.
     "GitHub Actions",
     "Flutter DevTools",
@@ -331,6 +335,7 @@ describe("catalogs", () => {
     "Go",
     "Rust",
     "Kotlin",
+    "Swift",
     "Claude Code",
     "GitHub Copilot",
     "Codex",

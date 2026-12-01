@@ -1,5 +1,4 @@
 import { tx, txPart } from "@/platform/i18n";
-import { call, commands } from "@/platform/ipc";
 import { getAction, isActionEnabled } from "@/platform/actions";
 import { useContextKeys } from "@/platform/context";
 import { isMacHost } from "@/platform/keymap";
@@ -10,7 +9,7 @@ import { BranchFilterPopup } from "../BranchFilterPopup";
 import { chooseDateRange, chooseMany } from "../dialogs";
 import styles from "../GitLog.module.css";
 import { LogIdContext } from "../logContext";
-import { refreshLogDetails } from "../logDetails";
+import { refreshLogView } from "../logRefresh";
 import { useLogOptions, type LogOptions } from "../logOptions";
 import {
   ME,
@@ -19,7 +18,6 @@ import {
   openLogTab,
   recentFilterValues,
   recentLogFilters,
-  reloadLog,
   recentFilterKey,
   setLogBranches,
   setLogFilters,
@@ -33,6 +31,7 @@ import { LogPathsEditor, chooseLogPaths } from "../PathFilterDialog";
 import { openExternalLog } from "../RevisionBrowser";
 import { currentRepo, repoName, useVcs } from "../store";
 import { useDropdownMenu, useLogRepositories, useReadOnlyLog } from "./logHooks";
+import { fetchLogUsers, knownLogUsers } from "./logUsers";
 import { toggle } from "./shared";
 
 // --- filters ----------------------------------------------------------------
@@ -199,16 +198,20 @@ export function FilterBar({ fileHistory = false }: { fileHistory?: boolean }) {
     if (r) setLogBranches(r);
   };
 
-  const openUser = async (anchor: HTMLElement) => {
+  const openUser = (anchor: HTMLElement) => {
     const roots = filters.repositories?.length
       ? filters.repositories
       : repositories.length
         ? repositories
         : [currentRepo()];
-    const users = await Promise.all(roots.map((repo) => call(commands.vcsLogUsers(repo)).catch(() => [] as string[])));
-    const authors = [...new Set(users.flat().concat(commits.map((c) => `${c.author} <${c.email}>`)))].sort((a, b) =>
-      a.localeCompare(b),
-    );
+    // Listing every author of a large history takes seconds: open with the authors known so far
+    // (loaded commits and earlier lists) and let only Select… wait for the full list.
+    const fetching = Promise.all(roots.map((repo) => fetchLogUsers(repo)));
+    const authorsOf = (users: readonly (readonly string[])[]) =>
+      [...new Set(users.flat().concat(commits.map((c) => `${c.author} <${c.email}>`)))].sort((a, b) =>
+        a.localeCompare(b),
+      );
+    const authors = authorsOf(roots.map((repo) => knownLogUsers(repo)));
     menuBelow(anchor, [
       ...recentFilterValues("authors").map((authors) => ({
         verbatim: true,
@@ -229,7 +232,7 @@ export function FilterBar({ fileHistory = false }: { fileHistory?: boolean }) {
         run: async () => {
           const r = await chooseMany({
             title: "Filter by User",
-            options: [ME, ...authors],
+            options: [ME, ...authorsOf(await fetching)],
             initial: filters.authors,
             customLabel: "Other names or emails (comma-separated):",
           });
@@ -370,7 +373,13 @@ export function FilterBar({ fileHistory = false }: { fileHistory?: boolean }) {
   ];
 
   return (
-    <div className={styles.filters} role="toolbar" aria-label={tx("Log filters")}>
+    <div
+      className={styles.filters}
+      role="toolbar"
+      aria-label={tx("Log filters")}
+      data-vcs-log-filters
+      data-active={active ? "" : undefined}
+    >
       <div className={styles.filterControls}>
         {!fileHistory && !comparison && !showBranches && (
           <IconButton icon="chevron-right" title="Show Branches" size="small" action="vcs.log.showBranches" />
@@ -522,15 +531,7 @@ export function FilterBar({ fileHistory = false }: { fileHistory?: boolean }) {
             )
           }
         />
-        <IconButton
-          icon="refresh"
-          title="Refresh"
-          size="small"
-          onClick={() => {
-            void reloadLog({ preserve: true }, scope ?? undefined);
-            void refreshLogDetails(repositories);
-          }}
-        />
+        <IconButton icon="refresh" title="Refresh" size="small" onClick={() => refreshLogView(scope ?? undefined)} />
         {!readOnly && !fileHistory && (
           <IconButton icon="cherry-pick" size="small" action="vcs.log.cherryPick" disabled={!canCherryPick} />
         )}

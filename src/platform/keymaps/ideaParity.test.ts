@@ -8,6 +8,7 @@ describe("IDEA keymap parity", () => {
     ["code.splitLine", ["Meta+Enter"], ["Ctrl+Enter"]],
     ["code.smartTypeCompletion", ["Ctrl+Shift+Space"], ["Ctrl+Shift+Space"]],
     ["editor.scrollToCenter", ["Ctrl+L"], ["Ctrl+M"]],
+    ["tree.scrollToCenter", [], []],
     ["editor.codeBlockStart", ["Meta+Alt+["], ["Ctrl+["]],
     ["editor.codeBlockEnd", ["Meta+Alt+]"], ["Ctrl+]"]],
     ["view.zoomIn", ["Ctrl+Alt+="], ["Alt+Shift+="]],
@@ -102,6 +103,13 @@ describe("IDEA keymap parity", () => {
     ["editor.toggleStickySelection", [], []],
     // EditorSelectLine has no shortcut.
     ["editor.selectLine", [], []],
+    // ToggleRenderedDocPresentationForAll and EditorToggleShow* actions have no shortcut.
+    ["editor.toggleRenderedDocsForAll", [], []],
+    ["editor.toggleLocalLineNumbers", [], []],
+    ["editor.toggleLocalWhitespaces", [], []],
+    ["editor.toggleLocalGutterIcons", [], []],
+    ["editor.toggleLocalIndentGuides", [], []],
+    ["editor.toggleBreadcrumbs", [], []],
     // CopyAsPlainText / CopyAsRichText have no shortcut.
     ["code.copyAsPlainText", [], []],
     ["code.copyAsRichText", [], []],
@@ -116,6 +124,11 @@ describe("IDEA keymap parity", () => {
     ["find.recentUsages", [], []],
     // Vcs.Log.GoToRef: Find in the Git Log table.
     ["vcs.log.goToRef", ["Meta+F"], ["Ctrl+F"]],
+    ["vcs.log.maximizeCommitMessage", [], []],
+    ["vcs.log.changes.createPatch", [], []],
+    ["vcs.log.changes.copyPatch", [], []],
+    ["vcs.log.refresh", ["Meta+R"], ["Ctrl+F5"]],
+    ["vcs.log.focusTextFilter", ["Ctrl+L"], ["Ctrl+L"]],
     // Back / Forward also carry the mouse side buttons (`<mouse-shortcut keystroke="button4"/>`).
     ["editor.codeBlockStartWithSelection", ["Meta+Alt+Shift+["], ["Ctrl+Shift+["]],
     ["editor.codeBlockEndWithSelection", ["Meta+Alt+Shift+]"], ["Ctrl+Shift+]"]],
@@ -153,6 +166,7 @@ describe("IDEA keymap parity", () => {
     ["navigate.back", ["Meta+[", "Meta+Alt+Left", "Button4", "SwipeRight"], ["Ctrl+Alt+Left", "Button4"]],
     ["navigate.forward", ["Meta+]", "Meta+Alt+Right", "Button5", "SwipeLeft"], ["Ctrl+Alt+Right", "Button5"]],
     ["file.saveAs", ["Meta+Shift+S"], ["Ctrl+Shift+S"]],
+    ["settings.copyPath", [], []],
     ["file.projectStructure", ["Meta+;"], ["Ctrl+Alt+Shift+S"]],
     ["build.compileFile", ["Meta+Shift+F9"], ["Ctrl+Shift+F9"]],
     ["build.buildModule", [], []],
@@ -182,6 +196,9 @@ describe("IDEA keymap parity", () => {
     order(km, "navigate.nextOccurrence", "navigate.nextHighlightedUsage");
     order(km, "code.moveElementLeft", "toolwindow.resizeLeft");
     order(km, "find.inFile", "vcs.log.goToRef");
+    order(km, "find.next", "vcs.log.focusTextFilter");
+    order(km, "vcs.log.focusTextFilter", "agents.focusInput");
+    order(km, "editor.scrollToCenter", "vcs.log.focusTextFilter");
     // Inline (text editor only) wins over New Branch.
     order(km, "vcs.newBranch", "refactor.inline");
     order(km, "vcs.addToVcs", "diff.applyRightSide");

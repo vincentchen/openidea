@@ -18,6 +18,8 @@ export const AGENTS_GROUP = "Agents";
 export const MCP_PAGE = "agents.mcpServers";
 /** Settings › Agents › Skills: every CLI's SKILL.md folders and their modes. */
 export const SKILLS_PAGE = "agents.skills";
+/** Settings › Agents › Memory: instructions, path-scoped rules, and auto-memories across agents. */
+export const MEMORY_PAGE = "agents.memory";
 /** Settings › Agents › Command Rules. */
 export const POLICY_PAGE = "agents.policy";
 
@@ -118,12 +120,22 @@ export const taskGroupStatus = (task: Pick<AgentTask, "status" | "interrupted">)
 export const taskAttentionRank = (task: Pick<AgentTask, "status" | "interrupted">): number =>
   GROUP_RANK.get(taskGroupStatus(task)) ?? GROUPS.length;
 
+/** Active sections sort by creation time (newest first) so turns don't reshuffle rows. */
+export const compareTaskCreated = (a: AgentTask, b: AgentTask): number =>
+  (b.createdMs ?? b.updatedMs ?? 0) - (a.createdMs ?? a.updatedMs ?? 0) || (b.updatedMs ?? 0) - (a.updatedMs ?? 0);
+
+/** Archived tasks sort by last update (newest first) so a just-archived task appears at the top. */
+export const compareTaskUpdated = (a: AgentTask, b: AgentTask): number =>
+  (b.updatedMs ?? b.createdMs ?? 0) - (a.updatedMs ?? a.createdMs ?? 0);
+
 export function groupTasks(tasks: Iterable<AgentTask>): TaskGroup[] {
-  const sorted = [...tasks].sort((a, b) => (b.updatedMs ?? 0) - (a.updatedMs ?? 0));
+  const list = [...tasks];
   return GROUPS.map(([status, label]) => ({
     status,
     label,
-    tasks: sorted.filter((t) => taskGroupStatus(t) === status),
+    tasks: list
+      .filter((t) => taskGroupStatus(t) === status)
+      .sort(status === "archived" ? compareTaskUpdated : compareTaskCreated),
   })).filter((g) => g.tasks.length > 0);
 }
 

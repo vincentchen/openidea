@@ -18,6 +18,7 @@ mod external;
 pub mod hermes;
 mod images;
 pub mod mcp;
+pub mod memory;
 mod model;
 mod native;
 mod provider;
@@ -239,6 +240,9 @@ impl Default for SkillsPolicy {
 /// Returns the skill policies for this project.
 pub type SkillsPolicyFn = dyn Fn() -> SkillsPolicy + Send + Sync;
 
+/// Returns the memory policies for this project.
+pub type MemoryPolicyFn = dyn Fn() -> memory::MemoryPolicy + Send + Sync;
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct CopilotBinaryKey {
     command: String,
@@ -277,6 +281,7 @@ struct Shared {
     mcp_servers_hook: RwLock<Option<Arc<McpServersFn>>>,
     mcp_executable_hook: RwLock<Option<Arc<McpExecutableFn>>>,
     skills_policy_hook: RwLock<Option<Arc<SkillsPolicyFn>>>,
+    memory_policy_hook: RwLock<Option<Arc<MemoryPolicyFn>>>,
     /// Monotonic id for [`AgentEvent::Attention`] episodes.
     attention_seq: AtomicU64,
     /// Bumped on every [`AgentManager::shutdown`]: in-flight turns, session opens,
@@ -943,6 +948,8 @@ struct Task {
     mcp_reload_pending: AtomicBool,
     /// Turned on when per-session skill overrides changed while a turn was busy; dropped once idle.
     skills_reload_pending: AtomicBool,
+    /// Turned on when per-session memory overrides changed while a turn was busy; dropped once idle.
+    memory_reload_pending: AtomicBool,
     /// Settings already sent this session (`(option, value)`), so a refusal is not retried.
     config_sent: Mutex<HashSet<(String, String)>>,
     dirty: Mutex<BTreeSet<(Session, usize)>>,
@@ -1025,6 +1032,7 @@ impl AgentManager {
             mcp_servers_hook: RwLock::new(None),
             mcp_executable_hook: RwLock::new(None),
             skills_policy_hook: RwLock::new(None),
+            memory_policy_hook: RwLock::new(None),
             attention_seq: AtomicU64::new(0),
             shutdown_epoch: AtomicU64::new(0),
         });
@@ -1270,6 +1278,11 @@ impl AgentManager {
         *self.shared.skills_policy_hook.write() = Some(Arc::from(hook));
     }
 
+    /// Provides the user and workspace memory policies and the workspace's trust.
+    pub fn set_memory_policy_hook(&self, hook: Box<MemoryPolicyFn>) {
+        *self.shared.memory_policy_hook.write() = Some(Arc::from(hook));
+    }
+
     /// The slash commands to complete for `provider`, in `task`'s directory or (without one)
     /// in the project: what the agent offered last time there, unadvertised builtins,
     /// for Claude Code the skills and custom commands on disk it has not listed (for
@@ -1396,19 +1409,23 @@ impl AgentManager {
             out.extend(external::claude_sessions(&dir, &root));
         }
         let home = self.shared.paths.home_dir.clone().or_else(home_dir);
-        if let Some(home) = home {
+        if let Some(home) = home.as_deref() {
             out.extend(external::codex_sessions(&home.join(".codex"), &root));
+        }
+        if let Some(spec) = self.shared.spec("copilot")
+            && let Some(dir) = native::copilot::config_dir(&spec.env, home.as_deref())
+        {
+            out.extend(external::copilot_sessions(&dir, home.as_deref(), &root));
         }
         let known = self.imported_session_ids();
         out.retain(|s| !known.contains(&s.session_id));
         out.sort_by(|a, b| b.updated_ms.total_cmp(&a.updated_ms));
-        out.truncate(50);
         out
     }
 
     /// Imports an external session as a task, loading it in the background to show its history (#312).
     pub fn import_session(&self, provider: &str, session_id: &str) -> IdeResult<AgentTask> {
-        if !matches!(provider, "claude" | "codex") {
+        if !matches!(provider, "claude" | "codex" | "copilot") {
             return Err(IdeError::invalid(format!("cannot import {provider} sessions")));
         }
         let spec = self.shared.spec(provider).ok_or_else(|| IdeError::invalid(format!("unknown agent {provider}")))?;
@@ -1450,6 +1467,7 @@ impl AgentManager {
             background: Box::default(),
             mcp_overrides: BTreeMap::new(),
             skill_overrides: BTreeMap::new(),
+            memory_overrides: None,
             stats: Box::default(),
             interrupted: None,
             unread: false,
@@ -1474,9 +1492,21 @@ impl AgentManager {
             pending_native_fork: None,
         };
         let handle = Task::restore(file, self.shared.clone());
-        self.tasks.write().insert(task.id.clone(), handle.clone());
+        let epoch = {
+            let mut tasks = self.tasks.write();
+            let epoch = self.shared.shutdown_epoch();
+            tasks.insert(task.id.clone(), handle.clone());
+            epoch
+        };
         handle.emit_task();
         handle.persist();
+        // Loading the session replays its history into the task, so it shows before a first message.
+        self.shared.runtime.spawn(async move {
+            match handle.ensure_session(epoch).await {
+                Ok(_) => handle.release_when_idle(),
+                Err(e) => tracing::info!("agent task {}: loading the imported session failed: {e}", handle.id),
+            }
+        });
         Ok(task)
     }
 
@@ -1484,7 +1514,7 @@ impl AgentManager {
     /// recording as the agent's own fork, under an id the host chooses. The session must
     /// belong to this project and have been recorded in `cwd`.
     pub fn fork_session(&self, provider: &str, session_id: &str, cwd: &Path) -> IdeResult<AgentTask> {
-        if !matches!(provider, "claude" | "codex") {
+        if !matches!(provider, "claude" | "codex" | "copilot") {
             return Err(IdeError::invalid(format!("cannot fork {provider} sessions")));
         }
         if !canonical_uuid(session_id) {
@@ -1512,7 +1542,7 @@ impl AgentManager {
         let config = self.shared.known_config(&spec.id);
         let now = now_ms();
         let id = uuid::Uuid::new_v4().simple().to_string();
-        // The host names the fork's session id for claude; codex assigns its own.
+        // The host names the fork's session id for claude; codex and Copilot assign their own.
         let target = (provider == "claude").then(|| uuid::Uuid::new_v4().to_string());
         let task = AgentTask {
             project_root: Some(IpcPath(root)),
@@ -1539,6 +1569,7 @@ impl AgentManager {
             background: Box::default(),
             mcp_overrides: BTreeMap::new(),
             skill_overrides: BTreeMap::new(),
+            memory_overrides: None,
             stats: Box::default(),
             interrupted: None,
             unread: false,
@@ -1686,6 +1717,7 @@ impl AgentManager {
             background: Box::default(),
             mcp_overrides: req.mcp_overrides,
             skill_overrides: req.skill_overrides,
+            memory_overrides: req.memory_overrides.filter(|m| !m.is_empty()).map(Box::new),
             stats: Box::default(),
             interrupted: None,
             unread: false,
@@ -2032,13 +2064,20 @@ impl AgentManager {
         let mcp_servers = source.shared.mcp_servers_for_session(&provider_id, &live.init, &mcp_overrides);
         let roots = source.shared.additional_directories(&live.init, &cwd, project_root.as_deref());
         let skills_delivery = source.stage_skills(stage_key(live.driver), &cwd).await;
+        let memory_delivery = source.stage_memory(&provider_id, &cwd).await;
         let cwd_s = dunce::canonicalize(&cwd).unwrap_or(cwd).to_string_lossy().into_owned();
         let reply: Value = live
             .peer
             .request(
                 "session/fork",
                 {
-                    let mut params = session_params(&cwd_s, &mcp_servers, skills_delivery.as_ref(), &roots);
+                    let mut params = session_params(
+                        &cwd_s,
+                        &mcp_servers,
+                        skills_delivery.as_ref(),
+                        memory_delivery.as_ref(),
+                        &roots,
+                    );
                     params["sessionId"] = json!(live.session);
                     params
                 },
@@ -2739,7 +2778,6 @@ impl AgentManager {
             }
             s.task.title = title;
             s.title_renamed = true;
-            s.task.updated_ms = now_ms();
         }
         task.persist();
         task.emit_task();
@@ -2765,6 +2803,7 @@ impl AgentManager {
         let _ = std::fs::remove_file(self.shared.paths.store_dir.join(format!("{id}.json")));
         let _ = std::fs::remove_dir_all(task.turn_dir());
         skills::remove_farm(&self.shared.paths.store_dir, id);
+        memory::remove_farm(&self.shared.paths.store_dir, id);
         let saved = task.state.lock().saved.clone();
         if let Some(saved) = saved
             && !self.tasks.read().values().any(|t| t.state.lock().saved.as_ref() == Some(&saved))
@@ -3102,7 +3141,6 @@ impl AgentManager {
             let changed = s.task.mcp_overrides != cleaned;
             if changed {
                 s.task.mcp_overrides = cleaned;
-                s.task.updated_ms = now_ms();
             }
             (changed, s.busy, !s.background_tasks.is_empty(), s.snapshot())
         };
@@ -3134,7 +3172,6 @@ impl AgentManager {
             let changed = s.task.skill_overrides != cleaned;
             if changed {
                 s.task.skill_overrides = cleaned;
-                s.task.updated_ms = now_ms();
             }
             (changed, s.busy, !s.background_tasks.is_empty(), s.task.clone())
         };
@@ -3143,6 +3180,41 @@ impl AgentManager {
             task.emit_task();
             if busy || has_bg || !task.permissions.lock().is_empty() {
                 task.skills_reload_pending.store(true, Ordering::Release);
+            } else {
+                task.recycle_resumable_session();
+            }
+        }
+        Ok(out)
+    }
+
+    /// Sets the session's memory overrides (auto-memory mode and per-entry modes); like MCP
+    /// and skill overrides, an idle resumable session recycles so the next turn starts with
+    /// the updated delivery.
+    pub fn set_memory_overrides(&self, id: &str, overrides: AgentMemoryOverrides) -> IdeResult<AgentTask> {
+        let task = self.task(id)?;
+        let cleaned_entries: BTreeMap<String, AgentMemoryMode> = overrides
+            .entries
+            .into_iter()
+            .filter_map(|(k, v)| (!k.trim().is_empty()).then(|| (k.trim().to_owned(), v)))
+            .collect();
+        let cleaned = AgentMemoryOverrides { auto_memory: overrides.auto_memory, entries: cleaned_entries };
+        let next_boxed = (!cleaned.is_empty()).then(|| Box::new(cleaned));
+        let (changed, busy, has_bg, out) = {
+            let mut s = task.state.lock();
+            if s.task.status == AgentStatus::Archived {
+                return Err(IdeError::invalid("the task is archived"));
+            }
+            let changed = s.task.memory_overrides != next_boxed;
+            if changed {
+                s.task.memory_overrides = next_boxed;
+            }
+            (changed, s.busy, !s.background_tasks.is_empty(), s.task.clone())
+        };
+        if changed {
+            task.persist();
+            task.emit_task();
+            if busy || has_bg || !task.permissions.lock().is_empty() {
+                task.memory_reload_pending.store(true, Ordering::Release);
             } else {
                 task.recycle_resumable_session();
             }
@@ -3254,6 +3326,44 @@ impl Task {
         }
     }
 
+    /// Resolves and stages the session's memory delivery (`_meta.openidea.memory`).
+    async fn stage_memory(&self, provider: &str, cwd: &Path) -> Option<memory::Delivery> {
+        let (policy, overrides, home, roots) = {
+            let shared = &self.shared;
+            let mut policy = shared.memory_policy_hook.read().as_ref().map(|hook| hook()).unwrap_or_default();
+            let (overrides, task_root) = {
+                let s = self.state.lock();
+                (s.task.memory_overrides.as_deref().cloned(), s.task.project_root.as_ref().map(|p| p.0.clone()))
+            };
+            let mut roots = Vec::new();
+            if let Some(tr) = task_root {
+                roots.push(tr);
+            }
+            roots.extend(policy.workspace_roots.iter().cloned());
+            roots.push(shared.paths.project_root.clone());
+            policy.workspace_roots = roots.clone();
+            (policy, overrides, shared.paths.home_dir.clone(), roots)
+        };
+        let farm = memory::farm_dir(&self.shared.paths.store_dir, &self.id);
+        let out_cwd = cwd.to_path_buf();
+        let provider = provider.to_owned();
+        match blocking(move || {
+            let entries = memory::discover_memories(&roots, home.as_deref());
+            let states = memory::resolve_entries(entries, overrides.as_ref(), &policy);
+            let (auto_mode, _) = memory::resolve_provider_auto_memory(&provider, overrides.as_ref(), &policy);
+            memory::stage(&farm, &provider, &states, auto_mode, &out_cwd, home.as_deref())
+                .map_err(|e| IdeError::internal(e.to_string()))
+        })
+        .await
+        {
+            Ok(delivery) => Some(delivery),
+            Err(e) => {
+                tracing::warn!("agent task {}: staging its memory failed: {e}", self.id);
+                None
+            }
+        }
+    }
+
     /// A task whose conversation is at hand (a new task, a copy).
     fn restore(mut file: TaskFile, shared: Arc<Shared>) -> Arc<Self> {
         let adopt = file.entries.is_empty() && file.session_id.is_some();
@@ -3345,6 +3455,7 @@ impl Task {
             idle_epoch: AtomicU64::new(0),
             mcp_reload_pending: AtomicBool::new(false),
             skills_reload_pending: AtomicBool::new(false),
+            memory_reload_pending: AtomicBool::new(false),
             config_sent: Mutex::new(HashSet::new()),
             dirty: Mutex::new(BTreeSet::new()),
             streamed: Mutex::new(Streamed::default()),
@@ -3980,7 +4091,8 @@ impl Task {
                         self.emit_attention(AgentAttentionReason::Finished);
                     }
                     if (self.mcp_reload_pending.swap(false, Ordering::AcqRel)
-                        || self.skills_reload_pending.swap(false, Ordering::AcqRel))
+                        || self.skills_reload_pending.swap(false, Ordering::AcqRel)
+                        || self.memory_reload_pending.swap(false, Ordering::AcqRel))
                         && self.state.lock().background_tasks.is_empty()
                     {
                         self.recycle_resumable_session();
@@ -4669,11 +4781,24 @@ impl Task {
         if self.shared.shut_down_since(epoch) {
             return Err(SessionOpenError { message: "The agent manager shut down.".into(), allow_acp_fallback: false });
         }
+        let memory_delivery = self.stage_memory(provider_id, cwd).await;
         if spec.driver == provider::Driver::Acp && provider::is_copilot_provider(provider_id) {
             let mcp_overrides = self.state.lock().task.mcp_overrides.clone();
             for name in self.shared.mcp_servers_off_for_session(provider_id, &mcp_overrides) {
                 spec.args.push("--disable-mcp-server".into());
                 spec.args.push(name);
+            }
+            if let Some(mem) = memory_delivery.as_ref() {
+                if mem.copilot_enable_memory == Some(true) {
+                    spec.args.push("--enable-memory".into());
+                }
+                if mem.copilot_exclude_store_memory {
+                    spec.args.push("--excluded-tools".into());
+                    spec.args.push("store_memory".into());
+                }
+                if mem.copilot_disable_custom_instructions {
+                    spec.args.push("--no-custom-instructions".into());
+                }
             }
         }
         self.stderr.lock().clear();
@@ -4730,7 +4855,8 @@ impl Task {
         let cwd_s = dunce::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf()).to_string_lossy().into_owned();
         let pending_native_fork = self.state.lock().pending_native_fork.clone();
 
-        let mut opening_params = session_params(&cwd_s, &mcp_servers, skills_delivery.as_ref(), &roots);
+        let mut opening_params =
+            session_params(&cwd_s, &mcp_servers, skills_delivery.as_ref(), memory_delivery.as_ref(), &roots);
         if spec.driver == provider::Driver::Codex {
             let s = self.state.lock();
             let mut wanted = s.wanted.clone();
@@ -6132,7 +6258,13 @@ fn stage_key(driver: provider::Driver) -> &'static str {
 /// servers, and the ones off for this session, so an agent that also loads its own
 /// configuration (Claude Code) can keep a same-named server of it off too — plus the
 /// session's staged skills for the drivers that take them, and the workspace's other roots.
-fn session_params(cwd: &str, mcp: &McpForSession, skills: Option<&skills::Delivery>, roots: &[String]) -> Value {
+fn session_params(
+    cwd: &str,
+    mcp: &McpForSession,
+    skills: Option<&skills::Delivery>,
+    memory: Option<&memory::Delivery>,
+    roots: &[String],
+) -> Value {
     let mut params = json!({ "cwd": cwd, "mcpServers": mcp.servers });
     if !roots.is_empty() {
         params["additionalDirectories"] = json!(roots);
@@ -6145,6 +6277,12 @@ fn session_params(cwd: &str, mcp: &McpForSession, skills: Option<&skills::Delive
         && let Ok(v) = serde_json::to_value(skills)
     {
         meta["skills"] = v;
+    }
+    if let Some(memory) = memory
+        && let Ok(v) = serde_json::to_value(memory)
+        && v.as_object().is_some_and(|m| !m.is_empty())
+    {
+        meta["memory"] = v;
     }
     if !meta.is_null() && meta.as_object().is_some_and(|m| !m.is_empty()) {
         params["_meta"] = json!({ "openidea": meta });

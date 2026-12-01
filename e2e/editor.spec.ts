@@ -610,6 +610,8 @@ test("keeps diagrams and their math labels when editing or switching Markdown ta
   ].join("\n\n");
   await page.keyboard.insertText(source);
   const preview = page.getByRole("document", { name: "Markdown preview" });
+  // Mermaid rendering is deferred while editing the source.
+  await preview.focus();
   const diagram = preview.locator(".mermaid-output .pan-zoom-content > svg");
   await expect(diagram.locator("foreignObject math")).toHaveCount(1);
   const original = await diagram.elementHandle();
@@ -623,6 +625,7 @@ test("keeps diagrams and their math labels when editing or switching Markdown ta
 
   await content.press("Meta+a");
   await page.keyboard.insertText(source.replace("$$x^2$$", () => "$$z^3$$"));
+  await preview.focus();
   await expect(diagram.locator("foreignObject math mi")).toHaveText("z");
   const edited = await diagram.elementHandle();
   expect(await diagram.evaluate((svg, old) => svg === old, original)).toBe(false);
@@ -673,6 +676,7 @@ test("Markdown preview aligns Mermaid diagrams to their container align attribut
   );
 
   const preview = page.getByRole("document", { name: "Markdown preview" });
+  await preview.focus();
   const outputs = preview.locator("[data-mermaid-state='ok'] .mermaid-output");
   await expect(outputs).toHaveCount(4);
 
@@ -965,6 +969,42 @@ test("visible Markdown reflows during a tool window drag and distant blocks catc
     await page.mouse.up();
   }
   await expect.poll(() => width(far)).toBe(await width(near));
+});
+
+test("Select Line at Caret extends an existing selection on each invocation", async ({ workbench: page }) => {
+  const editor = await openFromTree(page, "README.md");
+  await expect(editor.locator(".cm-content")).toBeVisible();
+  const selections = await editor.locator(".cm-content").evaluate(async (element) => {
+    const { executeAction } = await import("/src/platform/actions.ts" as string);
+    const view = (
+      element as HTMLElement & {
+        cmTile: {
+          view: {
+            dispatch: (transaction: object) => void;
+            focus: () => void;
+            state: { doc: { length: number }; selection: { main: { anchor: number; head: number } } };
+          };
+        };
+      }
+    ).cmTile.view;
+    view.dispatch({
+      changes: { from: 0, to: view.state.doc.length, insert: "first\nsecond\nthird\nfourth\nfifth" },
+      selection: { anchor: 8, head: 12 },
+    });
+    view.focus();
+    const ranges: Array<{ anchor: number; head: number }> = [];
+    for (let i = 0; i < 3; i++) {
+      if (!(await executeAction("editor.selectLine"))) throw new Error("editor.selectLine did not run");
+      const { anchor, head } = view.state.selection.main;
+      ranges.push({ anchor, head });
+    }
+    return ranges;
+  });
+  expect(selections).toEqual([
+    { anchor: 6, head: 13 },
+    { anchor: 6, head: 19 },
+    { anchor: 6, head: 26 },
+  ]);
 });
 
 test("Cut Line Backward cuts from the previous line start to the primary caret", async ({ workbench: page }) => {

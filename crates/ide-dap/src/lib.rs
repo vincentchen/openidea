@@ -22,8 +22,10 @@ mod jvm_memory;
 pub mod kotlin;
 pub mod kotlin_lsp;
 mod memory;
+pub mod native;
 mod session;
 mod stream_trace;
+mod swiftpm;
 pub mod unity;
 
 use adapter::{AdapterIo, AdapterLauncher, AdapterSpec, ProcessLauncher};
@@ -613,6 +615,16 @@ pub(crate) fn take_debug_server(arguments: &mut Value) -> IdeResult<Option<Debug
     Ok(Some(DebugServer { host, port }))
 }
 
+/// A source served only through the `source` request whose `path` is no file, such as
+/// lldb-dap's ``/usr/lib/swift/libswiftCore.dylib`swift_willThrow`` for a frame without
+/// debug info. Opening it would show an error tab; without a path the stop selects the
+/// first frame with source instead. Non-file paths (`jdt://`, `<node_internals>`) stay.
+/// Rooted rather than absolute: on Windows a `/usr/…` path has a root but no drive.
+fn is_pseudo_path(source: Option<&Value>, path: &str) -> bool {
+    let reference = source.and_then(|s| s.get("sourceReference")).and_then(Value::as_i64).unwrap_or(0);
+    reference > 0 && Path::new(path).has_root() && !Path::new(path).exists()
+}
+
 /// DAP stack frame → [`StackFrame`] (1-based → 0-based).
 pub(crate) fn frame_from(f: &Value) -> StackFrame {
     let source = f.get("source");
@@ -625,7 +637,11 @@ pub(crate) fn frame_from(f: &Value) -> StackFrame {
     StackFrame {
         id: f.get("id").and_then(Value::as_i64).unwrap_or_default(),
         name: f.get("name").and_then(Value::as_str).unwrap_or_default().to_owned(),
-        path: source.and_then(|s| s.get("path")).and_then(Value::as_str).map(Into::into),
+        path: source
+            .and_then(|s| s.get("path"))
+            .and_then(Value::as_str)
+            .filter(|p| !is_pseudo_path(source, p))
+            .map(Into::into),
         line: (f.get("line").and_then(Value::as_u64).unwrap_or(0) as u32).saturating_sub(1),
         column: (f.get("column").and_then(Value::as_u64).unwrap_or(0) as u32).saturating_sub(1),
         presentation_hint: hint,
@@ -912,6 +928,30 @@ impl DebugManager {
             .collect()
     }
 
+    /// Whether `s` is live and currently suspended (a breakpoint, step or manual pause).
+    /// `None` when the session has ended.
+    pub fn session_suspended(&self, s: DebugSessionId) -> Option<bool> {
+        self.sessions.lock().get(&s).map(|session| session.suspended.get())
+    }
+
+    /// The thread of `s`'s most recent stop, when the adapter named one.
+    pub fn stopped_thread(&self, s: DebugSessionId) -> Option<i64> {
+        self.sessions.lock().get(&s).and_then(|session| session.suspended.stopped_thread())
+    }
+
+    /// All stored breakpoints of `owner`, for tools that list or edit them. Line breakpoints
+    /// are keyed by file; function and data breakpoints have no file.
+    pub fn breakpoints(
+        &self,
+        owner: &str,
+    ) -> (BTreeMap<PathBuf, Vec<Breakpoint>>, Vec<FunctionBreakpoint>, Vec<DataBreakpoint>) {
+        let store = self.breakpoints.lock();
+        match store.get(owner) {
+            Some(owner) => (owner.lines.clone(), owner.functions.clone(), owner.data.clone()),
+            None => Default::default(),
+        }
+    }
+
     /// Starts a session: spawns the adapter, `initialize`, `launch`/`attach`,
     /// waits for `initialized`, sends breakpoints, then `configurationDone`.
     /// Events of the session (including cargo build output) go to `owner` only.
@@ -1055,6 +1095,9 @@ impl DebugManager {
             })
             .await?;
             arguments["program"] = json!(program);
+        }
+        if let Some(spm) = arguments.as_object_mut().and_then(|o| o.remove("swiftpm")) {
+            arguments["program"] = json!(swiftpm::program(&cwd, &spm, &cancel).await?);
         }
         // Attach to a Node process started without `--inspect`: open its inspector first.
         if config.adapter == "js-debug" && config.request == "attach" && arguments.get("port").is_none() {
@@ -1374,6 +1417,9 @@ impl DebugManager {
             .await?;
         *s.caps.lock() = if caps.is_object() { caps } else { json!({}) };
 
+        if s.adapter == adapter::JAVA_ANALYZER && s.request == "launch" {
+            session::shorten_java_analyzer_classpath(s, &mut arguments)?;
+        }
         // The Kotlin adapters ignore the resolved classpath and project runtime on launch.
         let request = if kotlin::is_kotlin(&s.adapter) && s.request == "launch" {
             session::start_kotlin_debuggee(s, &mut arguments).await?;

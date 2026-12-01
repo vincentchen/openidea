@@ -59,6 +59,7 @@ export const intellijWindows: Record<string, string[]> = {
   "navigate.gotoTest": ["Ctrl+Shift+T"],
   "navigate.superMethod": ["Ctrl+U"],
   "navigate.relatedSymbol": ["Ctrl+Alt+Home"],
+  "navigate.headerSource": ["F10"],
   "navigate.nextMethod": ["Alt+Down"],
   "navigate.previousMethod": ["Alt+Up"],
   "navigate.nextOccurrence": ["Ctrl+Alt+Down"],
@@ -142,6 +143,7 @@ export const intellijWindows: Record<string, string[]> = {
   // Before the HTTP / SQL consoles' Ctrl+Enter (Run), which wins there.
   "code.splitLine": ["Ctrl+Enter"],
   "editor.scrollToCenter": ["Ctrl+M"],
+  "tree.scrollToCenter": [],
   "editor.scrollUp": ["Ctrl+Up"],
   "editor.scrollDown": ["Ctrl+Down"],
   "editor.scrollLeft": [],
@@ -233,6 +235,7 @@ export const intellijWindows: Record<string, string[]> = {
   "file.saveAs": ["Ctrl+Shift+S"],
   "file.save": ["Ctrl+S"],
   "file.settings": ["Ctrl+Alt+S"],
+  "settings.copyPath": [],
   "file.projectStructure": ["Ctrl+Alt+Shift+S"],
   "file.openProject": [],
   "file.newScratchFile": ["Ctrl+Alt+Shift+Insert"],
@@ -312,9 +315,15 @@ export const intellijWindows: Record<string, string[]> = {
   // ToggleZenMode has no default.
   "view.toggleZenMode": [],
   "editor.toggleLineNumbers": [],
+  "editor.toggleRenderedDocsForAll": [],
   "editor.toggleIndentGuides": [],
   "editor.toggleStickyLines": [],
   "editor.toggleWhitespaces": [],
+  "editor.toggleLocalLineNumbers": [],
+  "editor.toggleLocalWhitespaces": [],
+  "editor.toggleLocalGutterIcons": [],
+  "editor.toggleLocalIndentGuides": [],
+  "editor.toggleBreadcrumbs": [],
 
   // Build
   "build.buildProject": ["Ctrl+F9"],
@@ -378,6 +387,8 @@ export const intellijWindows: Record<string, string[]> = {
   "vcs.addToVcs": ["Ctrl+Alt+A"],
   "vcs.showDiff": ["Ctrl+D"],
   "vcs.log.changes.showDiff": ["Ctrl+D"],
+  "vcs.log.changes.createPatch": [],
+  "vcs.log.changes.copyPatch": [],
   "vcs.showDiffInNewWindow": [],
   "vcs.nextChange": ["Ctrl+Alt+Shift+Down"],
   "vcs.prevChange": ["Ctrl+Alt+Shift+Up"],
@@ -398,6 +409,7 @@ export const intellijWindows: Record<string, string[]> = {
   "vcs.unshelveSilently": ["Ctrl+Alt+U"],
   "vcs.changelist.edit": ["F2", "Shift+F6"],
   "vcs.log.copyRevision": ["Ctrl+Alt+Shift+C"],
+  "vcs.log.maximizeCommitMessage": [],
   "vcs.log.copyCommitSubject": [],
   "vcs.log.goToRef": ["Ctrl+F"],
   "vcs.log.editMessage": ["F2", "Shift+F6"],
@@ -479,12 +491,15 @@ export const intellijWindows: Record<string, string[]> = {
   "db.editCell": [],
   "db.showToolWindow": [],
   "agents.newTask": ["Ctrl+Alt+Shift+I"],
+  // Git Log / File History (outside popups): before the Agents input, which yields to a panel claiming Ctrl+L.
+  "vcs.log.focusTextFilter": ["Ctrl+L"],
   "agents.focusInput": ["Ctrl+L"],
   "agents.cycleEffort": ["Alt+T"],
   "agents.showToolWindow": [],
   "agents.sendToAgent": [],
   // Agents task list (when it has focus)
   "agents.archiveTasks": ["Ctrl+Shift+E"],
+  "agents.deleteTasks": ["Delete"],
   // Database tool window (when the tree has focus; `db.openConsole` anywhere).
   "db.openConsole": ["Ctrl+Shift+Q"],
   "db.newDataSource": [],
@@ -495,6 +510,8 @@ export const intellijWindows: Record<string, string[]> = {
   "github.refresh": ["Ctrl+F5"],
   "github.pullRequest.refresh": ["Ctrl+F5"],
   "github.pullRequest.timeline.refresh": ["Ctrl+F5"],
+  // Git Log / File History (IDEA's Vcs.Log.Refresh takes Refresh's shortcut).
+  "vcs.log.refresh": ["Ctrl+F5"],
   "github.pullRequest.toggleViewed": ["Ctrl+Shift+S"],
   "db.properties": ["Shift+Enter"],
   "db.refresh": ["Ctrl+F5"],
@@ -519,6 +536,7 @@ export const intellijWindows: Record<string, string[]> = {
   "db.showDiagram": ["Ctrl+Alt+Shift+U"],
   "db.showDiagramPopup": ["Ctrl+Alt+U"],
   "db.selectOpened": [],
+  "project.selectOpenedFile": [],
   "db.expandAll": [],
   "db.collapseAll": [],
   // Terminal (keyWhen: terminalFocus); after VCS Update / Go to Test so it wins there.
