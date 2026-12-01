@@ -9,20 +9,22 @@ name: Kylin language server pack
 # Node/Python/Java installed.
 #
 # Triggers:
-#   - manual run (Actions -> Kylin language server pack -> Run workflow)
-#   - push of a `kylin-server-v*` tag (also publishes a release); `Kylin sync`
-#     creates those tags next to `kylin-v*`, so a new upstream release gets
-#     both packages.
+#   - manual run (Actions -> Kylin language server pack -> Run workflow),
+#     optionally without publishing a release;
+#   - push of a `kylin-server-v*` tag, when a tag is made by hand.
 #
-# A plain push to `kylin` does not build.
+# `Kylin sync` no longer creates `kylin-server-v*` tags: the pack is built when
+# it is asked for, while the desktop app keeps publishing automatically. A plain
+# push to `kylin` does not build.
 
 on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Git ref to build (branch, tag or SHA). Empty = the selected branch."
+        description: "Git ref to build (branch, tag or SHA). Defaults to kylin."
         required: false
         type: string
+        default: "kylin"
       release:
         description: "Publish the packs as a GitHub release"
         required: false
@@ -53,12 +55,17 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.read.outputs.version }}
+      sha: ${{ steps.read.outputs.sha }}
     steps:
       - uses: actions/checkout@v5
         with:
           ref: ${{ inputs.ref || github.ref }}
       - id: read
-        run: echo "version=$(jq -r .version src-tauri/tauri.conf.json)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "version=$(jq -r .version src-tauri/tauri.conf.json)" >> "$GITHUB_OUTPUT"
+          # A manual run may build a different ref than the one it was started
+          # from; release at the commit that was actually built.
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   build:
     name: Pack ${{ matrix.arch }}
@@ -233,6 +240,9 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('kylin-server-v{0}', needs.version.outputs.version) }}
+          # Only used when that tag does not exist yet (a manual run): create it
+          # at the commit that was built, not at the default branch.
+          target_commitish: ${{ needs.version.outputs.sha }}
           name: OpenIDEA server ${{ needs.version.outputs.version }} for Kylin (offline language pack)
           body: |
             `openidea-server` ${{ needs.version.outputs.version }} for Kylin / domestic
