@@ -336,20 +336,36 @@ pub async fn lsp_inline_completion(
     let plugin = match plugin_providers(host, window, doc, ProviderKind::InlineCompletion) {
         Some((plugins, d)) if !matches!(&result, Ok(items) if !items.is_empty()) => {
             let cancel = cancel.clone();
-            plugin_call(move || plugins.provide_inline_completion(&d, pos, &cancel)).await.flatten()
+            plugin_call(move || {
+                let offered = plugins.offers_inline_completion(&d.language);
+                (offered, plugins.provide_inline_completion(&d, pos, &cancel).map(|(_, s)| s))
+            })
+            .await
         }
         _ => None,
     };
     host.end_request(request);
+    inline_items(result, plugin)
+}
+
+/// The plugin's suggestion, else the servers'. When a plugin offers ghost text
+/// for the document, "no server supports inline completion" is not returned:
+/// the editor would stop asking while typing for 30 s, and a plugin that had
+/// nothing this time (cancelled by the next keystroke) may have some next time.
+fn inline_items(
+    servers: IdeResult<Vec<InlineCompletionItem>>,
+    plugin: Option<(bool, Option<ide_plugin::InlineSuggestion>)>,
+) -> IdeResult<Vec<InlineCompletionItem>> {
     match plugin {
-        Some((_, s)) => Ok(vec![InlineCompletionItem {
+        Some((_, Some(s))) => Ok(vec![InlineCompletionItem {
             insert_text: s.insert_text,
             range: s.replace,
             filter_text: None,
             command: None,
             server: PLUGIN_SERVER,
         }]),
-        None => result,
+        Some((true, None)) => provider_server(servers),
+        _ => servers,
     }
 }
 
@@ -659,16 +675,62 @@ pub async fn lsp_switch_source_header(
     Ok(result?.map(|path| path.to_string_lossy().into_owned()))
 }
 
-/// Implementations of the symbols at `positions`, one list per position (the
-/// editor's "is implemented / overridden" gutter markers). Cancel with
-/// `cancel_request(request)`.
+/// Go to Source Definition (vtsls): the JavaScript implementation of the symbol at `pos`
+/// instead of its `.d.ts`. Cancel with `cancel_request(request)`.
 #[command(trust = trusted)]
-pub async fn lsp_implementations(
+pub async fn lsp_source_definition(
     host: &Host,
     window: &str,
     request: RequestId,
     doc: DocId,
-    positions: Vec<Pos>,
+    pos: Pos,
+) -> IdeResult<Vec<Location>> {
+    let lsp = host.project(window)?.lsp.clone();
+    let cancel = host.begin_request(request);
+    let result = tokio::select! {
+        result = lsp.source_definition(doc, pos, cancel.clone()) => result,
+        _ = cancel.cancelled() => Err(ide_core::IdeError::cancelled()),
+    };
+    host.end_request(request);
+    result
+}
+
+/// Has vtsls open the document's `tsconfig.json` / `jsconfig.json` or the TS Server log.
+#[command(trust = trusted)]
+pub async fn lsp_open_typescript_file(host: &Host, window: &str, doc: DocId, what: TypeScriptFile) -> IdeResult<()> {
+    let lsp = host.project(window)?.lsp.clone();
+    lsp.open_typescript_file(doc, what).await
+}
+
+/// The files tsserver suggests for vtsls' Move to File code action `command`. Cancel with
+/// `cancel_request(request)`.
+#[command(trust = trusted)]
+pub async fn lsp_move_to_file_targets(
+    host: &Host,
+    window: &str,
+    request: RequestId,
+    doc: DocId,
+    command: Command,
+) -> IdeResult<Vec<ide_core::IpcPath>> {
+    let lsp = host.project(window)?.lsp.clone();
+    let cancel = host.begin_request(request);
+    let result = tokio::select! {
+        result = lsp.move_to_file_targets(doc, command, cancel.clone()) => result,
+        _ = cancel.cancelled() => Err(ide_core::IdeError::cancelled()),
+    };
+    host.end_request(request);
+    Ok(result?.into_iter().map(ide_core::IpcPath::from).collect())
+}
+
+/// One `kind` of go-to request at each of `positions` (grouped by the document that answers
+/// them), one list per position. Cancel with `cancel_request(request)`.
+async fn goto_each(
+    host: &Host,
+    window: &str,
+    request: RequestId,
+    doc: DocId,
+    kind: GotoKind,
+    positions: &[Pos],
 ) -> IdeResult<Vec<Vec<Location>>> {
     let lsp = host.project(window)?.lsp.clone();
     let (_, cancel) =
@@ -684,7 +746,7 @@ pub async fn lsp_implementations(
         let (lsp, cancel) = (lsp.clone(), cancel.clone());
         async move {
             let positions: Vec<_> = entries.iter().map(|(_, p)| *p).collect();
-            (entries, lsp.implementations(target, &positions, cancel).await)
+            (entries, lsp.goto_each(kind, target, &positions, cancel).await)
         }
     }))
     .await;
@@ -712,6 +774,21 @@ pub async fn lsp_implementations(
         Err(error.expect("at least one request"))
     };
     host.end_request(request);
+    result
+}
+
+/// Implementations of the symbols at `positions`, one list per position (the
+/// editor's "is implemented / overridden" gutter markers). Cancel with
+/// `cancel_request(request)`.
+#[command(trust = trusted)]
+pub async fn lsp_implementations(
+    host: &Host,
+    window: &str,
+    request: RequestId,
+    doc: DocId,
+    positions: Vec<Pos>,
+) -> IdeResult<Vec<Vec<Location>>> {
+    let result = goto_each(host, window, request, doc, GotoKind::Implementation, &positions).await;
     if let Some((plugins, d)) = plugin_providers(host, window, doc, ProviderKind::Implementation) {
         let count = positions.len();
         let found = plugin_call(move || {
@@ -727,6 +804,21 @@ pub async fn lsp_implementations(
         return Ok(out);
     }
     result
+}
+
+/// Go-to `kind` (declaration, definition) of the symbols at `positions`, one list per position:
+/// the editor's "implements" gutter markers for languages without a type hierarchy (Rust).
+/// Cancel with `cancel_request(request)`.
+#[command(trust = trusted)]
+pub async fn lsp_gotos(
+    host: &Host,
+    window: &str,
+    request: RequestId,
+    doc: DocId,
+    kind: GotoKind,
+    positions: Vec<Pos>,
+) -> IdeResult<Vec<Vec<Location>>> {
+    goto_each(host, window, request, doc, kind, &positions).await
 }
 
 /// Refines the implementations `targets` of the method at `pos` to their declarations (Java
@@ -866,9 +958,14 @@ pub async fn lsp_library_sources(
 
 #[command(trust = trusted)]
 pub async fn lsp_resolve_class_file(host: &Host, window: &str, path: std::path::PathBuf) -> IdeResult<String> {
-    // Opens compiled classes through JDT as decompiled class documents.
     let archive = ide_vfs::split_archive_path(&path);
-    host.project(window)?.lsp.java_class_file(&path, archive).await
+    host.project(window)?.lsp.java_class_file(&path, archive, read_internal_class_name(&path)).await
+}
+
+async fn read_internal_class_name(path: &Path) -> IdeResult<String> {
+    let bytes = tokio::fs::read(path).await?;
+    ide_build::jbuild::class_file_name(&bytes)
+        .ok_or_else(|| IdeError::not_found(format!("invalid class file: {}", path.display())))
 }
 
 /// References of the symbol at `pos`. `project_wide` also searches project files
@@ -1886,7 +1983,7 @@ pub async fn lsp_source_action_text(
     if !path.is_absolute() || path.file_name().is_none() {
         return Err(IdeError::invalid("a text snapshot requires a file path"));
     }
-    if text.len() as u64 > ide_vfs::LARGE_FILE_THRESHOLD {
+    if text.len() as u64 > project.documents.max_code_insight_bytes() {
         return Ok(Vec::new());
     }
     let language = project.documents.language_of(&path, text.lines().next()).language;
@@ -1908,7 +2005,7 @@ pub async fn lsp_snapshot_diagnostics(
     if !path.is_absolute() || path.file_name().is_none() {
         return Err(IdeError::invalid("a text snapshot requires a file path"));
     }
-    if text.len() as u64 > ide_vfs::LARGE_FILE_THRESHOLD {
+    if text.len() as u64 > project.documents.max_code_insight_bytes() {
         return Ok(Vec::new());
     }
     let language = project.documents.language_of(&path, text.lines().next()).language;
@@ -1931,7 +2028,7 @@ pub async fn lsp_snapshot_completion(
     if !path.is_absolute() || path.file_name().is_none() {
         return Err(IdeError::invalid("a text snapshot requires a file path"));
     }
-    if text.len() as u64 > ide_vfs::LARGE_FILE_THRESHOLD {
+    if text.len() as u64 > project.documents.max_code_insight_bytes() {
         return Ok(Vec::new());
     }
     let language = project.documents.language_of(&path, text.lines().next()).language;
@@ -2089,6 +2186,11 @@ pub async fn lsp_prepare_type_hierarchy(
 #[command(trust = always)]
 pub fn lsp_servers(host: &Host, window: &str) -> IdeResult<Vec<ServerInfo>> {
     Ok(host.project(window)?.lsp.servers())
+}
+
+#[command(trust = always)]
+pub fn lsp_document_servers(host: &Host, window: &str, doc: DocId) -> IdeResult<Vec<ServerId>> {
+    Ok(host.project(window)?.lsp.document_servers(doc))
 }
 
 /// Answers a server's `window/showMessageRequest` question (`null`: dismissed). It runs where the
@@ -2429,6 +2531,31 @@ pub fn plugin_formatters() -> IdeResult<Vec<crate::plugins::language_features::F
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn disk_class_name_comes_from_bytecode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("moved.class");
+        // Class header, UTF-8 and Class constants, then access_flags and this_class.
+        let bytes = b"\xca\xfe\xba\xbe\0\0\0\x3d\0\x03\x01\0\x0d\x70/Outer$Inner\x07\0\x01\0\x21\0\x02";
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(read_internal_class_name(&path).await.unwrap(), "p/Outer$Inner");
+        std::fs::write(&path, b"invalid").unwrap();
+        assert_eq!(read_internal_class_name(&path).await.unwrap_err().kind, ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn a_plugin_offering_ghost_text_keeps_the_editor_asking() {
+        use super::*;
+        let none = || Err(ide_core::IdeError::unavailable("No server supports inline completion"));
+        // Nothing this time (cancelled by the next keystroke): an empty answer, not "unavailable".
+        assert!(inline_items(none(), Some((true, None))).unwrap().is_empty());
+        // No plugin for this language: the servers' answer as it is.
+        assert!(inline_items(none(), Some((false, None))).is_err());
+        assert!(inline_items(none(), None).is_err());
+        let s = ide_plugin::InlineSuggestion { insert_text: "a + b".into(), replace: None };
+        assert_eq!(inline_items(none(), Some((true, Some(s)))).unwrap()[0].insert_text, "a + b");
+    }
+
     #[test]
     fn a_completion_word_is_its_line_and_what_precedes_it() {
         use super::*;
@@ -3309,12 +3436,16 @@ ide_command::domain!(
     lsp_source_action_text,
     lsp_goto,
     lsp_goto_implementation,
+    lsp_gotos,
     lsp_hierarchy_members,
     lsp_hierarchy_refactor,
     lsp_hover,
     lsp_implementation_locations,
     lsp_file_references,
     lsp_switch_source_header,
+    lsp_source_definition,
+    lsp_open_typescript_file,
+    lsp_move_to_file_targets,
     lsp_implementations,
     lsp_inlay_hints,
     lsp_inline_completion,
@@ -3336,6 +3467,7 @@ ide_command::domain!(
     lsp_stop,
     lsp_semantic_tokens,
     lsp_servers,
+    lsp_document_servers,
     lsp_signature_help,
     lsp_signature_info,
     lsp_type_hierarchy,

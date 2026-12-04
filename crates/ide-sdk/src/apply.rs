@@ -6,7 +6,7 @@ use crate::exec::{path_with, search_path, which};
 use crate::npm::{has_ts_api, native_typescript, own_typescript};
 use crate::{angular, astro, godot, pinned, vue};
 use crate::{bin_dir, exe, venv_of};
-use ide_core::settings::{InspectionLevel, InspectionSettings, LanguageServerSettings, Settings};
+use ide_core::settings::{InspectionLevel, InspectionSettings, LanguageServerSettings, Settings, TsServerLog};
 use ide_core::version_managers::Tool;
 use ide_core::{IdeError, IdeResult};
 use ide_language::{LanguageConfig, LanguageServerConfig};
@@ -1508,6 +1508,14 @@ pub fn configure_server(cfg: &mut LanguageServerConfig, root: &Path, server_root
     if name == "vtsls" && memory > 0 {
         merge_init_options(cfg, json!({ "typescript": { "tsserver": { "maxTsServerMemory": memory } } }));
     }
+    if name == "vtsls" {
+        // Move to File asks the IDE for the target file (vtsls hides the action by default).
+        merge_init_options(cfg, json!({ "vtsls": { "enableMoveToFileCodeAction": true } }));
+        let log = s.languages.typescript.tsserver_log;
+        if log != TsServerLog::Off {
+            merge_init_options(cfg, json!({ "typescript": { "tsserver": { "log": log } } }));
+        }
+    }
     if name == "vtsls"
         && cfg.tsserver_project
         && !server_root.ancestors().any(|d| d.join("tsconfig.json").is_file() || d.join("jsconfig.json").is_file())
@@ -1536,6 +1544,10 @@ pub fn configure_server(cfg: &mut LanguageServerConfig, root: &Path, server_root
         if !include_paths.is_empty() {
             merge_init_options(cfg, json!({ "environment": { "includePaths": include_paths } }));
         }
+    }
+
+    if name == "phoxite" {
+        crate::php::configure_phoxite(cfg, root, s);
     }
 
     // Node-based servers (`#!/usr/bin/env node`) run on the selected Node.js.
@@ -1796,6 +1808,10 @@ fn custom_server(name: &str, ls: &LanguageServerSettings) -> LanguageServerConfi
         connect: None,
         fallback: false,
         replaces: Vec::new(),
+        dynamic_documents: false,
+        language_id: None,
+        joins: None,
+        files: Vec::new(),
         features: Vec::new(),
         code_action_kinds: Vec::new(),
         max_java: None,
@@ -1803,6 +1819,7 @@ fn custom_server(name: &str, ls: &LanguageServerSettings) -> LanguageServerConfi
         tsserver_project: false,
         tsserver_project_extras: Default::default(),
         resync_on_configuration: false,
+        ignored_progress_token_prefixes: vec![],
         display_name: None,
         pinned: None,
     }
@@ -2776,6 +2793,22 @@ mod maven_linkage_tests {
         configure_server(&mut cfg, root, root, &s);
         let options = serde_json::to_value(cfg.initialization_options).unwrap();
         assert_eq!(options.pointer("/typescript/tsserver/maxTsServerMemory"), Some(&json!(6144)));
+    }
+
+    #[test]
+    fn vtsls_offers_move_to_file_and_logs_only_when_asked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = Settings::default();
+        let options = |s: &Settings| {
+            let mut cfg = custom_server("vtsls", &LanguageServerSettings::default());
+            configure_server(&mut cfg, tmp.path(), tmp.path(), s);
+            serde_json::to_value(cfg.initialization_options).unwrap()
+        };
+        let off = options(&s);
+        assert_eq!(off.pointer("/vtsls/enableMoveToFileCodeAction"), Some(&json!(true)));
+        assert!(off.pointer("/typescript/tsserver/log").is_none());
+        s.languages.typescript.tsserver_log = TsServerLog::Verbose;
+        assert_eq!(options(&s).pointer("/typescript/tsserver/log"), Some(&json!("verbose")));
     }
 
     #[test]

@@ -138,6 +138,8 @@ struct Script {
     output_after_terminate: bool,
     /// Advertise `supportsTerminateRequest` (java-debug does not, so Stop signals the program).
     supports_terminate: bool,
+    /// Answer `setBreakpoints` with unverified breakpoints and no reason (LLDB before the code loads).
+    unbound_breakpoints: bool,
     /// Answer `setBreakpoints` only once this many are waiting (a client that waits for each never gets one).
     hold_set_breakpoints: usize,
     /// Send a `continued` event right after the first `stopped` one.
@@ -220,6 +222,7 @@ impl Default for Script {
     fn default() -> Self {
         Self {
             run_in_terminal: None,
+            unbound_breakpoints: false,
             start_debugging: false,
             child_request: None,
             ignore_configuration_done: false,
@@ -414,7 +417,7 @@ async fn fake_adapter<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(stream
                         .unwrap()
                         .iter()
                         .enumerate()
-                        .map(|(i, b)| json!({"id": i + 1, "verified": true, "line": b["line"]}))
+                        .map(|(i, b)| json!({"id": i + 1, "verified": !script.unbound_breakpoints, "line": b["line"]}))
                         .collect();
                     ok!(msg, json!({"breakpoints": bps}));
                 }
@@ -2162,6 +2165,21 @@ fn frames_keep_their_instruction_pointer() {
     assert_eq!(f.instruction_pointer_reference.as_deref(), Some("0x7ffff7c4a2e0"));
     let json = serde_json::to_value(frame_from(&json!({"id": 1, "name": "main"}))).unwrap();
     assert!(json.get("instructionPointerReference").is_none());
+}
+
+#[test]
+fn frames_drop_pseudo_paths_of_referenced_sources() {
+    let frame = |path: &str, reference: i64| {
+        frame_from(&json!({"id": 1, "name": "f", "line": 1,
+            "source": {"path": path, "sourceReference": reference}}))
+        .path
+    };
+    let lldb = "/usr/lib/swift/libswiftCore.dylib`swift_willThrow";
+    assert_eq!(frame(lldb, 1), None, "lldb-dap disassembly");
+    assert_eq!(frame(lldb, 0).as_deref(), Some(Path::new(lldb)), "no reference: kept as sent");
+    let here = env!("CARGO_MANIFEST_DIR");
+    assert_eq!(frame(here, 3).as_deref(), Some(Path::new(here)), "an existing file");
+    assert!(frame("jdt://contents/rt.jar/java.lang/String.class", 2).is_some(), "not a file path");
 }
 
 #[tokio::test]
@@ -4002,6 +4020,50 @@ async fn stop_detaches_from_an_attached_program() {
     assert!(alive, "Stop killed the attached program");
     assert!(!h.commands().contains(&"terminate".to_owned()));
     assert_eq!(h.request("disconnect")["arguments"]["terminateDebuggee"], false);
+}
+
+/// Xcode Debug: lldb-dap attaches to the app a run launched suspended. Stop ends the app through
+/// the debugger; detaching would leave it stopped with the run's SIGTERM, holding the simulator.
+#[tokio::test]
+async fn stop_ends_a_native_program_a_run_started_for_the_debugger() {
+    let h = harness(Script::default());
+    let linked = |adapter: &str| LaunchConfig {
+        adapter: adapter.into(),
+        request: "attach".into(),
+        extra_json: Some(json!({ RUN_LINK: 7, "pid": 4242 }).to_string()),
+        ..config()
+    };
+    let id = h.start(linked("lldb-dap")).await.unwrap();
+    h.manager.stop(id).await.unwrap();
+    assert_eq!(h.request("disconnect")["arguments"]["terminateDebuggee"], true);
+
+    // Another adapter's attach to a run (a Gradle test worker JVM) still only detaches.
+    let h = harness(Script::default());
+    let id = h.start(linked("debugpy")).await.unwrap();
+    h.manager.stop(id).await.unwrap();
+    assert_eq!(h.request("disconnect")["arguments"]["terminateDebuggee"], false);
+}
+
+/// LLDB leaves a breakpoint it can't bind unverified without a reason: say what may be wrong
+/// (#6665 E1b: Xcode's debug info had `/tmp/…` for a project under `/private/tmp`).
+#[tokio::test]
+async fn an_unbound_native_breakpoint_says_why() {
+    for (adapter, hint) in [("lldb-dap", true), ("codelldb", true), ("debugpy", false)] {
+        let h = harness(Script { unbound_breakpoints: true, ..Script::default() });
+        h.start(LaunchConfig { adapter: adapter.into(), ..config() }).await.unwrap();
+        let path = PathBuf::from("/private/tmp/app/Counter.swift");
+        let states = h.manager.set_breakpoints(&h.owner.key, path, vec![bp(6)]).await.unwrap();
+        assert!(!states[0].verified);
+        assert_eq!(states[0].message.as_deref() == Some(crate::session::UNBOUND_NATIVE), hint, "{adapter}");
+    }
+
+    // Bound once the module loads (lldb-dap's `breakpoint` event has no message): the hint goes.
+    let path = PathBuf::from("/private/tmp/app/Counter.swift");
+    let h = harness(Script { unbound_breakpoints: true, ..Script::default() });
+    h.start(LaunchConfig { adapter: "lldb-dap".into(), ..config() }).await.unwrap();
+    h.manager.set_breakpoints(&h.owner.key, path.clone(), vec![bp(6)]).await.unwrap();
+    assert!(h.manager.update_breakpoint_state(&path, 0, &json!({"id": 1, "verified": true, "line": 7})));
+    assert_eq!(h.manager.breakpoint_states(&path)[0].message, None);
 }
 
 #[tokio::test]

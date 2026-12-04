@@ -3,8 +3,9 @@
  * linear-branch actions and the changed-files pane (toolbar and context menu).
  */
 import { create } from "zustand";
+import { gateByVcsKind } from "./vcsKind";
 import type { Branch, Commit } from "@/bindings";
-import { executeAction, registerActions } from "@/platform/actions";
+import { executeAction, registerActions, type Action } from "@/platform/actions";
 import { relativePath } from "@/platform/project";
 import { notifications, toolWindowService } from "@/workbench/contributions";
 import {
@@ -18,6 +19,7 @@ import {
 import { isFavoriteBranch } from "./branches";
 import {
   applySelectedChanges,
+  canCreatePatchFromLogChanges,
   canOpenRepositoryVersion,
   changesArg,
   compareChangesWithLocal,
@@ -32,6 +34,7 @@ import { logOptions } from "./logOptions";
 import { goToRef, selectedCommits, toggleCherryHighlight, updateLogOptions, useGitLog } from "./logStore";
 import { commitKey, commitRepo } from "./multiRoot";
 import { dropSelectedChanges, extractSelectedChanges } from "./rebase";
+import { copyLogChangesAsPatch, showCreatePatchForLogChanges } from "./patches";
 import { openRevisionFile } from "./revisionInput";
 import { currentRepoRoot, focusRepo } from "./store";
 import { showCompareBranches, type BranchComparisonTarget, type BranchComparisonData } from "./CompareBranches";
@@ -112,7 +115,12 @@ export function canUpdateBranch(t: BranchTarget | null): boolean {
 }
 
 export function registerLogPaneActions(): () => void {
-  return registerActions([
+  return registerActions(gateByVcsKind(logPaneActions()));
+}
+
+/** The Log pane's actions; what only Git has is gated by `gateByVcsKind`. */
+function logPaneActions(): Action[] {
+  return [
     {
       id: "vcs.log.highlightNotCherryPicked",
       title: "Not Cherry-Picked Commits",
@@ -302,6 +310,28 @@ export function registerLogPaneActions(): () => void {
       },
     },
     {
+      id: "vcs.log.changes.createPatch",
+      title: "Create Patch…",
+      category: "Git Log",
+      icon: "patch",
+      when: LOG,
+      hidden: true,
+      keyWhen: "vcsLogChangesFocus",
+      enabled: ({ arg }) => canCreatePatchFromLogChanges(changesArg(arg)),
+      run: ({ arg }) => showCreatePatchForLogChanges(changesArg(arg), useLogChanges.getState().commits),
+    },
+    {
+      id: "vcs.log.changes.copyPatch",
+      title: "Copy as Patch to Clipboard",
+      category: "Git Log",
+      icon: "copy",
+      when: LOG,
+      hidden: true,
+      keyWhen: "vcsLogChangesFocus",
+      enabled: ({ arg }) => canCreatePatchFromLogChanges(changesArg(arg)),
+      run: ({ arg }) => copyLogChangesAsPatch(changesArg(arg)),
+    },
+    {
       id: "vcs.log.changes.getFromRevision",
       title: "Get from Revision",
       category: "Git Log",
@@ -369,5 +399,5 @@ export function registerLogPaneActions(): () => void {
       toggled: () => logOptions().diffPreview,
       run: () => updateLogOptions({ diffPreview: !logOptions().diffPreview }),
     },
-  ]);
+  ];
 }

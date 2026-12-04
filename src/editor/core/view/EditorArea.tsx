@@ -17,6 +17,7 @@ import {
   type ReactNode,
 } from "react";
 import clsx from "clsx";
+import type { GroupImperativeHandle } from "react-resizable-panels";
 import { useShallow } from "zustand/react/shallow";
 import { executeAction } from "@/platform/actions";
 import { setContext } from "@/platform/context";
@@ -74,8 +75,9 @@ import {
   type VirtualInputData,
 } from "../controller";
 import { useDocMeta } from "../model/document";
+import { MIN_SPLIT_SIZE, registerSplit } from "../splitSizes";
 import { inputDirty } from "../model/customDocuments";
-import type { LayoutNode, SplitEdge, Tab } from "../model/tabs";
+import { nodeId, type LayoutNode, type SplitEdge, type Tab } from "../model/tabs";
 import { dropZoneAt } from "@/ui/pointerDrag";
 import { disambiguateTitles } from "../model/tabTitles";
 import { TextEditorHost } from "./TextEditorHost";
@@ -139,13 +141,39 @@ function EmptyEditorArea() {
 }
 
 function LayoutView({ node }: { node: LayoutNode }): ReactNode {
-  if (node.kind === "pane") return <PaneView paneId={node.paneId} />;
+  return node.kind === "pane" ? <PaneView paneId={node.paneId} /> : <SplitView node={node} />;
+}
+
+function SplitView({ node }: { node: Extract<LayoutNode, { kind: "split" }> }) {
+  const group = useRef<GroupImperativeHandle | null>(null);
+  const element = useRef<HTMLDivElement | null>(null);
+  const { id, dir } = node;
+  // A layout effect, so Maximize Editor run right after a split finds it.
+  useLayoutEffect(
+    () =>
+      registerSplit(id, {
+        getLayout: () => group.current?.getLayout() ?? {},
+        setLayout: (layout) => group.current?.setLayout(layout),
+        // The offset size, as react-resizable-panels measures panels against `minSize` (also under zoom).
+        size: (childId) => {
+          const panel = [...(element.current?.children ?? [])].find((c) => c.id === childId);
+          return panel instanceof HTMLElement ? (dir === "row" ? panel.offsetWidth : panel.offsetHeight) : 0;
+        },
+      }),
+    [id, dir],
+  );
   return (
-    <SplitGroup orientation={node.dir === "row" ? "horizontal" : "vertical"} className={styles.group} id={node.id}>
+    <SplitGroup
+      orientation={dir === "row" ? "horizontal" : "vertical"}
+      className={styles.group}
+      id={id}
+      groupRef={group}
+      elementRef={element}
+    >
       {node.children.map((child, i) => (
-        <Fragment key={child.kind === "pane" ? child.paneId : child.id}>
+        <Fragment key={nodeId(child)}>
           {i > 0 && <SplitHandle />}
-          <SplitPanel id={child.kind === "pane" ? child.paneId : child.id} minSize={120}>
+          <SplitPanel id={nodeId(child)} minSize={MIN_SPLIT_SIZE}>
             <LayoutView node={child} />
           </SplitPanel>
         </Fragment>
@@ -399,6 +427,8 @@ function PaneView({ paneId }: { paneId: string }) {
       onCloseOthers={(id) => void ctrl.closeOthers(paneId, id)}
       onTogglePin={(id) => ctrl.togglePin(paneId, id)}
       closeOnShiftClick
+      // IDEA: a double click on the strip's empty part maximizes the editor, as on a tab.
+      onBlankDoubleClick={() => void executeAction("toolwindow.hideAll")}
       onDoubleClick={(id) => {
         // IDEA: a preview tab becomes a regular one; any other tab maximizes the editor.
         if (pane.tabs.find((t) => t.id === id)?.preview) ctrl.keepTab(paneId, id);
@@ -528,7 +558,7 @@ function PaneContent({ paneId, tab, tabsVisible }: { paneId: string; tab: Tab; t
   const wrappers = useTextEditorWrappers((s) => s.wrappers);
   if (isTextInput(tab.input)) {
     const virtual = tab.input.kind === "virtual" ? virtualData(tab.input) : undefined;
-    const wrapper = tab.input.kind === "file" ? textEditorWrapperFor(wrappers, tab.input.path) : undefined;
+    const wrapper = wrapperForInput(wrappers, tab.input);
     const host = shown && <TextEditorHost key={tab.id} tabId={tab.id} />;
     return (
       <>
@@ -591,12 +621,7 @@ function keptTabs(
   const recent = mru
     .map((id) => tabs.find((t) => t.id === id))
     .filter(
-      (t): t is Tab =>
-        !!t &&
-        (!!kinds.get(t.input.kind)?.keepAlive ||
-          (t.input.kind === "file" &&
-            t.input.path !== undefined &&
-            !!textEditorWrapperFor(wrappers, t.input.path)?.keepAlive)),
+      (t): t is Tab => !!t && (!!kinds.get(t.input.kind)?.keepAlive || !!wrapperForInput(wrappers, t.input)?.keepAlive),
     )
     .slice(0, KEPT_TABS);
   // In tab order, so switching tabs doesn't move their DOM (which would lose scroll offsets).
@@ -662,10 +687,7 @@ function KindEditor({ tab }: { tab: Tab }) {
 function EditorTabActions({ paneId, tab }: { paneId: string; tab: Tab }) {
   const ctrl = editorController();
   const wrappers = useTextEditorWrappers((s) => s.wrappers);
-  const LayoutActions =
-    tab.input.kind === "file" && tab.input.path
-      ? textEditorWrapperFor(wrappers, tab.input.path)?.tabActions
-      : undefined;
+  const LayoutActions = wrapperForInput(wrappers, tab.input)?.tabActions;
   const [open, setOpen] = useState(false);
   const moreRef = useRef<HTMLButtonElement>(null);
   return (
@@ -701,4 +723,10 @@ function EditorTabActions({ paneId, tab }: { paneId: string; tab: Tab }) {
       />
     </div>
   );
+}
+
+function wrapperForInput(wrappers: ReadonlyMap<string, TextEditorWrapperContribution>, input: EditorInput) {
+  if (input.path && (input.kind === "file" || input.kind === "virtual")) {
+    return textEditorWrapperFor(wrappers, input.path, input.kind === "virtual");
+  }
 }

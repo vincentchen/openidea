@@ -7,6 +7,7 @@
  */
 import { useEffect, useId, useState } from "react";
 import clsx from "clsx";
+import { MAX_CODE_INSIGHT_FILE_SIZE_MB } from "@/platform/editorSettings";
 import { commands, isTauri } from "@/platform/ipc";
 import { Checkbox, Icon, Radio, type IconName } from "@/ui";
 import { Row, SearchLabel, Select } from "../../components/Form";
@@ -204,6 +205,20 @@ const GENERAL = editorPage({
               label: "Highlight modified lines in error stripe on the scrollbar",
             },
           ],
+        },
+      ],
+    },
+    {
+      title: "Large Files",
+      items: [
+        {
+          t: "number",
+          key: `${P}.maxCodeInsightFileSizeMb`,
+          label: "Maximum file size for code insight",
+          min: 1,
+          max: MAX_CODE_INSIGHT_FILE_SIZE_MB,
+          unit: "MiB",
+          hint: "Reopen files to apply the new limit.",
         },
       ],
     },
@@ -819,6 +834,9 @@ const SMART_KEYS = editorPage({
     "whitespace",
     "indent",
     "semicolon",
+    "case",
+    "snake case",
+    "camel case",
   ],
   sections: [
     {
@@ -911,6 +929,16 @@ const SMART_KEYS = editorPage({
           key: `${P}.smartKeys.escapeOnPaste`,
           label: "Escape text on paste in string literals",
         },
+      ],
+    },
+    {
+      title: "Cycle Identifier Case",
+      items: [
+        { t: "check", key: `${P}.smartKeys.cycleCase.snake`, label: "snake_case" },
+        { t: "check", key: `${P}.smartKeys.cycleCase.screaming`, label: "SCREAMING_SNAKE_CASE" },
+        { t: "check", key: `${P}.smartKeys.cycleCase.kebab`, label: "kebab-case" },
+        { t: "check", key: `${P}.smartKeys.cycleCase.camel`, label: "camelCase" },
+        { t: "check", key: `${P}.smartKeys.cycleCase.pascal`, label: "PascalCase" },
       ],
     },
   ],

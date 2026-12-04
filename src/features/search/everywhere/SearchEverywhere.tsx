@@ -2,7 +2,7 @@ import { writeClipboardText } from "@/platform/clipboard";
 import { onSearchCategoriesChanged, onEndpointsChanged } from "@/workbench/contributions";
 import { useFilePresentation } from "@/ui/filePresentation";
 import { useRowHeight } from "@/ui/density";
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent } from "react";
 import clsx from "clsx";
 import { actionToggled, executeAction, executeActionFrom, getAction } from "@/platform/actions";
 import { onIdeEvent, type ProjectFileSet } from "@/platform/ipc";
@@ -34,13 +34,14 @@ import {
   selectRow,
   selectedRows,
   rowSelectionMode,
+  showContextMenu,
   type RowSelection,
   type MenuItem,
   T,
 } from "@/ui";
 import { useFileDecoration } from "@/workbench/contributions";
 import { highlightTokens, languageForPath, type CodeToken } from "@/editor/lsp/markdown";
-import { badgeKind, basename, openInListOrder, openLocation, relDir } from "../common/open";
+import { badgeKind, basename, openInListOrder, openLocation, projectRoot, relDir } from "../common/open";
 import { parseLocationQuery } from "../common/query";
 import { setTextSearchOption, useFindPopup } from "../find/store";
 import { CodePreview, type PreviewHighlight } from "../find/parts";
@@ -65,10 +66,14 @@ import {
   type SectionId,
 } from "./model";
 import {
+  SE_MIN_HEIGHT,
+  SE_MIN_WIDTH,
   hideSearchEverywhere,
+  loadSearchEverywhereSize,
   onSearchEverywhereQuery,
   pushRecentAction,
   pushSearchHistory,
+  saveSearchEverywhereSize,
   searchHistory,
   selectSearchEverywhereTab,
   setIncludeNonProject,
@@ -133,6 +138,7 @@ const INITIAL_SELECTION: Selection = { key: null, anchorKey: null, lead: -1, anc
 function SearchEverywhereDialog() {
   const tx = useTx();
   const rowHeight = useRowHeight(ROW);
+  const [initialSize] = useState(loadSearchEverywhereSize);
   const tab = useSearchEverywhere((s) => s.tab);
   const hint = hintFor(tab, tx);
   const [tabs, setTabs] = useState(searchTabs);
@@ -441,33 +447,65 @@ function SearchEverywhereDialog() {
   /** IDEA's ⌥↵ on an action: record a shortcut for it (written to the active keymap). */
   const assignShortcut = (id: string) => closeThen(() => void executeAction("settings.assignShortcut", id));
 
+  /** Actions of a file, symbol or text result: IDEA's ⌥↵ menu and the row's context menu. */
+  const resultMenu = (row: NavigationRow): MenuItem[] => {
+    const copy = (text: string) => void writeClipboardText(text).catch(() => {});
+    const folder = row.kind === "file" && row.folder;
+    const root = projectRoot();
+    const inProject = !!root && (row.path === root || row.path.startsWith(root.endsWith("/") ? root : `${root}/`));
+    const items: MenuItem[] = [
+      { label: "Open", run: () => activate(row) },
+      {
+        label: "Open to the Side",
+        shortcut: formatBinding("Shift+Enter"),
+        disabled: !!folder,
+        run: () => activate(row, true),
+      },
+      // IDEA's Select in Project View (Select Opened File): shows a result opened in another
+      // application (.doc in WPS) in the Project view, where its place in the project is visible.
+      ...(inProject
+        ? [
+            {
+              label: "Select in Project View",
+              shortcut: shortcutLabel("navigate.selectInProjectView") ?? undefined,
+              run: () => closeThen(() => void executeActionFrom("search", "navigate.selectInProjectView", row.path)),
+            },
+          ]
+        : []),
+      { kind: "separator" },
+    ];
+    items.push(
+      { label: "Copy Path", run: () => copy(nativePath(row.path)) },
+      { label: "Copy Path from Project Root", run: () => copy(row.rel) },
+      ...(row.kind === "symbol" ? [{ label: "Copy Name", run: () => copy(row.name) }] : []),
+      ...(row.kind === "file" || row.kind === "text"
+        ? [
+            {
+              label: "Find in Directory…",
+              run: () => closeThen(() => void executeAction("find.inPath", { directory: dirOf(row.path) })),
+            },
+          ]
+        : []),
+    );
+    return items;
+  };
+
   const openIntentions = () => {
     const row = activeRow;
     if (!row || row.kind === "section" || row.kind === "more" || row.kind === "command") return;
     if (row.kind === "action") return row.run ? undefined : assignShortcut(row.id);
     const anchor = listRef.current?.querySelector('[data-lead="true"]') ?? inputRef.current;
     if (!anchor) return;
-    const copy = (text: string) => void writeClipboardText(text).catch(() => {});
     const items: MenuItem[] =
-      row.kind === "setting"
-        ? [{ label: "Open Settings Page", run: () => activate(row) }]
-        : [
-            { label: "Open", run: () => activate(row) },
-            { label: "Open to the Side", shortcut: formatBinding("Shift+Enter"), run: () => activate(row, true) },
-            { kind: "separator" },
-            { label: "Copy Path", run: () => copy(nativePath(row.path)) },
-            { label: "Copy Path from Project Root", run: () => copy(row.rel) },
-            ...(row.kind === "symbol" ? [{ label: "Copy Name", run: () => copy(row.name) }] : []),
-            ...(row.kind === "file" || row.kind === "text"
-              ? [
-                  {
-                    label: "Find in Directory…",
-                    run: () => closeThen(() => void executeAction("find.inPath", { directory: dirOf(row.path) })),
-                  },
-                ]
-              : []),
-          ];
+      row.kind === "setting" ? [{ label: "Open Settings Page", run: () => activate(row) }] : resultMenu(row);
     setMenu({ anchor, items, placement: "right-start" });
+  };
+
+  const onRowContextMenu = (row: SeRow, index: number, e: MouseEvent) => {
+    if (row.kind !== "file" && row.kind !== "symbol" && row.kind !== "text") return;
+    e.preventDefault();
+    select(index, e);
+    showContextMenu(e, resultMenu(row));
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
@@ -553,7 +591,7 @@ function SearchEverywhereDialog() {
     <div
       ref={listRef}
       className={styles.results}
-      style={{ height: rows.length && !preview ? listHeight + 8 : undefined }}
+      style={rows.length && !preview ? ({ "--se-list-height": `${listHeight + 8}px` } as CSSProperties) : undefined}
     >
       {rows.length > 0 && (
         <List<SeRow>
@@ -574,6 +612,7 @@ function SearchEverywhereDialog() {
             if (preview && previewOf(r) && e.type === "click" && e.detail !== 2) return;
             activate(r, e.shiftKey);
           }}
+          onContextMenu={onRowContextMenu}
           focusable={false}
           rowHeight={rowHeight}
           sectionHeight={rowHeight}
@@ -609,6 +648,11 @@ function SearchEverywhereDialog() {
       open
       onClose={close}
       width={700}
+      resizable="both"
+      minWidth={SE_MIN_WIDTH}
+      minHeight={SE_MIN_HEIGHT}
+      initialSize={initialSize}
+      onResized={saveSearchEverywhereSize}
       position="top"
       transparentBackdrop
       aria-label={tx("Search Everywhere")}

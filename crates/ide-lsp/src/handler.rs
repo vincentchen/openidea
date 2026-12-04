@@ -151,6 +151,23 @@ impl ClientHandler {
     }
 
     fn progress(&self, mgr: &LspManager, params: Value) {
+        if let Some(token) = params["token"].as_str() {
+            if let Some(id) = token.strip_prefix(crate::server::REQUEST_PROGRESS_PREFIX) {
+                if let (Ok(id), Ok(update)) = (id.parse::<u32>(), serde_json::from_value(params["value"].clone())) {
+                    self.server.request_progress(mgr.sink(), TaskId(id), update);
+                }
+                return;
+            }
+            if self
+                .server
+                .config
+                .ignored_progress_token_prefixes
+                .iter()
+                .any(|prefix| token.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
+            {
+                return;
+            }
+        }
         let token = progress_key(&params["token"]);
         let value = &params["value"];
         let kind = value.get("kind").and_then(Value::as_str);
@@ -337,6 +354,11 @@ impl ClientHandler {
     fn publish_diagnostics(&self, mgr: &LspManager, params: Value) {
         // Problems come only from servers used for `diagnostics`.
         if self.server.initialized_gen(self.generation).is_some_and(|run| !run.caps.read().restriction.diagnostics()) {
+            return;
+        }
+        // The HTML of a Razor document, open or closed since (a late report): Roslyn reports that
+        // document's problems, and the URI is no real file's.
+        if params.get("uri").and_then(Value::as_str).is_some_and(crate::razor::is_projection_uri) {
             return;
         }
         let mut params = params;
@@ -541,10 +563,15 @@ impl ClientHandler {
                 // vtsls asks for the whole configuration as section `""`.
                 .map(|item| match item.get("section").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                     // The server's own section: its block under `settings` (basedpyright asks
-                    // `basedpyright` and `basedpyright.analysis`), else the options themselves.
-                    Some(section) if section == self.server.name => {
-                        options.get("settings").and_then(|s| s.get(section)).unwrap_or(&options).clone()
-                    }
+                    // `basedpyright` and `basedpyright.analysis`), or the block of the same
+                    // name at the top (the wrapped form the editor saves:
+                    // `{"intelephense": {...}}`), else the options themselves (#7609).
+                    Some(section) if section == self.server.name => options
+                        .get("settings")
+                        .and_then(|s| s.get(section))
+                        .or_else(|| options.get(section))
+                        .unwrap_or(&options)
+                        .clone(),
                     // Servers that take settings under `initializationOptions.settings`
                     // (jdtls) ask for the same sections later.
                     Some(section) => [&options, options.get("settings").unwrap_or(&Value::Null)]
@@ -596,10 +623,25 @@ impl ClientHandler {
         let list = params.get(key).or_else(|| params.get("unregistrations")).and_then(Value::as_array);
         let mut caps = run.caps.write();
         let mut watchers_changed = false;
+        // Its registrations by document selector name the documents it is sent, and leave
+        // the capabilities it started with alone.
+        let selective = self.server.config.dynamic_documents;
+        let mut documents_changed = false;
         for reg in list.into_iter().flatten() {
             let Some(method) = reg.get("method").and_then(Value::as_str) else { continue };
+            let id = reg.get("id").and_then(Value::as_str).unwrap_or_default();
+            if selective && method.starts_with("textDocument/") {
+                let mut documents = run.documents.write();
+                let kept = match register {
+                    true => documents.register(id, method, reg.get("registerOptions")),
+                    false => documents.unregister(id),
+                };
+                if kept {
+                    documents_changed = true;
+                    continue;
+                }
+            }
             if method == "workspace/didChangeWatchedFiles" {
-                let id = reg.get("id").and_then(Value::as_str).unwrap_or_default();
                 let mut watchers = run.watchers.write();
                 if register {
                     watchers.register(id, reg.get("registerOptions"));
@@ -608,14 +650,23 @@ impl ClientHandler {
                 }
                 watchers_changed = true;
             } else if register {
-                caps.register(method, reg.get("registerOptions"));
-            } else {
+                let id = reg.get("id").and_then(Value::as_str).unwrap_or_default();
+                // Roslyn's Razor features, for Razor documents only (see `razor.rs`).
+                let scoped = self.server.name == crate::razor::ROSLYN
+                    && caps.register_scoped(id, method, reg.get("registerOptions"));
+                if !scoped {
+                    caps.register(method, reg.get("registerOptions"));
+                }
+            } else if !caps.unregister_scoped(reg.get("id").and_then(Value::as_str).unwrap_or_default()) {
                 caps.unregister(method);
             }
         }
         drop(caps);
         if watchers_changed {
             mgr.file_watch_roots_changed();
+        }
+        if documents_changed {
+            mgr.document_selectors_changed();
         }
     }
 }
@@ -794,6 +845,18 @@ impl Handler for ClientHandler {
             // reports a missing library or configuration; diagnostics already say what's wrong.
             "eslint/confirmESLintExecution" => Ok(json!(4)),
             "eslint/noLibrary" | "eslint/noConfig" | "eslint/openDoc" => Ok(json!({})),
+            // Razor cohosting (`razor.rs`): the HTML of a Razor document, and its HTML requests.
+            "razor/updateHtml" if self.server.name == crate::razor::ROSLYN => {
+                if mgr.update_razor_html(&self.server, self.generation, &params) {
+                    Ok(Value::Null)
+                } else {
+                    // For an open of the document closed since: Roslyn publishes it again.
+                    Err((codes::CONTENT_MODIFIED, "the Razor document was closed since".into()))
+                }
+            }
+            _ if self.server.name == crate::razor::ROSLYN && crate::razor::is_forwarded(&params) => {
+                Ok(mgr.forward_razor_html(&self.server, self.generation, method, &params))
+            }
             other => Err((codes::METHOD_NOT_FOUND, format!("unsupported method {other}"))),
         }
     }

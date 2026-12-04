@@ -26,7 +26,8 @@ use crate::wit_host::run_target_validation_bindings::exports::openidea::plugin::
 use crate::wit_host::search_bindings::exports::openidea::plugin::search_provider as wit_search;
 use crate::wit_host::{
     bindings, commit_checks_bindings, details_bindings, endpoints_bindings, file_actions_bindings, hover_bindings,
-    indexing_bindings, inlay_bindings, providers_bindings, semantic_bindings, syntax_bindings, views_bindings,
+    indexing_bindings, inlay_bindings, providers_bindings, semantic_bindings, syntax_bindings,
+    syntax_decoration_bindings, views_bindings,
 };
 use ide_core::CancellationToken;
 use ide_core::ipc_path::to_ipc;
@@ -60,11 +61,12 @@ use inlay_bindings::exports::openidea::plugin::inlay_hints_provider as wit_inlay
 use providers_bindings::exports::openidea::plugin::providers as wit_prov;
 use semantic_bindings::exports::openidea::plugin::semantic_tokens_provider as wit_sem;
 use syntax_bindings::exports::openidea::plugin::syntax_provider as wit_syntax;
+use syntax_decoration_bindings::exports::openidea::plugin::syntax_decorations_provider as wit_syn;
 use views_bindings::exports::openidea::plugin::view_provider as wit_view;
 use views_bindings::openidea::plugin::view_types as wit_vt;
 
 /// The API version of the world above, `major.minor` of [`host_api`].
-pub const API_VERSION: &str = "1.19";
+pub const API_VERSION: &str = "1.20";
 const EPOCH_TICK: Duration = Duration::from_millis(10);
 pub(crate) const MAX_TEXT: usize = 1 << 20;
 /// The most text, and the most PNG bytes, `ui.read-clipboard` returns.
@@ -87,6 +89,17 @@ pub enum SettingsTarget {
 }
 
 pub trait HostApi: Send + Sync {
+    /// Read only the schema of a connected project table; database.schema was checked.
+    fn database_table_schema(
+        &self,
+        _root: &Path,
+        _client: Option<&str>,
+        _table: &crate::PluginDatabaseTableRef,
+        _cancel: &CancellationToken,
+        _timeout: Duration,
+    ) -> Result<crate::PluginDatabaseTableSchema, HostError> {
+        Err(HostError::Invalid("Database schema access is unavailable on this host".into()))
+    }
     /// Creates/replaces this plugin's non-secret project connection settings.
     fn database_upsert(&self, root: &Path, source: crate::PluginDataSource) -> Result<(), HostError>;
     /// Removes only an owned data source and its credentials.
@@ -613,11 +626,14 @@ impl PluginEngine {
     pub fn compile_cached(&self, wasm: &Path, cache_dir: &Path) -> Result<Component, String> {
         let bytes = std::fs::read(wasm).map_err(|e| format!("{}: {e}", wasm.display()))?;
         let file = cache_dir.join(format!("{}.cwasm", self.cache_key(&bytes)));
-        if file.is_file() {
+        // Read into memory rather than `deserialize_file`: that maps the file and makes its pages
+        // executable, which the hardened runtime of the signed macOS app refuses ("failed to make
+        // memory executable"), so the cache never hit and every activation compiled again.
+        if let Ok(precompiled) = std::fs::read(&file) {
             // SAFETY: the cache directory belongs to the IDE (inside its plugins
             // directory) and is written only by `store_precompiled` below from
             // components this engine compiled; a corrupt file fails validation.
-            match unsafe { Component::deserialize_file(&self.engine, &file) } {
+            match unsafe { Component::deserialize(&self.engine, &precompiled) } {
                 Ok(component) => return Ok(component),
                 Err(e) => {
                     tracing::info!("discarding precompiled {}: {e}", file.display());
@@ -959,6 +975,7 @@ struct Exports {
     hover: Option<wit_hover::Guest>,
     commit_checks: Option<wit_cc::Guest>,
     inlay: Option<wit_inlay::Guest>,
+    syntax_decorations: Option<wit_syn::Guest>,
     endpoints: Option<wit_endpoints::Guest>,
     search: Option<wit_search::Guest>,
     hover_actions: Option<wit_hia::Guest>,
@@ -1121,6 +1138,7 @@ impl Runtime {
         let hover_indices = wit_hover::GuestIndices::new(&pre).ok();
         let commit_check_indices = wit_cc::GuestIndices::new(&pre).ok();
         let inlay_indices = wit_inlay::GuestIndices::new(&pre).ok();
+        let syntax_decoration_indices = wit_syn::GuestIndices::new(&pre).ok();
         let endpoint_indices = wit_endpoints::GuestIndices::new(&pre).ok();
         let search_indices = wit_search::GuestIndices::new(&pre).ok();
         let hover_actions_indices = wit_hia::GuestIndices::new(&pre).ok();
@@ -1197,6 +1215,10 @@ impl Runtime {
             Some(indices) => Some(indices.load(&mut store, &instance).map_err(api_hint)?),
             None => None,
         };
+        let syntax_decorations = match syntax_decoration_indices {
+            Some(indices) => Some(indices.load(&mut store, &instance).map_err(api_hint)?),
+            None => None,
+        };
         let search = search_indices.map(|i| i.load(&mut store, &instance)).transpose().map_err(api_hint)?;
         let hover_actions =
             hover_actions_indices.map(|i| i.load(&mut store, &instance)).transpose().map_err(api_hint)?;
@@ -1225,6 +1247,7 @@ impl Runtime {
                 hover,
                 commit_checks,
                 inlay,
+                syntax_decorations,
                 endpoints,
                 search,
                 hover_actions,
@@ -1865,6 +1888,45 @@ impl Runtime {
                 padding_left: h.padding_left,
                 padding_right: h.padding_right,
             })
+            .collect())
+    }
+
+    pub fn provide_syntax_decorations(
+        &mut self,
+        doc: &ProviderDocument,
+        ranges: &[ide_core::Range],
+        nodes: &[crate::SyntaxNodeSnapshot],
+        timeout: Duration,
+    ) -> Result<Vec<crate::PluginSyntaxMark>, CallError> {
+        if self.exports.syntax_decorations.is_none() {
+            return Err(CallError::missing_export("syntax-decorations-provider"));
+        }
+        let request = wit_syn::DecorationRequest {
+            document: wit_syn::Document {
+                path: to_ipc(&doc.path),
+                language: doc.language.clone(),
+                version: doc.version,
+            },
+            ranges: ranges.iter().copied().map(range_to_wit).collect(),
+            nodes: nodes
+                .iter()
+                .map(|n| wit_syn::SyntaxNode { name: n.name.clone(), range: range_to_wit(n.range), parent: n.parent })
+                .collect(),
+        };
+        let marks = self.call(Invocation::default(), timeout, |e, store| {
+            e.syntax_decorations.as_ref().expect("checked").call_syntax_decorations(store, &request)
+        })?;
+        Ok(marks
+            .into_iter()
+            .filter_map(|m| {
+                let foreground = match &m.foreground {
+                    Some(f) => Some(crate::syntax_foreground(&f.dark, &f.light)?),
+                    None if crate::syntax_token_allowed(&m.token) => None,
+                    None => return None,
+                };
+                Some(crate::PluginSyntaxMark { range: range_from_wit(m.range), token: m.token, foreground })
+            })
+            .take(MAX_PROVIDER_ITEMS)
             .collect())
     }
 
@@ -3034,6 +3096,26 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The second compile of the same component loads the cached one instead of compiling and
+    /// writing it again (a failed load deletes and rewrites the file).
+    #[test]
+    fn a_precompiled_component_is_loaded_from_the_cache() {
+        let engine = PluginEngine::new().unwrap();
+        let wasm = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hello/dist/plugin.wasm");
+        let cache = tempfile::tempdir().unwrap();
+        engine.compile_cached(&wasm, cache.path()).unwrap();
+        let cached = || {
+            let entries: Vec<_> = std::fs::read_dir(cache.path()).unwrap().flatten().map(|e| e.path()).collect();
+            assert_eq!(entries.len(), 1, "{entries:?}");
+            let file = entries[0].clone();
+            (std::fs::metadata(&file).unwrap().modified().unwrap(), file)
+        };
+        let before = cached();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        engine.compile_cached(&wasm, cache.path()).unwrap();
+        assert_eq!(cached(), before, "loaded, not compiled and stored again");
+    }
 
     #[test]
     fn readonly_field_extensions_are_parsed_and_unknown_or_malformed_fields_are_skipped() {

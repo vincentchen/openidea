@@ -89,6 +89,7 @@ const box: RunTargetValid = {
   python: "",
   node: "",
   java: "",
+  php: "",
 };
 
 const ok = { status: "ok" as const, data: { id: 3, configId: "app", name: "app", pid: 1, running: true, pty: false } };
@@ -574,6 +575,14 @@ describe("coverage and profiling", () => {
     );
   });
 
+  it("are refused on WSL, with a notification", () => {
+    const wsl: RunTargetValid = { ...DEFAULT_RUN_TARGET, kind: "wsl", id: "w", name: "Ubuntu", distro: "Ubuntu" };
+    expect(containerExecutorBlocked(cfg("app", { target: "w" }), [box, wsl])).toBe(true);
+    expect(notify).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Coverage and profiling are not supported on WSL", level: "warning" }),
+    );
+  });
+
   it("are left alone locally and over SSH", () => {
     expect(containerExecutorBlocked(cfg("app"), [box, container])).toBe(false);
     expect(containerExecutorBlocked(cfg("app", { target: "box" }), [box, container])).toBe(false);
@@ -597,6 +606,12 @@ describe("the container a run is in", () => {
     settings(".venv/bin/python");
     expect(containerTarget(cfg("a", { kind: "python" }), targets)).toBeNull();
     expect(containerTarget(cfg("a", { target: "web" }), targets)).toBe("web");
+  });
+
+  it("is a WSL target too: its printed paths are looked up there", () => {
+    const wsl: RunTargetValid = { ...DEFAULT_RUN_TARGET, kind: "wsl", id: "w", name: "w", distro: "Ubuntu" };
+    settings(".venv/bin/python");
+    expect(containerTarget(cfg("a", { target: "w" }), [box, wsl])).toBe("w");
   });
 });
 

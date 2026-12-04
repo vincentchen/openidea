@@ -68,6 +68,7 @@ mod websocket;
 pub use api::{CredentialSecretStore, FileSecretStore, HostWorkspace, PluginWorkspace, SecretStore};
 pub use build_graph::{BuildGraph, GradleModule};
 pub use docs::{MAX_PLUGIN_DOC, PluginDocs, explain_capabilities, plugin_docs};
+pub(crate) use execution::plugin_run_config_owner;
 pub(crate) use hover::merge as merge_hover;
 pub use icons::{
     MAX_PLUGIN_ICON, map_asset as icon_theme_map_asset, plugin_icon, sanitize_svg, svg_prefix as icon_theme_svg_prefix,
@@ -422,6 +423,10 @@ pub struct PluginHost {
     initial_load: (Mutex<bool>, Condvar),
     /// `on-startup-finished` has fired.
     startup_finished: AtomicBool,
+    /// Language, file and view activation events fired so far (with their project), so a plugin
+    /// installed or synced afterwards (a remote server gets its packages after the window opened
+    /// files) still activates for a Twig file that is already open.
+    fired_activations: Mutex<Vec<(ActivationEvent, Option<PathBuf>)>>,
     /// The theme last announced with `ThemeChanged`.
     announced_theme: Mutex<Option<ActiveTheme>>,
     /// [`PluginLanguages::revision`] last announced with `LanguagesChanged`.
@@ -541,6 +546,7 @@ impl PluginHost {
             lifecycle: Mutex::new(()),
             initial_load: (Mutex::new(false), Condvar::new()),
             startup_finished: AtomicBool::new(false),
+            fired_activations: Mutex::new(Vec::new()),
             announced_theme: Mutex::new(None),
             announced_languages: AtomicU64::new(0),
             announced_skills: AtomicU64::new(0),
@@ -699,6 +705,16 @@ impl PluginHost {
 
     /// Fires an activation event from the UI (`on-language:rust`, `on-file:…`, `on-view:…`).
     pub fn activation_event(&self, event: &ActivationEvent, project: Option<&Path>) {
+        {
+            let mut fired = self.fired_activations.lock();
+            let entry = (event.clone(), project.map(Path::to_path_buf));
+            if !fired.contains(&entry) {
+                if fired.len() >= MAX_FIRED_ACTIVATIONS {
+                    fired.remove(0);
+                }
+                fired.push(entry);
+            }
+        }
         let targets: Vec<_> = self
             .plugins
             .read()
@@ -745,6 +761,11 @@ impl PluginHost {
             .filter(|(_, p)| p.dev_root.as_deref() == Some(root))
             .map(|(id, _)| id.clone())
             .collect();
+        // Nothing to unload, nothing to announce: `CommandsChanged` makes every window list the
+        // plugins again, and listing restricts an untrusted project again, which looped while idle.
+        if ids.is_empty() {
+            return;
+        }
         for id in ids {
             self.unload(&id);
         }
@@ -2988,11 +3009,16 @@ impl PluginHost {
         {
             let mut plugins = self.plugins.write();
             if let Some(existing) = plugins.get(&id) {
-                tracing::warn!(
-                    "plugin {id:?} at {} ignored: already loaded from {}",
-                    dir.display(),
-                    existing.dir().display()
-                );
+                // Every rescan meets the same duplicate again: say it once per directory, not on each scan.
+                static WARNED: std::sync::LazyLock<Mutex<std::collections::HashSet<(String, PathBuf)>>> =
+                    std::sync::LazyLock::new(Default::default);
+                if WARNED.lock().insert((id.clone(), dir.to_path_buf())) {
+                    tracing::warn!(
+                        "plugin {id:?} at {} ignored: already loaded from {}",
+                        dir.display(),
+                        existing.dir().display()
+                    );
+                }
                 return (id, None);
             }
             plugins.insert(id.clone(), plugin.clone());
@@ -3096,8 +3122,12 @@ impl PluginHost {
             meta.pending = pending;
             meta.status = if plugin.manifest().wasm.is_some() { PluginStatus::Inactive } else { PluginStatus::Static };
         }
-        let eager = plugin.manifest().activation.contains(&ActivationEvent::StartupFinished)
-            && self.startup_finished.load(Ordering::Acquire);
+        let eager = (plugin.manifest().activation.contains(&ActivationEvent::StartupFinished)
+            && self.startup_finished.load(Ordering::Acquire))
+            || self.fired_activations.lock().iter().any(|(event, project)| {
+                (plugin.dev_root.is_none() || plugin.dev_root == *project)
+                    && plugin.manifest().activation.iter().any(|a| activation_matches(a, event))
+            });
         if eager {
             let _ = self.ensure_active(plugin, None);
         }
@@ -3552,12 +3582,24 @@ impl PluginHost {
         let m = p.manifest();
         // The ledger before a plugin's `meta`, as everywhere (`refresh_pins` holds the
         // ledger and locks each plugin's): the other order deadlocks.
+        // `meta` is copied out and released at once: the net settings and the Java
+        // agent below lock the ledger again.
         let grant = self.ledger.lock().get(&p.subject()).cloned();
-        let meta = p.meta.lock();
+        let (declared_extra, status, error, warnings, stats, publisher) = {
+            let meta = p.meta.lock();
+            (
+                meta.declared_extra.clone(),
+                meta.status,
+                meta.error.clone(),
+                meta.warnings.clone(),
+                PluginStats { p95_call_ms: meta.p95(), ..meta.stats },
+                meta.publisher.clone(),
+            )
+        };
         let granted = |c: &Capability| grant.as_ref().is_some_and(|g| g.confirmed && g.has(c));
         let mut capabilities: Vec<CapabilityInfo> =
             m.capabilities.all().map(|c| CapabilityInfo::new(c, m.capabilities.is_optional(c), granted(c))).collect();
-        for extra in &meta.declared_extra {
+        for extra in &declared_extra {
             if !m.declares(extra) {
                 capabilities.push(CapabilityInfo::new(extra, true, granted(extra)));
             }
@@ -3623,17 +3665,17 @@ impl PluginHost {
             source: p.source,
             path: p.dir().to_path_buf().into(),
             enabled: !self.state.lock().disabled.contains(&m.id),
-            status: meta.status,
-            error: meta.error.clone(),
+            status,
+            error,
             has_code: m.wasm.is_some(),
             capabilities,
             net_hosts,
             net_settings,
             contributions: self.registry.contributions(&m.id),
             activation: m.activation.iter().map(ToString::to_string).collect(),
-            warnings: meta.warnings.clone(),
-            stats: PluginStats { p95_call_ms: meta.p95(), ..meta.stats },
-            publisher: meta.publisher.clone(),
+            warnings,
+            stats,
+            publisher,
             previous_version: (p.source == PluginSource::Installed)
                 .then(|| install::previous_version(&self.plugins_dir.join(&m.id)))
                 .flatten(),
@@ -3724,6 +3766,9 @@ fn request_for<'a>(subject: &Subject, m: &'a Manifest, hash: &'a str, declared: 
 fn counts(m: &Manifest) -> Vec<ContributionCount> {
     m.declaration_counts().into_iter().map(|(point, count)| ContributionCount { point, count }).collect()
 }
+
+/// How many fired activation events [`PluginHost::activation_event`] remembers (oldest dropped first).
+const MAX_FIRED_ACTIVATIONS: usize = 512;
 
 fn activation_matches(declared: &ActivationEvent, fired: &ActivationEvent) -> bool {
     match (declared, fired) {

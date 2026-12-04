@@ -29,11 +29,15 @@ export function answerConfirm(c: Confirm, allow: boolean, send: Respond = respon
     },
   );
 }
+/**
+ * The window stops answering: its own requests are denied; a background project's are dropped
+ * unanswered, and the host shows them in another window once this one stops being ready.
+ */
 export function denyAll(send: Respond = respond) {
   const queue = useMcpConfirms.getState().queue;
   useMcpConfirms.setState({ queue: [] });
   sending.clear();
-  for (const c of queue) void send(c.id, false).catch(() => {});
+  for (const c of queue) if (!c.background) void send(c.id, false).catch(() => {});
 }
 export async function handleMcpRequest(
   id: number,
@@ -101,8 +105,8 @@ export async function handleMcpRequest(
   if (request.type === "agentRun") {
     // The Run tool window starts it in the agent tab; the answer says whether it started.
     try {
-      const { name, command, cwd, env } = request;
-      await executeActionOrThrow("run.agentStart", { name, command, cwd, env });
+      const { name, command, cwd, env, target } = request;
+      await executeActionOrThrow("run.agentStart", { name, command, cwd, env, target });
       await send(id, true);
     } catch (error) {
       await send(id, false, error instanceof Error ? error.message : String(error)).catch(() => {});

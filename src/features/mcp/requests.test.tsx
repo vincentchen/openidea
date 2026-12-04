@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 
 const mocks = vi.hoisted(() => ({
   respond: vi.fn(async () => ({ status: "ok", data: null })),
@@ -63,6 +64,50 @@ describe("MCP confirmations", () => {
     expect(mocks.respond).toHaveBeenCalledWith(4, false, null);
     expect(mocks.respond).toHaveBeenCalledWith(5, false, null);
   });
+  it("shows a background project's request without taking the focus and names the project", async () => {
+    const editor = document.createElement("input");
+    document.body.append(editor);
+    editor.focus();
+    await handleMcpRequest(19, { ...confirm, project: "/work/inventory", background: true });
+    await handleMcpRequest(20, { ...confirm, subject: "Build" });
+    render(<McpConfirmHost />);
+    expect(screen.getByText("Background project inventory")).toBeTruthy();
+    expect(screen.getByText("/work/inventory")).toBeTruthy();
+    expect(screen.queryByText("Project: /work/inventory")).toBeNull();
+    expect(document.activeElement).toBe(editor);
+    fireEvent.keyDown(editor, { key: "Enter" });
+    fireEvent.keyDown(editor, { key: "Escape" });
+    expect(mocks.respond).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+    await waitFor(() => expect(mocks.respond).toHaveBeenCalledWith(19, true, null));
+    // The window's own request behind it takes the focus as before.
+    expect(screen.getByText("Project: /project")).toBeTruthy();
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Deny" }));
+    editor.remove();
+  });
+  it("shows the next background request without the focus the previous one was answered with", async () => {
+    const editor = document.createElement("input");
+    document.body.append(editor);
+    editor.focus();
+    await handleMcpRequest(23, { ...confirm, project: "/work/inventory", background: true });
+    await handleMcpRequest(24, { ...confirm, project: "/work/ledger", background: true });
+    render(<McpConfirmHost />);
+    await userEvent.click(screen.getByRole("button", { name: "Allow" }));
+    await waitFor(() => expect(mocks.respond).toHaveBeenCalledWith(23, true, null));
+    expect(screen.getByText("Background project ledger")).toBeTruthy();
+    // A held Enter must not answer the next project's request.
+    expect(screen.getByRole("dialog").contains(document.activeElement)).toBe(false);
+    expect(document.activeElement).toBe(editor);
+    editor.remove();
+  });
+  it("leaves a background project's requests to the host when the window stops asking", async () => {
+    await handleMcpRequest(21, { ...confirm, background: true });
+    await handleMcpRequest(22, confirm);
+    denyAll();
+    expect(useMcpConfirms.getState().queue).toEqual([]);
+    await waitFor(() => expect(mocks.respond).toHaveBeenCalledWith(22, false, null));
+    expect(mocks.respond).toHaveBeenCalledTimes(1);
+  });
   it("drops expired requests, including failed answers that arrive later", async () => {
     await handleMcpRequest(6, confirm);
     const request = useMcpConfirms.getState().queue[0]!;
@@ -85,13 +130,22 @@ describe("MCP confirmations", () => {
     expect(mocks.respond).toHaveBeenCalledWith(8, false, "Error: cannot open");
   });
   it("starts an agent command in the Run tool window and says whether it started", async () => {
-    const request = { type: "agentRun", name: "_agent_test", command: "npm test", cwd: "/project", env: {} } as const;
+    const target = { kind: "container", id: "a".repeat(64) } as const;
+    const request = {
+      type: "agentRun",
+      name: "_agent_test",
+      command: "npm test",
+      cwd: "/project",
+      env: {},
+      target,
+    } as const;
     await handleMcpRequest(9, request);
     expect(mocks.execute).toHaveBeenCalledWith("run.agentStart", {
       name: "_agent_test",
       command: "npm test",
       cwd: "/project",
       env: {},
+      target,
     });
     expect(mocks.respond).toHaveBeenCalledWith(9, true, null);
     mocks.execute.mockRejectedValueOnce(new Error("The command did not start"));

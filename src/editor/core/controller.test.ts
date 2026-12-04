@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { EditorSelection } from "@codemirror/state";
 import { EditorController, openFilePaths, useEditorStatus, useTabErrors, useTabs } from "./controller";
 import { createMemoryBackend } from "./backend";
@@ -498,6 +498,40 @@ describe("EditorController", () => {
     expect(pane().tabs.map((t) => t.input.path)).toEqual(["/p/a.ts", "/p/c.ts"]);
   });
 
+  it("reopens the last closed tab from the tab menu, disabled when there is none to reopen", async () => {
+    ctrl = new EditorController(createMemoryBackend({ "/p/a.ts": "", "/p/b.ts": "" }));
+    ctrl.start();
+    await ctrl.openFile("/p/a.ts", { focus: false });
+    await ctrl.openFile("/p/b.ts", { focus: false });
+    const dispose = registerActions([
+      { id: "editor.reopenClosedTab", title: "Reopen Closed Tab", run: () => ctrl!.reopenClosed() },
+    ]);
+    onTestFinished(dispose);
+    const pane = () => useTabs.getState().panes[useTabs.getState().activePane]!;
+    const items = () => resolveMenuItems(ctrl!.tabMenu(pane().id, pane().tabs[0]!));
+    const reopen = () => items().find((i) => i.label === "Reopen Closed Tab");
+    expect(reopen()?.disabled).toBe(true);
+    // IDEA's EditorTabPopupMenu: after Configure Editor Tabs…, in its own group.
+    const raw = ctrl.tabMenu(pane().id, pane().tabs[0]!);
+    const at = raw.findIndex((i) => "label" in i && i.label === "Configure Editor Tabs…");
+    expect(raw.slice(at + 1, at + 4).map((i) => ("action" in i ? i.action : i.kind))).toEqual([
+      "separator",
+      "editor.reopenClosedTab",
+      "separator",
+    ]);
+
+    await ctrl.closeTab(pane().id, pane().tabs[1]!.id);
+    expect(reopen()?.disabled).toBe(false);
+    reopen()!.run!();
+    await vi.waitFor(() => expect(pane().tabs.map((t) => t.input.path)).toEqual(["/p/a.ts", "/p/b.ts"]));
+    expect(reopen()?.disabled).toBe(true);
+
+    // The closed file was opened again by other means: nothing left to reopen.
+    await ctrl.closeTab(pane().id, pane().tabs[1]!.id);
+    await ctrl.openFile("/p/b.ts", { focus: false });
+    expect(reopen()?.disabled).toBe(true);
+  });
+
   it("offers the project view's File Color submenu through actions", async () => {
     useProject.setState({
       project: { name: "p", root: "/p", trusted: true, isGit: false, settings: {} } as never,
@@ -627,10 +661,14 @@ describe("EditorController", () => {
     expect(openFilePaths(useTabs.getState())).toEqual(["/p/a.ts"]);
   });
 
-  it("offers Find Usages immediately before Go To in the editor context menu", async () => {
-    ctrl = new EditorController(createMemoryBackend({ "/p/a.ts": "one\n" }));
+  // Go to Source Definition is vtsls': only in JavaScript and TypeScript files.
+  it.each([
+    ["/p/a.ts", ["navigate.sourceDefinition"]],
+    ["/p/a.py", []],
+  ])("offers Find Usages immediately before Go To in the editor context menu (%s)", async (path, typescript) => {
+    ctrl = new EditorController(createMemoryBackend({ [path]: "one\n" }));
     ctrl.start();
-    await ctrl.openFile("/p/a.ts", { focus: false });
+    await ctrl.openFile(path, { focus: false });
     const slot = ctrl.activeSlot!;
     const host = document.createElement("div");
     document.body.appendChild(host);
@@ -646,6 +684,7 @@ describe("EditorController", () => {
         "navigate.declaration",
         "navigate.implementation",
         "navigate.typeDeclaration",
+        ...typescript,
         "navigate.superMethod",
         "navigate.relatedSymbol",
         "navigate.gotoTest",

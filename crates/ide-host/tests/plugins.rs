@@ -1590,6 +1590,28 @@ fn misbehave_with_language(dir: &Path) -> PathBuf {
     pkg
 }
 
+/// A language activation fired before the plugin was there (a remote server gets the desktop's
+/// packages after the window opened its files; a plugin installed with such a file open)
+/// activates it once it loads; one that never fired doesn't.
+#[test]
+fn plugins_loaded_after_their_activation_event_fired_activate() {
+    use ide_extension::ActivationEvent;
+    let tmp = tempfile::tempdir().unwrap();
+    let host = Arc::new(
+        PluginHost::new(tmp.path().join("plugins"), Arc::new(|_: Option<&str>, _| {}), Limits::default()).unwrap(),
+    );
+    host.load_all();
+    host.startup_finished();
+    host.activation_event(&ActivationEvent::Language("other".into()), None);
+    host.install_from_dir(&misbehave_with_language(tmp.path()), &Consent::all()).unwrap();
+    assert_eq!(host.info_of("misbehave").unwrap().status, PluginStatus::Inactive);
+    host.uninstall("misbehave").unwrap();
+
+    host.activation_event(&ActivationEvent::Language("mis".into()), None);
+    host.install_from_dir(&misbehave_with_language(tmp.path()), &Consent::all()).unwrap();
+    assert!(eventually(|| host.info_of("misbehave").is_ok_and(|i| i.status == PluginStatus::Active)));
+}
+
 /// Edit-path calls stop waiting at the soft deadline (the result is
 /// dropped, the instance kept) and are interrupted at the hard one.
 #[test]
@@ -3025,6 +3047,38 @@ fn official_ai_completion_cancels_superseded_requests() {
     times.sort();
     eprintln!("inline completion round trip p95 (local server): {:?}", times[9]);
     assert!(times[9] < Duration::from_millis(500), "{times:?}");
+}
+
+/// Installed with the optional network permission refused (it is not ticked by
+/// default), a suggestion request says so in the window instead of failing silently.
+#[test]
+fn official_ai_completion_explains_a_refused_network_permission() {
+    let f = fixture(Limits::default());
+    f.host.install_from_dir(&official("ai-completion"), &Consent::default()).unwrap();
+    let (port, seen) = http_server(r#"{"choices":[{"text":"a + b\n"}]}"#, |_| Duration::ZERO);
+    f.run("openidea.ai-completion", "set-endpoint", Some(&format!("http://localhost:{port}"))).unwrap();
+    f.take_events();
+    let doc = ide_plugin::ProviderDocument {
+        path: f.project.join("src/a.rs"),
+        language: "rust".into(),
+        version: 1,
+        text: "let x = ".into(),
+    };
+    for _ in 0..2 {
+        assert!(f.host.provide_inline_completion(&doc, ide_core::Pos::new(0, 8), &Default::default()).is_none());
+    }
+    assert!(seen.lock().is_empty(), "denied before connecting");
+    let notices: Vec<String> = f
+        .take_events()
+        .into_iter()
+        .filter_map(|(_, e)| match e {
+            PluginEvent::Notification { level: NotificationLevel::Warning, body, .. } => Some(body),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notices.len(), 1, "once: {notices:?}");
+    assert!(notices[0].contains("Settings › Plugins › AI Completion"), "{notices:?}");
+    assert_eq!(f.status("openidea.ai-completion"), PluginStatus::Active, "not a crash");
 }
 
 /// Checkstyle: a save runs the approved `checkstyle` and publishes
@@ -6735,6 +6789,36 @@ fn http_setting_of<'a>(info: &'a PluginInfo, setting: &str) -> Option<&'a Plugin
     info.net_settings.iter().find(|s| s.setting == setting && s.http)
 }
 
+/// Listing a plugin with `net:setting:` grants while a grant change refreshes the
+/// pins must not deadlock: the listing reads the ledger after the plugin's state,
+/// the refresh holds the ledger and then reads each plugin's state.
+#[test]
+fn listing_plugins_while_grants_change_does_not_deadlock() {
+    let f = std::sync::Arc::new(fixture(Limits::default()));
+    f.install(&sample("net-setting"));
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let lister = {
+        let f = f.clone();
+        std::thread::spawn(move || {
+            for _ in 0..2000 {
+                f.host.list(None);
+            }
+            done_tx.send(()).unwrap();
+        })
+    };
+    let changer = {
+        let f = f.clone();
+        std::thread::spawn(move || {
+            for i in 0..2000 {
+                f.host.set_capability("netsetting", "net:setting:server", i % 2 == 0).unwrap();
+            }
+        })
+    };
+    done_rx.recv_timeout(Duration::from_secs(60)).expect("plugin listing deadlocked");
+    changer.join().unwrap();
+    lister.join().unwrap();
+}
+
 /// `net:setting:` grants: the host is approved in Settings, materializes while
 /// the setting holds it, replaces and clears with it, and never asks at
 /// request time — a pending host stays denied without a dialog (#3809).
@@ -8115,4 +8199,98 @@ fn contributes_skills_needs_api_1_15_and_warns_without_failing_plugin_on_bad_ent
     let dirs = f.host.skill_dirs(Some(&f.project), true);
     assert_eq!(dirs.len(), 1);
     assert!(dirs[0].ends_with("skills/good-skill"), "{dirs:?}");
+}
+
+#[test]
+fn restricting_a_project_without_its_plugins_announces_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let events: Events = Arc::default();
+    let sink = {
+        let events = events.clone();
+        move |client: Option<&str>, e: PluginEvent| events.lock().push((client.map(str::to_owned), e))
+    };
+    let host = PluginHost::new(tmp.path().join("plugins"), Arc::new(sink), Limits::default()).unwrap();
+    host.load_all();
+    events.lock().clear();
+    // A restricted window lists the plugins, which restricts its project again each time.
+    host.restrict_project(tmp.path());
+    host.restrict_project(tmp.path());
+    assert!(!events.lock().iter().any(|(_, e)| matches!(e, PluginEvent::CommandsChanged)));
+}
+
+#[test]
+fn run_config_types_serve_web_pages_assets_and_view_messages() {
+    let f = fixture(Limits::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let pkg = tmp.path().join("custom-run");
+    copy_dir(&sample("jobs"), &pkg);
+    std::fs::create_dir_all(pkg.join("web/assets")).unwrap();
+    std::fs::create_dir_all(pkg.join("icons")).unwrap();
+    std::fs::write(pkg.join("web/form.html"), "<html><body>Form</body></html>").unwrap();
+    std::fs::write(pkg.join("web/assets/app.js"), "console.log('run-config');").unwrap();
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16"/></svg>"#;
+    std::fs::write(pkg.join("icons/run.svg"), svg).unwrap();
+    std::fs::write(pkg.join("icons/run_dark.svg"), svg).unwrap();
+    std::fs::write(
+        pkg.join("plugin.toml"),
+        r#"id = "jobs"
+name = "Custom Run"
+version = "0.1.0"
+engines.openidea = "^1.20"
+wasm = "dist/plugin.wasm"
+activation = ["on-view:jobs", "on-command:*"]
+
+[capabilities]
+required = ["process:jobs"]
+
+[[contributes.runConfigTypes]]
+id = "jobs"
+label = "Custom Job"
+group = "Servers"
+icon = "icons/run.svg"
+iconDark = "icons/run_dark.svg"
+web = "web/form.html"
+layout = "full"
+prepareCommand = "prepare"
+
+[[contributes.commands]]
+id = "prepare"
+title = "Prepare"
+"#,
+    )
+    .unwrap();
+
+    let info = f.install(&pkg);
+    assert_eq!(info.status, PluginStatus::Inactive, "{:?}", info.error);
+
+    let items = f.host.ui_items("runConfigTypes");
+    assert_eq!(items.len(), 1);
+    assert_eq!((items[0].plugin_id.as_str(), items[0].key.as_str()), ("jobs", "jobs"));
+    assert_eq!(items[0].decl["label"], "Custom Job");
+    assert_eq!(items[0].decl["layout"], "full");
+
+    let light = f.host.assets("jobs", "runConfigIcon/jobs").unwrap();
+    assert_eq!(light.len(), 1);
+    assert!(light[0].1.contains("<rect"));
+    let dark = f.host.assets("jobs", "runConfigIconDark/jobs").unwrap();
+    assert_eq!(dark.len(), 1);
+
+    let page = f.host.web_page("jobs", "jobs").unwrap();
+    let (rev, entry) = page.path.strip_prefix("jobs/").unwrap().split_once('/').unwrap();
+    assert_eq!(entry, "web/form.html");
+    let html = f.host.web_file("jobs", &format!("{rev}/web/form.html")).unwrap();
+    assert_eq!(html.mime, "text/html; charset=utf-8");
+    let js = f.host.web_file("jobs", &format!("{rev}/web/assets/app.js")).unwrap();
+    assert_eq!(js.mime, "text/javascript; charset=utf-8");
+
+    f.take_events();
+    f.host.view_event("jobs", "jobs", ide_plugin::ViewEvent::Message { text: "sync-form".into() }, f.inv()).unwrap();
+    let reply = f.take_events().into_iter().find_map(|(_, e)| match e {
+        PluginEvent::ViewMessage { plugin_id, view, message } if plugin_id == "jobs" && view == "jobs" => Some(message),
+        _ => None,
+    });
+    assert_eq!(reply.as_deref(), Some("sync-form"));
+
+    f.host.set_enabled("jobs", false).unwrap();
+    assert!(f.host.web_page("jobs", "jobs").is_err());
 }

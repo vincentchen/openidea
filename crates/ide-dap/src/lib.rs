@@ -22,6 +22,7 @@ mod jvm_memory;
 pub mod kotlin;
 pub mod kotlin_lsp;
 mod memory;
+pub mod native;
 mod session;
 mod stream_trace;
 mod swiftpm;
@@ -507,6 +508,11 @@ fn child_name(configuration: &Value, parent: &str) -> String {
     }
 }
 
+/// LLDB-based adapters, which debug native programs (and Swift on Apple platforms).
+fn is_native(adapter: &str) -> bool {
+    matches!(adapter, "lldb-dap" | "codelldb")
+}
+
 /// `extra_json` key naming the run whose JVM an attach debugs; IDE-side, never sent to the
 /// adapter.
 pub const RUN_LINK: &str = "__openideaRun";
@@ -614,6 +620,16 @@ pub(crate) fn take_debug_server(arguments: &mut Value) -> IdeResult<Option<Debug
     Ok(Some(DebugServer { host, port }))
 }
 
+/// A source served only through the `source` request whose `path` is no file, such as
+/// lldb-dap's ``/usr/lib/swift/libswiftCore.dylib`swift_willThrow`` for a frame without
+/// debug info. Opening it would show an error tab; without a path the stop selects the
+/// first frame with source instead. Non-file paths (`jdt://`, `<node_internals>`) stay.
+/// Rooted rather than absolute: on Windows a `/usr/…` path has a root but no drive.
+fn is_pseudo_path(source: Option<&Value>, path: &str) -> bool {
+    let reference = source.and_then(|s| s.get("sourceReference")).and_then(Value::as_i64).unwrap_or(0);
+    reference > 0 && Path::new(path).has_root() && !Path::new(path).exists()
+}
+
 /// DAP stack frame → [`StackFrame`] (1-based → 0-based).
 pub(crate) fn frame_from(f: &Value) -> StackFrame {
     let source = f.get("source");
@@ -626,7 +642,11 @@ pub(crate) fn frame_from(f: &Value) -> StackFrame {
     StackFrame {
         id: f.get("id").and_then(Value::as_i64).unwrap_or_default(),
         name: f.get("name").and_then(Value::as_str).unwrap_or_default().to_owned(),
-        path: source.and_then(|s| s.get("path")).and_then(Value::as_str).map(Into::into),
+        path: source
+            .and_then(|s| s.get("path"))
+            .and_then(Value::as_str)
+            .filter(|p| !is_pseudo_path(source, p))
+            .map(Into::into),
         line: (f.get("line").and_then(Value::as_u64).unwrap_or(0) as u32).saturating_sub(1),
         column: (f.get("column").and_then(Value::as_u64).unwrap_or(0) as u32).saturating_sub(1),
         presentation_hint: hint,
@@ -1034,6 +1054,15 @@ impl DebugManager {
         }
         if let Some(command) = custom_command(&spec.command) {
             spec.command = command;
+        }
+        // The debugger of the run configuration's toolchain (a MinGW gdb), over every other choice.
+        if let Some(command) = arguments
+            .as_object_mut()
+            .and_then(|o| o.remove(native::ADAPTER_COMMAND))
+            .and_then(|v| v.as_str().map(str::to_owned))
+        {
+            spec.command = command;
+            spec.pinned = None;
         }
         // debugpy: run the adapter with the debuggee's interpreter (venvs carry their own debugpy),
         // or with the launcher's when the debuggee runs through a manager (`uv run python`).
@@ -1623,11 +1652,16 @@ impl DebugManager {
                 let _ = s.conn.request_timeout("terminate", json!({ "restart": false }), SHUTDOWN_TIMEOUT).await;
             }
             if !graceful && (!own_terminate || killed) {
+                // A native attach to a program a run started for the debugger (an Xcode app launched
+                // with `simctl launch --wait-for-debugger`) ends it too: detached, the app can be
+                // left stopped with the SIGTERM the run's Stop sent while it was traced, and the
+                // simulator then holds its launch (and the next one) forever.
+                let ends_debuggee = s.request == "launch" || (terminate && s.run.is_some() && is_native(&s.adapter));
                 let _ = s
                     .conn
                     .request_timeout(
                         "disconnect",
-                        json!({ "restart": false, "terminateDebuggee": s.request == "launch" }),
+                        json!({ "restart": false, "terminateDebuggee": ends_debuggee }),
                         SHUTDOWN_TIMEOUT,
                     )
                     .await;
@@ -1771,7 +1805,8 @@ impl DebugManager {
         let mut states = self.states.lock();
         let Some(slot) = states.get_mut(path).and_then(|v| v.get_mut(index)) else { return false };
         let next = session::state_from(bp, slot.line);
-        let next = BreakpointState { message: next.message.or_else(|| slot.message.clone()), ..next };
+        let kept = slot.message.clone().filter(|m| !(next.verified && m == session::UNBOUND_NATIVE));
+        let next = BreakpointState { message: next.message.or(kept), ..next };
         let changed = *slot != next;
         *slot = next;
         changed

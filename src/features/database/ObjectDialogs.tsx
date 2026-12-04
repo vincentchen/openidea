@@ -830,6 +830,10 @@ function ModifyTableForm({
       onClose={closeDialog}
       title={title}
       width={760}
+      minWidth={560}
+      minHeight={360}
+      initialSize={{ w: 760, h: 700 }}
+      resizable="both"
       buttons={[
         { label: "Cancel", role: "cancel" },
         {
@@ -1495,7 +1499,15 @@ function QuickDoc({ node, anchor }: { node: DbNode; anchor: { x: number; y: numb
   );
 }
 
-function SourceFolderDialog({ folder, sources = [] }: { folder: DbSourceFolder | null; sources?: string[] }) {
+const NO_SOURCES: readonly string[] = [];
+
+function SourceFolderDialog({
+  folder,
+  sources = NO_SOURCES,
+}: {
+  folder: DbSourceFolder | null;
+  sources?: readonly string[];
+}) {
   const [name, setName] = useState(folder?.name ?? "");
   const [busy, setBusy] = useState(false);
   const submit = async () => {

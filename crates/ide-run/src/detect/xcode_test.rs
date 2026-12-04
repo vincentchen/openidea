@@ -1,4 +1,5 @@
-//! Xcode test configurations: `xcodebuild test` for each scheme whose `TestAction` has tests.
+//! Xcode test configurations: `xcodebuild test` for each scheme whose `TestAction` has tests,
+//! through the workspace beside the project when there is one (CocoaPods, Tuist).
 //! The simulator destination and the result bundle are added at launch (`xcode::prepare_test`).
 
 use super::{ConfigExt, config};
@@ -6,11 +7,15 @@ use crate::RunConfig;
 use std::path::Path;
 
 pub(super) fn detect(root: &Path, out: &mut Vec<RunConfig>) {
+    // Every scheme is built through the workspace beside the projects, assuming it links their
+    // targets, as the one `pod install` or Tuist writes does.
+    let workspace = crate::xcode::root_workspace(root);
     for scheme in crate::xcode::schemes(root) {
         if !scheme.has_tests {
             continue;
         }
-        let Some(container) = scheme.container.file_name().and_then(|n| n.to_str()) else { continue };
+        let path = workspace.as_ref().unwrap_or(&scheme.container);
+        let Some(container) = path.file_name().and_then(|n| n.to_str()) else { continue };
         let flag = if container.ends_with(".xcworkspace") { "-workspace" } else { "-project" };
         out.push(
             config(
@@ -36,7 +41,8 @@ mod tests {
         assert_eq!(
             found,
             [
-                ("xcode:test:App.xcodeproj:App", "test -project App.xcodeproj -scheme App".to_owned(), true),
+                // Built through the workspace beside the project, as its run configuration is.
+                ("xcode:test:App.xcworkspace:App", "test -workspace App.xcworkspace -scheme App".to_owned(), true),
                 (
                     "xcode:test:App.xcworkspace:Everything",
                     "test -workspace App.xcworkspace -scheme Everything".to_owned(),

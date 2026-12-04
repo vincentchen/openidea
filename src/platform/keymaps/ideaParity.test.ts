@@ -8,6 +8,7 @@ describe("IDEA keymap parity", () => {
     ["code.splitLine", ["Meta+Enter"], ["Ctrl+Enter"]],
     ["code.smartTypeCompletion", ["Ctrl+Shift+Space"], ["Ctrl+Shift+Space"]],
     ["editor.scrollToCenter", ["Ctrl+L"], ["Ctrl+M"]],
+    ["tree.scrollToCenter", [], []],
     ["editor.codeBlockStart", ["Meta+Alt+["], ["Ctrl+["]],
     ["editor.codeBlockEnd", ["Meta+Alt+]"], ["Ctrl+]"]],
     ["view.zoomIn", ["Ctrl+Alt+="], ["Alt+Shift+="]],
@@ -33,6 +34,9 @@ describe("IDEA keymap parity", () => {
     ["project.open", ["F4", "Meta+Down"], ["F4"]],
     ["project.quickPreview", ["Space"], ["Space"]],
     ["diff.compareFileWithEditor", [], []],
+    ["file.lineSeparators.crLf", [], []],
+    ["file.lineSeparators.lf", [], []],
+    ["file.lineSeparators.cr", [], []],
     // Diff.OpenInEditor copies EditSource's shortcuts.
     ["diff.jumpToSource", ["F4", "Meta+Down"], ["F4"]],
     ["project.delete", ["Delete", "Backspace", "Meta+Backspace"], ["Delete"]],
@@ -70,6 +74,7 @@ describe("IDEA keymap parity", () => {
     ["editor.scrollDown", [], ["Ctrl+Down"]],
     ["editor.scrollLeft", [], []],
     ["editor.scrollRight", [], []],
+    ["editor.maximizeInSplit", [], []],
     ["editor.scrollUpAndMove", [], []],
     ["editor.scrollDownAndMove", [], []],
     ["editor.moveUpAndScroll", [], []],
@@ -102,11 +107,13 @@ describe("IDEA keymap parity", () => {
     ["editor.toggleStickySelection", [], []],
     // EditorSelectLine has no shortcut.
     ["editor.selectLine", [], []],
-    // EditorToggleShow* actions have no shortcut.
+    // ToggleRenderedDocPresentationForAll and EditorToggleShow* actions have no shortcut.
+    ["editor.toggleRenderedDocsForAll", [], []],
     ["editor.toggleLocalLineNumbers", [], []],
     ["editor.toggleLocalWhitespaces", [], []],
     ["editor.toggleLocalGutterIcons", [], []],
     ["editor.toggleLocalIndentGuides", [], []],
+    ["editor.toggleBreadcrumbs", [], []],
     // CopyAsPlainText / CopyAsRichText have no shortcut.
     ["code.copyAsPlainText", [], []],
     ["code.copyAsRichText", [], []],
@@ -122,11 +129,26 @@ describe("IDEA keymap parity", () => {
     // Vcs.Log.GoToRef: Find in the Git Log table.
     ["vcs.log.goToRef", ["Meta+F"], ["Ctrl+F"]],
     ["vcs.log.maximizeCommitMessage", [], []],
+    ["vcs.log.changes.createPatch", [], []],
+    ["vcs.log.changes.copyPatch", [], []],
     ["vcs.log.refresh", ["Meta+R"], ["Ctrl+F5"]],
     ["vcs.log.focusTextFilter", ["Ctrl+L"], ["Ctrl+L"]],
     // Back / Forward also carry the mouse side buttons (`<mouse-shortcut keystroke="button4"/>`).
     ["editor.codeBlockStartWithSelection", ["Meta+Alt+Shift+["], ["Ctrl+Shift+["]],
     ["editor.codeBlockEndWithSelection", ["Meta+Alt+Shift+]"], ["Ctrl+Shift+]"]],
+    // Plain caret moves and their With Selection variants stay unbound so CodeMirror handles arrows and Home/End by default.
+    ["editor.up", [], []],
+    ["editor.down", [], []],
+    ["editor.left", [], []],
+    ["editor.right", [], []],
+    ["editor.lineStart", [], []],
+    ["editor.lineEnd", [], []],
+    ["editor.upWithSelection", [], []],
+    ["editor.downWithSelection", [], []],
+    ["editor.leftWithSelection", [], []],
+    ["editor.rightWithSelection", [], []],
+    ["editor.lineStartWithSelection", [], []],
+    ["editor.lineEndWithSelection", [], []],
     // EditorForwardParagraph / EditorBackwardParagraph (and with Selection) have no shortcut.
     ["editor.paragraphForward", [], []],
     ["editor.paragraphBackward", [], []],
@@ -161,6 +183,7 @@ describe("IDEA keymap parity", () => {
     ["navigate.back", ["Meta+[", "Meta+Alt+Left", "Button4", "SwipeRight"], ["Ctrl+Alt+Left", "Button4"]],
     ["navigate.forward", ["Meta+]", "Meta+Alt+Right", "Button5", "SwipeLeft"], ["Ctrl+Alt+Right", "Button5"]],
     ["file.saveAs", ["Meta+Shift+S"], ["Ctrl+Shift+S"]],
+    ["settings.copyPath", [], []],
     ["file.projectStructure", ["Meta+;"], ["Ctrl+Alt+Shift+S"]],
     ["build.compileFile", ["Meta+Shift+F9"], ["Ctrl+Shift+F9"]],
     ["build.buildModule", [], []],
