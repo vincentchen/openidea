@@ -256,6 +256,11 @@ pub enum RemoteOp {
     UpdateProjectBranch {
         rebase: bool,
     },
+    /// Subversion › Update File / Update Directory: `svn update` of these paths of the
+    /// working copy only.
+    UpdateFiles {
+        paths: Vec<PathBuf>,
+    },
     UpdateSubmodule {
         parent: PathBuf,
     },
@@ -345,6 +350,56 @@ pub enum RemoteOp {
 pub enum RemoteOpReport {
     Push(PushReport),
     Fetch(FetchReport),
+    Update(UpdateReport),
+}
+
+/// What an update of a non-Git working copy (`svn update`) changed.
+#[derive(Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateReport {
+    /// Files and folders added, deleted, changed or merged.
+    pub updated_files: u32,
+    /// Each file or folder the update touched (Update Info's tree).
+    #[serde(default)]
+    pub items: Vec<UpdatedItemReport>,
+    /// The working copy's revision before and after the update.
+    #[serde(default)]
+    pub from_revision: Option<String>,
+    #[serde(default)]
+    pub to_revision: Option<String>,
+    /// Externals the update fetched, each with its own revision.
+    #[serde(default)]
+    pub externals: Vec<ExternalUpdateReport>,
+}
+
+/// The files of an external an update fetched: another repository, at its own revision.
+#[derive(Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalUpdateReport {
+    pub root: PathBuf,
+    pub items: Vec<UpdatedItemReport>,
+    pub to_revision: Option<String>,
+}
+
+/// One file or folder of an [`UpdateReport`]: `action` is svn's four status columns as it
+/// prints them (`U   `, ` U  `, `C   `, `   C`), or `restored` / `skipped`.
+#[derive(Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdatedItemReport {
+    pub path: PathBuf,
+    pub action: String,
+    /// Its path in the repository (`/trunk/src/a.txt`), when known.
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    /// Its own revision before the update, when not the working copy's (`from_revision`).
+    #[serde(default)]
+    pub from_revision: Option<String>,
+}
+
+impl From<ide_vcs::UpdatedItem> for UpdatedItemReport {
+    fn from(i: ide_vcs::UpdatedItem) -> Self {
+        Self { path: i.path, action: i.action, repo_path: i.repo_path, from_revision: i.from_revision }
+    }
 }
 
 #[derive(Serialize, Deserialize, Type)]
@@ -711,13 +766,22 @@ pub async fn vcs_check_incoming(
     result
 }
 
+/// Whether an editor file reached through a symlink has a tracked file at its target's HEAD.
+#[command(trust = always)]
+pub async fn vcs_linked_file_has_history(host: &Host, window: &str, path: PathBuf) -> IdeResult<bool> {
+    let project = host.project(window)?;
+    blocking(move || project.linked_file_has_history(&path)).await
+}
+
 /// Gutter change markers for a file, computed against its current (unsaved) text.
 #[command(trust = always)]
 pub async fn vcs_line_hunks(host: &Host, window: &str, path: PathBuf) -> IdeResult<Vec<LineHunk>> {
     let project = host.project(window)?;
     blocking(move || {
-        let text = project.text_of(&path)?;
-        project.with_backend_of(&path, |r| r.line_hunks(&path, &text, false, project.vcs_encoding(&path, None)?))
+        project.with_editor_backend_of(&path, |repo, repo_path| {
+            let text = project.text_of(&path)?;
+            repo.line_hunks(repo_path, &text, false, project.vcs_encoding(&path, None)?)
+        })
     })
     .await
 }
@@ -731,6 +795,11 @@ pub async fn vcs_staging_line_hunks(
 ) -> IdeResult<Option<ide_vcs::StagingLineHunks>> {
     let project = host.project(window)?;
     blocking(move || {
+        // A linked editor file uses the target's HEAD for markers, not the
+        // index of a repository that might track the link itself.
+        if project.linked_file_target(&path).is_some() {
+            return Ok(None);
+        }
         let text = project.text_of(&path)?;
         project.with_repo_of(&path, |repo| {
             repo.staging_line_hunks(
@@ -867,14 +936,20 @@ pub async fn vcs_blame(
     // An explicit text wins (merge view annotates its side panes, not the worktree).
     blocking(move || {
         let text = text.or_else(|| project.documents.text_of(&path));
-        project.with_backend_of(&path, |backend| {
+        project.with_editor_backend_of(&path, |backend, repo_path| {
             let encoding = project.vcs_encoding(&path, revision.as_deref())?;
             let text = text.as_deref();
             let revision = revision.as_deref();
             if let Some(repo) = backend.as_git() {
-                repo.blame_with_options(&path, text, revision, encoding, project.settings.effective().vcs.git.annotate)
+                repo.blame_with_options(
+                    repo_path,
+                    text,
+                    revision,
+                    encoding,
+                    project.settings.effective().vcs.git.annotate,
+                )
             } else {
-                backend.blame(&path, text, revision, encoding)
+                backend.blame(repo_path, text, revision, encoding)
             }
         })
     })
@@ -1976,12 +2051,34 @@ pub async fn vcs_remote(
             _ => None,
         };
         // Update Project on a non-Git working copy is its own update (`svn update`, `p4 sync`).
-        if matches!(op, RemoteOp::Pull { .. } | RemoteOp::UpdateProjectBranch { .. })
+        let paths = match &op {
+            RemoteOp::UpdateFiles { paths } => Some(paths.as_slice()),
+            RemoteOp::Pull { .. } | RemoteOp::UpdateProjectBranch { .. } => Some(&[][..]),
+            _ => None,
+        };
+        if let Some(paths) = paths
             && project.backend_at(repo.as_deref()).is_some()
         {
             let result = with_shelf_batch(&project, shelf_batch, || {
-                project
-                    .with_backend_recorded(repo.as_deref(), Some("Update"), |b| b.update(&cancel, &out).map(|()| None))
+                project.with_backend_recorded(repo.as_deref(), Some("Update"), |b| {
+                    b.update(paths, &cancel, &out).map(|summary| {
+                        Some(RemoteOpReport::Update(UpdateReport {
+                            updated_files: u32::try_from(summary.changed).unwrap_or(u32::MAX),
+                            items: summary.items.into_iter().map(Into::into).collect(),
+                            from_revision: summary.from_revision,
+                            to_revision: summary.to_revision,
+                            externals: summary
+                                .externals
+                                .into_iter()
+                                .map(|e| ExternalUpdateReport {
+                                    root: e.root,
+                                    items: e.items.into_iter().map(Into::into).collect(),
+                                    to_revision: e.to_revision,
+                                })
+                                .collect(),
+                        }))
+                    })
+                })
             });
             // An update brings or takes away externals (working copies of their own): the roots
             // are known when it returns, not only once a later scan runs.
@@ -2025,6 +2122,9 @@ pub async fn vcs_remote(
                 RemoteOp::InitSubmodules => r.init_submodules(&cancel, &out).map(|()| None),
                 RemoteOp::SyncSubmodules => r.sync_submodules(&cancel, &out).map(|()| None),
                 RemoteOp::ResetToUpstream => r.reset_to_upstream_with_tags(tags_mode, &cancel, &out).map(|()| None),
+                RemoteOp::UpdateFiles { .. } => Err(ide_core::IdeError::invalid(
+                    "Update File is for working copies of other version control systems",
+                )),
                 RemoteOp::Push { force_with_lease, set_upstream, tags, force, no_verify } => r
                     .push_with(PushOptions { force_with_lease, force, set_upstream, tags, no_verify }, &cancel, &out)
                     .map(|report| Some(RemoteOpReport::Push(report))),
@@ -2836,8 +2936,10 @@ pub async fn vcs_add_worktree(
         });
         // A worktree below the project is a new repository: rescan so its files
         // join the status and gutter queries (the watcher picks the gitfile up
-        // too, but only as a debounced event later).
+        // too, but only as a debounced event later), and refresh detected roots
+        // so the nested worktree is excluded from indexing and search at once.
         project.refresh_repositories();
+        project.refresh_detected_roots();
         result
     })
     .await;
@@ -2870,6 +2972,7 @@ pub async fn vcs_remove_worktree(
         )?;
         let result = project.with_repo_at(repo.as_deref(), |r| r.remove_worktree(&path, force));
         project.refresh_repositories();
+        project.refresh_detected_roots();
         result
     })
     .await
@@ -2890,6 +2993,7 @@ pub async fn vcs_move_worktree(
         check_worktree_away_from_project(&project.root, &path, "Cannot move a worktree containing the open project.")?;
         let result = project.with_repo_at(repo.as_deref(), |r| r.move_worktree(&path, &to));
         project.refresh_repositories();
+        project.refresh_detected_roots();
         result
     })
     .await
@@ -3743,6 +3847,7 @@ ide_command::domain!(
     vcs_has_hook,
     vcs_ignore_blame_revision,
     vcs_init,
+    vcs_linked_file_has_history,
     vcs_line_hunks,
     vcs_staging_line_hunks,
     vcs_log,
