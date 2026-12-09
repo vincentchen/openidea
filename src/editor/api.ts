@@ -708,6 +708,9 @@ export async function contributedIntentionsAsync(
 
 // --- navigation history ------------------------------------------------------
 
+/** A Vim motion records its origin in the jump list without adding an IDE Back stop. */
+export const vimJumpOrigin = Annotation.define<{ line: number; col: number }>();
+
 /** One entry of the Back/Forward (⌘[ / ⌘]) history. 0-based line, UTF-16 col. */
 export interface NavigationLocation {
   path: string;
@@ -965,10 +968,10 @@ export function markLibraryFile(path: string): void {
 export async function openCodeLocation(
   path: string,
   selection?: { line: number; col: number; endLine?: number; endCol?: number },
-  options: { focus?: boolean } = {},
+  options: { focus?: boolean; scroll?: "center" | "visible" } = {},
 ): Promise<void> {
   if (!isVirtualUri(path) && outsideProject(path)) navigatedLibraryFiles.add(path);
-  await maybeEditorService()?.openFile(path, { selection, focus: options.focus ?? true });
+  await maybeEditorService()?.openFile(path, { selection, scroll: options.scroll, focus: options.focus ?? true });
 }
 
 /**

@@ -1,5 +1,4 @@
-@import "@fontsource-variable/inter";
-@import "@fontsource-variable/jetbrains-mono";
+@import "./fonts.css";
 @import "./tokens.css";
 
 /* Monochrome icons default to the theme icon grey; callers override for selected / disabled.
@@ -303,9 +302,13 @@ a:hover {
   background: transparent;
 }
 
-/* Settings › Appearance › Antialiasing (IDE / Editor). */
+/* Settings › Appearance › Antialiasing (IDE / Editor). Windows defaults to ClearType subpixel. */
+:root[data-os="windows"] body,
 :root[data-aa-ide="subpixel"] body {
   -webkit-font-smoothing: subpixel-antialiased;
+}
+:root[data-aa-ide="greyscale"] body {
+  -webkit-font-smoothing: antialiased;
 }
 :root[data-aa-ide="none"] body {
   -webkit-font-smoothing: none;

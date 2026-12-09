@@ -286,7 +286,7 @@ let dragEnded = false;
 
 /**
  * Stripe groups (IDEA New UI): each stripe's upper group holds its side,
- * primary windows then split ones (a separator marks the boundary while dragging); the lower group of the
+ * primary windows then split ones (a separator marks the boundary between them and while dragging); the lower group of the
  * left stripe holds Bottom Left, that of the right stripe Bottom Right.
  */
 function lowerSlot(side: StripeSide): ToolWindowSlot {
@@ -548,8 +548,9 @@ export function ToolWindowStripe({
   const moreWindows = windows.filter((w) => !onStripe.includes(w));
   const focused = useToolWindowLayout((s) => s.focused);
   const drop = useStripeDrag((s) => s.drop);
-  // The separator between primary and split windows only shows while a button is dragged, as a drop target.
+  // Show the separator between primary and split windows whenever both have buttons, and while dragging as a drop target.
   const dragging = useStripeDrag((s) => !!s.id);
+  const showSeparator = dragging || (primary.length > 0 && split.length > 0);
 
   const indicator = (slot: ToolWindowSlot, before: string | null) =>
     drop && drop.slot === slot && drop.before === before ? (
@@ -582,7 +583,7 @@ export function ToolWindowStripe({
       onKeyDown={onStripeKeyDown}
     >
       {renderGroup(side, primary)}
-      {dragging && <div className={styles.stripeSeparator} data-stripe-separator="" role="separator" />}
+      {showSeparator && <div className={styles.stripeSeparator} data-stripe-separator="" role="separator" />}
       {(split.length > 0 || dragging) && renderGroup(`${side}-split`, split)}
       {side === moreSide && <StripeMore side={side} windows={moreWindows} />}
       <div className={styles.stripeSpacer} data-stripe-spacer="" />
@@ -764,10 +765,15 @@ function HeaderRow({
           toggleMaximizeToolWindow(tw.id);
       }}
       onMouseDown={(e) => {
-        // A middle click on the header hides the window (like the Hide button).
-        // Not a press on the header's tabs or buttons, which close and act
-        // themselves: their event would otherwise hide the whole window too.
-        if (e.button !== 1 || (e.target as Element).closest('button, a, [role="tablist"], [role="separator"]')) return;
+        // A middle click, or a left click held with Shift, hides the window
+        // (like the Hide button, and like IDEA's Shift+click on the title bar;
+        // issue #8557). Not a press on the header's tabs or buttons, which
+        // close and act themselves: their event would otherwise hide the whole
+        // window too.
+        const middle = e.button === 1;
+        const shiftLeft = e.button === 0 && e.shiftKey;
+        if ((!middle && !shiftLeft) || (e.target as Element).closest('button, a, [role="tablist"], [role="separator"]'))
+          return;
         e.preventDefault();
         hideToolWindow(tw.id);
       }}

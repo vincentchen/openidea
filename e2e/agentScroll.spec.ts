@@ -43,7 +43,7 @@ const entries: AgentEntry[] = Array.from({ length: 80 }, (_, turn): AgentEntry[]
 ]).flat();
 
 /** Opens the 80-turn chat; each turn's consecutive tool calls and reasoning fold into one row. */
-async function openHistory(page: Page) {
+async function openHistory(page: Page, provider = task.provider) {
   await page.goto("/");
   await page.getByRole("tree", { name: "Project" }).waitFor();
   await page.evaluate(
@@ -61,7 +61,7 @@ async function openHistory(page: Page) {
       });
       store.openTaskInEditorLocation(task.id);
     },
-    { task, entries },
+    { task: { ...task, provider }, entries },
   );
   const stream = page.locator("[class*='_stream_']:visible");
   // Each turn shows its request, its folded process run and its reply.
@@ -69,6 +69,90 @@ async function openHistory(page: Page) {
   await page.evaluate(() => document.fonts.ready);
   return stream;
 }
+
+test("shows the submitted Claude prompt above the composer before the first reply", async ({ page }) => {
+  const stream = await openHistory(page, "claude");
+  await page.evaluate(async () => {
+    const ipcPath = "/src/platform/ipc.ts";
+    const { commands }: typeof Ipc = await import(ipcPath);
+    commands.agentPrompt = async () => ({ status: "ok", data: null });
+  });
+  await stream.evaluate((el) => {
+    el.scrollTop = 0;
+  });
+  const box = page.getByRole("textbox", { name: "Message", exact: true });
+  const prompt = "Follow up on the previous answer.";
+  await box.fill(prompt);
+  await box.press("Enter");
+  await expect(box.locator(".cm-placeholder")).toBeVisible();
+  const bubble = stream.locator("[class*='_user_']").filter({ hasText: prompt });
+  await expect(bubble).toBeInViewport({ ratio: 1 });
+  const bounds = (await bubble.boundingBox())!;
+  const composer = page.locator("[class*='_composerArea_']:visible");
+  expect(bounds.y + bounds.height).toBeLessThanOrEqual((await composer.boundingBox())!.y);
+
+  await page.evaluate(
+    async ({ id, prompt }) => {
+      const path = "/src/features/agents/store.ts";
+      const { useAgents }: typeof AgentStore = await import(path);
+      const state = useAgents.getState();
+      useAgents.setState({
+        entries: new Map(state.entries).set(id, [
+          ...state.entries.get(id)!,
+          { type: "user", text: prompt, attachments: [], steered: false, sentMs: Date.now() },
+        ]),
+      });
+    },
+    { id: task.id, prompt },
+  );
+  await expect(bubble).toHaveCount(1);
+  await expect(bubble).toBeInViewport({ ratio: 1 });
+});
+
+test("keeps the completed reply above the composer after a send and a layout clamp", async ({ page }) => {
+  const stream = await openHistory(page);
+  await page.evaluate(async () => {
+    const ipcPath = "/src/platform/ipc.ts";
+    const storePath = "/src/features/agents/store.ts";
+    const { commands }: typeof Ipc = await import(ipcPath);
+    const { useAgents }: typeof AgentStore = await import(storePath);
+    commands.agentPrompt = async (id, prompt) => {
+      useAgents.setState((s) => ({
+        entries: new Map(s.entries).set(id, [
+          ...s.entries.get(id)!,
+          { type: "user", text: prompt.text, attachments: [], steered: false },
+          { type: "agent", text: "The latest reply." },
+        ]),
+      }));
+      return { status: "ok", data: null };
+    };
+  });
+  const box = page.getByRole("textbox", { name: "Message", exact: true });
+  await box.fill("Follow up");
+  await box.press("Enter");
+  const reply = stream.getByText("The latest reply.", { exact: true });
+  await expect(reply).toBeInViewport({ ratio: 1 });
+  await stream.evaluate(async (el) => {
+    await new Promise(requestAnimationFrame);
+    await new Promise(requestAnimationFrame);
+    // Layout can clamp the offset and regain its original height before the scroll event arrives.
+    const previous = el.querySelector<HTMLElement>(":scope > :nth-last-child(3)")!;
+    previous.style.display = "none";
+    void el.scrollHeight;
+    previous.style.removeProperty("display");
+    await new Promise(requestAnimationFrame);
+    await new Promise(requestAnimationFrame);
+  });
+  const lastRow = stream.locator(":scope > :last-child");
+  await expect(lastRow).toBeInViewport({ ratio: 1 });
+  const row = (await lastRow.boundingBox())!;
+  const composer = (await page.locator("[class*='_composerArea_']:visible").boundingBox())!;
+  expect(row.y + row.height).toBeLessThanOrEqual(composer.y);
+  await expect(page.getByRole("button", { name: "Jump to Latest" })).toBeHidden();
+  await stream.hover();
+  await page.mouse.wheel(0, -240);
+  await expect(page.getByRole("button", { name: "Jump to Latest" })).toBeVisible();
+});
 
 // Selecting words in a long conversation must not move the reader away from the clicked text.
 test("keeps the conversation position on double-click", async ({ page }) => {

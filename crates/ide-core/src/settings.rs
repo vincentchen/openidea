@@ -633,6 +633,11 @@ pub struct McpServerSettings {
     pub background_idle_minutes: u32,
     /// Background projects loaded at once, 1 to 32; the least recently used one makes room.
     pub background_project_limit: u32,
+    /// Exposed IDE Tools turned off: the server neither lists nor runs them. Read from the IDE's
+    /// own settings only, never a project's.
+    #[serde(deserialize_with = "or_default")]
+    #[specta(type = Vec<String>)]
+    pub disabled_tools: Vec<String>,
 }
 
 /// The default of [`McpServerSettings::port`].
@@ -655,6 +660,7 @@ impl Default for McpServerSettings {
             background_project_paths: Vec::new(),
             background_idle_minutes: 30,
             background_project_limit: 8,
+            disabled_tools: Vec::new(),
         }
     }
 }
@@ -1354,6 +1360,11 @@ pub struct MainToolbarSettings {
     pub hidden: Vec<String>,
 }
 
+/// IDEA's antialiasing default: Subpixel (ClearType) on Windows, Greyscale elsewhere.
+fn default_antialiasing() -> String {
+    if cfg!(target_os = "windows") { "subpixel".into() } else { "greyscale".into() }
+}
+
 impl Default for AppearanceSettings {
     fn default() -> Self {
         Self {
@@ -1385,8 +1396,8 @@ impl Default for AppearanceSettings {
             main_menu_style: "hamburger".into(),
             main_menu_alt: true,
             settings_in_separate_window: true,
-            ide_antialiasing: "greyscale".into(),
-            editor_antialiasing: "greyscale".into(),
+            ide_antialiasing: default_antialiasing(),
+            editor_antialiasing: default_antialiasing(),
             show_tool_window_bars: true,
             show_tool_window_names: false,
             show_tool_window_badges: true,
@@ -1971,6 +1982,8 @@ pub struct RustSettings {
     pub stdlib: String,
     /// Run the external linter on save (rust-analyzer `checkOnSave`).
     pub check_on_save: bool,
+    /// Also save Rust files shortly after typing stops, so the linter runs on the code being edited.
+    pub check_on_the_fly: bool,
     /// `check` | `clippy` (rust-analyzer `check.command`).
     pub check_command: String,
     /// Extra arguments for rustfmt (rust-analyzer `rustfmt.extraArgs`), space-separated.
@@ -1983,6 +1996,7 @@ impl Default for RustSettings {
             toolchain: String::new(),
             stdlib: String::new(),
             check_on_save: true,
+            check_on_the_fly: false,
             check_command: "check".into(),
             rustfmt_args: String::new(),
         }
@@ -2736,6 +2750,17 @@ mod tests {
             let restored: Settings = serde_json::from_value(json).unwrap();
             assert_eq!(restored.appearance.toggle_tool_windows_on_shortcut, enabled);
         }
+    }
+
+    #[test]
+    fn antialiasing_defaults_match_os_and_round_trip() {
+        let expected = if cfg!(target_os = "windows") { "subpixel" } else { "greyscale" };
+        let defaults = AppearanceSettings::default();
+        assert_eq!(defaults.ide_antialiasing, expected);
+        assert_eq!(defaults.editor_antialiasing, expected);
+        let old: Settings = serde_json::from_str(r#"{"appearance":{}}"#).unwrap();
+        assert_eq!(old.appearance.ide_antialiasing, expected);
+        assert_eq!(old.appearance.editor_antialiasing, expected);
     }
 
     #[test]
