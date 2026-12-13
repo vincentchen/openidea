@@ -39,6 +39,7 @@ import {
   useDebugRunSessions,
 } from "@/workbench/contributions";
 import { startedServer, type StartedServer } from "@/platform/serverPort";
+import { expireAspireDashboard, watchAspireDashboard } from "@/workbench/aspireDashboard";
 import { breakpointsOf, consumeTemporary, flushBreakpoints, refreshStates, resetStatuses } from "./breakpoints/store";
 import { interpolateLog, logParts, suspends } from "./breakpoints/model";
 import { syncSpecial, useSpecialBreakpoints } from "./breakpoints/special";
@@ -78,6 +79,8 @@ export interface DebugSession {
   parent: DebugSessionId | null;
   /** Launch configuration (root sessions), used by Rerun. */
   launch: LaunchConfig | null;
+  /** Module to build for an attached JVM even when the attach cannot be rerun. */
+  attachedModule?: string;
   /** The program runs in a terminal the IDE gave it: the console types into it while it runs. */
   programInput?: boolean;
   /** Process the session is attached to (a Run tab's build tool); stopped with the session. */
@@ -742,7 +745,21 @@ function flushConsoleOutput() {
     return { console: consoleBySession, consoleDropped: droppedBySession };
   });
   republishForPorts();
-  for (const [session, text] of printed) debugServerPage(session, text);
+  for (const [session, text] of printed) {
+    debugServerPage(session, text);
+    offerAspireDashboard(session, text);
+  }
+}
+
+/** Debugged Aspire AppHosts, watching for the dashboard on their consoles. */
+const aspireDashboards = new Map<DebugSessionId, (text: string) => void>();
+
+function offerAspireDashboard(id: DebugSessionId, output: string) {
+  const config = useDebug.getState().sessions[id]?.runConfig;
+  if (!config?.params?.aspireHost) return;
+  let watch = aspireDashboards.get(id);
+  if (!watch) aspireDashboards.set(id, (watch = watchAspireDashboard(`aspire:debug:${id}`, config.name)));
+  watch(output);
 }
 
 /**
@@ -1071,6 +1088,7 @@ export async function startSession(
             // The backend may start another adapter than the one asked for; `launch` keeps the request for Rerun.
             adapter: cur.adapter || launch.adapter,
             launch: options.rerunnable === false ? null : launch,
+            attachedModule: options.runConfig?.kind === "tomcat" ? (launch.cwd ?? undefined) : undefined,
             process: options.process ?? null,
             pinned: preparation ? preparation.pinned : replaced?.pinned,
             tabOrder: preparation?.tabOrder ?? replaced?.tabOrder ?? cur.tabOrder ?? allocateTabOrder(),
@@ -1327,6 +1345,7 @@ function markTerminated(id: DebugSessionId) {
   stopTaskbarFlash();
   instructionSteps.delete(id);
   forgetImports(id);
+  if (aspireDashboards.delete(id)) expireAspireDashboard(`aspire:debug:${id}`);
   const page = serverPages.get(id)?.page;
   if (serverPages.delete(id) && page != null) void stopSession(page);
   patch(id, { status: "terminated", endedAt: Date.now(), frames: [], selectedFrame: null, stoppedThread: null });
@@ -1383,7 +1402,7 @@ let sourceFetch: RequestId | null = null;
 
 /**
  * Opens a frame's source at its line. A Source Link file (`sourceUrl`) is downloaded first and
- * opens read-only like library sources; a newer frame cancels a download still running. A frame
+ * opens read-only like library sources, as does C# decompiled by ILSpy; a newer frame cancels a download still running. A frame
  * without source (`missingSource`) opens nothing: Frames says why.
  */
 async function openFrameSource(
@@ -1397,6 +1416,10 @@ async function openFrameSource(
   if (useDebug.getState().sessions[id]?.sourceError) patch(id, { sourceError: null });
   if (!frame.path || frame.missingSource) return;
   const selection = { line: frame.line, col: frame.column };
+  if (frame.decompiled) {
+    await openCodeLocation(frame.path, selection, { focus, scroll });
+    return;
+  }
   if (!frame.sourceUrl) {
     await maybeEditorService()?.openFile(frame.path, { selection, scroll, focus });
     return;
