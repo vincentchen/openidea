@@ -74,10 +74,12 @@ jobs:
             runner: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             appimage_arch: x86_64
+            mold_arch: x86_64
           - arch: arm64
             runner: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
             appimage_arch: aarch64
+            mold_arch: aarch64
     steps:
       - uses: actions/checkout@v5
         with:
@@ -121,6 +123,22 @@ jobs:
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
+
+      # mold links the final binary with a fraction of GNU ld's memory. The
+      # arm64 runner was killed mid-link from 0.1.60 on (thin LTO had held
+      # until then); mold keeps the link well inside the runner's 16 GB.
+      # PATH + `-fuse-ld=mold` is the spelling gcc accepts; the absolute-path
+      # form `-fuse-ld=/.../mold` is rejected by gcc 11/12.
+      - name: Install mold
+        run: |
+          version=3.0.0
+          curl -fsSL -o /tmp/mold.tar.gz \
+            "https://github.com/rui314/mold/releases/download/v${version}/mold-${version}-${{ matrix.mold_arch }}-linux.tar.gz"
+          tar -xzf /tmp/mold.tar.gz -C "$RUNNER_TEMP"
+          bindir="$RUNNER_TEMP/mold-${version}-${{ matrix.mold_arch }}-linux/bin"
+          "$bindir/mold" --version
+          echo "$bindir" >> "$GITHUB_PATH"
+          echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
       # Only the .deb is built here: the bundler below rewrites it into the
       # self-contained package and produces the AppDir for appimagetool.

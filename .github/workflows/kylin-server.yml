@@ -79,9 +79,11 @@ jobs:
           - arch: amd64
             runner: ubuntu-22.04
             target: x86_64-unknown-linux-musl
+            mold_arch: x86_64
           - arch: arm64
             runner: ubuntu-22.04-arm
             target: aarch64-unknown-linux-musl
+            mold_arch: aarch64
     steps:
       - uses: actions/checkout@v5
         with:
@@ -118,6 +120,21 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 8.0.x
+
+      # mold links with a fraction of GNU ld's memory, as in `Kylin build`:
+      # the arm64 runner has died mid-link there since 0.1.60, and this build
+      # links the same workspace with thin LTO. PATH + `-fuse-ld=mold` is the
+      # spelling gcc accepts.
+      - name: Install mold
+        run: |
+          version=3.0.0
+          curl -fsSL -o /tmp/mold.tar.gz \
+            "https://github.com/rui314/mold/releases/download/v${version}/mold-${version}-${{ matrix.mold_arch }}-linux.tar.gz"
+          tar -xzf /tmp/mold.tar.gz -C "$RUNNER_TEMP"
+          bindir="$RUNNER_TEMP/mold-${version}-${{ matrix.mold_arch }}-linux/bin"
+          "$bindir/mold" --version
+          echo "$bindir" >> "$GITHUB_PATH"
+          echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
       - name: Build the static server
         run: |
