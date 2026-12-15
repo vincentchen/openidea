@@ -70,13 +70,19 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # arm64 uses ubuntu-24.04-arm: the 22.04 arm pool stopped surviving
+          # this build's link at v0.1.60 (upstream's own Linux arm64 release job
+          # on the same runner died the same way), while 24.04-arm already
+          # carries upstream's server build. The package bundles whichever
+          # runtime the build image provides, so this changes where the link
+          # survives, not how the package runs on Kylin.
           - arch: amd64
             runner: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             appimage_arch: x86_64
             mold_arch: x86_64
           - arch: arm64
-            runner: ubuntu-22.04-arm
+            runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             appimage_arch: aarch64
             mold_arch: aarch64
@@ -101,6 +107,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: kylin-${{ matrix.target }}
+
+      # The packaged toolchains on the runner image (android, ghc, codeql, ...)
+      # are never used here; freeing them leaves the link's temporary files
+      # room next to the Rust build.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/local/.ghcup /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/chromium || true
+          df -h /
 
       - name: Install Linux dependencies
         run: |
