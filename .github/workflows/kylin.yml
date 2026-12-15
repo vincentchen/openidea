@@ -66,6 +66,15 @@ jobs:
     needs: version
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
+    env:
+      # No LTO in these builds. The workspace profile's thin LTO runs inside
+      # rustc while linking the final binary, and that phase is what kills
+      # the arm64 runner: ~an hour of silence after the last crate, then the
+      # VM is gone and the logs with it (mold only replaces the ld call after
+      # LTO, so it cannot help there). Upstream's own Linux arm64 release job
+      # died the same way at v0.1.60. Without LTO the link is plain object
+      # files for mold. This changes only these CI builds, not the profile.
+      CARGO_PROFILE_RELEASE_LTO: "false"
     strategy:
       fail-fast: false
       matrix:

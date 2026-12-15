@@ -72,6 +72,10 @@ jobs:
     needs: version
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
+    env:
+      # No LTO, as in `Kylin build`: rustc's thin-LTO merge is the phase that
+      # outgrows the arm64 runner's memory, and mold cannot help before it.
+      CARGO_PROFILE_RELEASE_LTO: "false"
     strategy:
       fail-fast: false
       matrix:
