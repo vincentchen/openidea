@@ -112,6 +112,9 @@ pub struct EditorLaunch {
     pub end_line: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_column: Option<u32>,
+    /// Echoed in the window's ready report, so the opener ignores a report of an earlier request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<String>,
 }
 
 /// Local files to compare with a deployment server (Sync with Deployed).
@@ -176,6 +179,8 @@ pub enum DiffSide {
         label: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label_detail: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        editable: bool,
     },
     /// A Local History revision.
     History { id: String, label: String },
@@ -335,9 +340,8 @@ pub struct WindowsState {
     last_focused: Mutex<Option<String>>,
     /// Set by Quit while windows close in parallel.
     quitting: AtomicBool,
-    /// Keep the macOS app alive in the Dock after the last window closes (`closeWithoutWelcome`
+    /// Keep the app alive in the background after the last window closes (`closeWithoutWelcome`
     /// or active local agent automations/runs when `keepAliveInBackground` is enabled).
-    #[cfg(target_os = "macos")]
     pub keep_alive: AtomicBool,
     /// Coordinates parallel window/tab-group closes so clean tabs hide together in one frame
     /// and interactive prompts still run one at a time.
@@ -1252,9 +1256,11 @@ fn build_project_window(app: &AppHandle, mut config: WindowConfig) -> IdeResult<
     }
     let owner = config.label.clone();
     let handle = app.clone();
+    let dev_origin = dev_url_origin(app);
     let window = WebviewWindowBuilder::from_config(app, &config)
         .and_then(|b| {
             macos_webview_configuration(app, webview_profile(app, b))
+                .on_navigation(move |next| workbench_navigation(dev_origin.as_deref(), next))
                 .on_new_window(move |url, features| project_popup(&handle, &owner, url, features))
                 .build()
         })
@@ -1448,6 +1454,7 @@ fn create_window_for(
         match crate::window_groups::join(app, target.label(), window.label()) {
             Ok(()) => {
                 tracing::debug!(target = target.label(), label = window.label(), "joined window group");
+                crate::tray::sync(app);
                 return Ok(window);
             }
             Err(error) => {
@@ -1469,6 +1476,7 @@ fn create_window_for(
         }
     }
     focus(&window);
+    crate::tray::sync(app);
     Ok(window)
 }
 
@@ -1630,7 +1638,7 @@ impl Holds {
     fn of_remote(remote: &RemoteLaunch) -> Self {
         match &remote.target {
             RemoteTarget::Wsl { distro } => Holds::Wsl { distro: distro.clone(), path: remote.path.clone() },
-            RemoteTarget::Ssh { .. } | RemoteTarget::DevContainer { .. } => Holds::Other,
+            RemoteTarget::Ssh { .. } | RemoteTarget::DevContainer { .. } | RemoteTarget::Iroh { .. } => Holds::Other,
         }
     }
 
@@ -2289,8 +2297,15 @@ pub fn open_auxiliary_window(app: &AppHandle, caller: &WebviewWindow, aux: AuxWi
     // Source raises and focuses (IDEA's diff windows are independent frames).
     #[cfg(target_os = "linux")]
     let builder = builder.and_then(|b| if aux.kind.dialog() { b.parent(&parent) } else { Ok(b) });
-    let window =
-        builder.and_then(|b| macos_webview_configuration(app, webview_profile(app, b)).build()).map_err(|e| {
+    let dev_origin = dev_url_origin(app);
+    let window = builder
+        .and_then(|b| {
+            macos_webview_configuration(app, webview_profile(app, b))
+                .on_navigation(move |next| workbench_navigation(dev_origin.as_deref(), next))
+                .on_new_window(open_popup_in_browser)
+                .build()
+        })
+        .map_err(|e| {
             windows.forget(&label);
             IdeError::internal(format!("cannot create {} window: {e}", aux.kind.name()))
         })?;
@@ -2853,6 +2868,64 @@ fn centered(px: f64, py: f64, pw: f64, ph: f64, w: f64, h: f64) -> (f64, f64) {
     (px + (pw - w) / 2.0, py + ((ph - h) / 2.0).max(0.0))
 }
 
+fn dev_url_origin(app: &AppHandle) -> Option<String> {
+    #[cfg(debug_assertions)]
+    {
+        app.config().build.dev_url.as_ref().map(|u| u.origin().ascii_serialization())
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = app;
+        None
+    }
+}
+
+/// Guards workbench and auxiliary windows against navigating to untrusted external websites
+/// (for example via an unintercepted `<a href>` in rendered docs or Markdown). WebKit also
+/// runs this callback for subframes, so `about:blank`/`about:srcdoc`, the plugin web scheme,
+/// and loopback preview frames (`http://127.0.0.1:<port>`) are permitted.
+fn workbench_navigation(dev_origin: Option<&str>, next: &tauri::Url) -> bool {
+    if matches!(next.as_str(), "about:blank" | "about:srcdoc") {
+        return true;
+    }
+    if let Some(dev) = dev_origin
+        && next.origin().ascii_serialization() == dev
+    {
+        return true;
+    }
+    if !next.username().is_empty() || next.password().is_some() {
+        return false;
+    }
+    match (next.scheme(), next.host_str(), next.port()) {
+        ("tauri", Some("localhost"), None) => true,
+        ("http" | "https", Some("tauri.localhost"), None) => true,
+        (crate::plugin_web::SCHEME, Some("localhost"), None) => true,
+        ("http", Some(host), None) if host.strip_suffix(".localhost") == Some(crate::plugin_web::SCHEME) => true,
+        ("http", Some("127.0.0.1"), Some(_)) => true,
+        _ => false,
+    }
+}
+
+fn tool_window_navigation(page: &tauri::Url, next: &tauri::Url) -> bool {
+    if next.as_str() == "about:blank" {
+        return true;
+    }
+    let mut target = next.clone();
+    target.set_fragment(None);
+    if target == *page {
+        return true;
+    }
+    // WebKit also runs this callback for subframes. Match the two sandboxFrameUrl origins.
+    if !next.username().is_empty() || next.password().is_some() || next.port().is_some() {
+        return false;
+    }
+    match (next.scheme(), next.host_str()) {
+        (crate::plugin_web::SCHEME, Some("localhost")) => true,
+        ("http", Some(host)) => host.strip_suffix(".localhost") == Some(crate::plugin_web::SCHEME),
+        _ => false,
+    }
+}
+
 /// The tool window keeps its React tree and project services in the opener. Only the
 /// empty, same-origin presentation page can become this auxiliary window.
 fn project_popup(
@@ -2876,7 +2949,7 @@ fn project_popup(
     let builder = WebviewWindowBuilder::new(
         app,
         format!("toolwindow-{owner}-{serial}"),
-        tauri::WebviewUrl::External(url.clone()),
+        tauri::WebviewUrl::App(format!("tool-window.html#{mode}-{serial}").into()),
     )
     .window_features(features)
     .title("OpenIDEA")
@@ -2884,14 +2957,9 @@ fn project_popup(
     .on_document_title_changed(|w, title| {
         let _ = w.set_title(&title);
     })
-    .on_navigation(move |next| {
-        next.as_str() == "about:blank" || {
-            let mut page = next.clone();
-            page.set_fragment(None);
-            page == target
-        }
-    })
+    .on_navigation(move |next| tool_window_navigation(&target, next))
     .on_new_window(open_popup_in_browser);
+    let builder = webview_profile(app, builder);
     let builder = if mode == "float" { builder.parent(&parent) } else { Ok(builder) };
     match builder.and_then(|b| b.build()) {
         Ok(window) => NewWindowResponse::Create { window },
@@ -3188,6 +3256,35 @@ fn macos_webview_configuration<'a>(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn tool_window_navigation_accepts_the_shell_and_plugin_frames() {
+        let page = tauri::Url::parse("tauri://localhost/tool-window.html").unwrap();
+        let allowed = |url| tool_window_navigation(&page, &tauri::Url::parse(url).unwrap());
+        for url in [
+            "about:blank",
+            "tauri://localhost/tool-window.html",
+            "tauri://localhost/tool-window.html#float-42",
+            "openidea-plugin://localhost/.frame",
+            "openidea-plugin://localhost/sample/rev/index.html",
+            "http://openidea-plugin.localhost/.frame",
+        ] {
+            assert!(allowed(url), "{url}");
+        }
+        for url in [
+            "tauri://localhost/index.html",
+            "tauri://localhost/tool-window.html?other",
+            "https://example.com/",
+            "file:///tmp/tool-window.html",
+            "other://localhost/.frame",
+            "openidea-plugin://example.com/.frame",
+            "http://openidea-plugin.localhost.example.com/.frame",
+            "http://openidea-plugin.localhost:8080/.frame",
+            "http://user@openidea-plugin.localhost/.frame",
+        ] {
+            assert!(!allowed(url), "{url}");
+        }
+    }
+
+    #[test]
     fn a_window_being_built_is_claimed_once_until_it_exists() {
         let state = WindowsState::default();
         let first = state.begin_creating("settings-main").expect("first request builds");
@@ -3224,11 +3321,11 @@ mod tests {
     }
 
     #[test]
-    fn diff_window_keeps_file_and_selection_label_details() {
+    fn diff_window_keeps_label_details_and_clipboard_editability() {
         for side in [
             serde_json::json!({"type": "worktree", "label": "file.rs", "labelDetail": "src"}),
             serde_json::json!({"type": "text", "text": "let x = 1;", "label": "Selection from file.rs", "labelDetail": ""}),
-            serde_json::json!({"type": "text", "text": "let x = 2;", "label": "From Clipboard"}),
+            serde_json::json!({"type": "text", "text": "let x = 2;", "label": "From Clipboard", "editable": true}),
         ] {
             let parsed = serde_json::from_value::<DiffSide>(side.clone()).unwrap();
             assert_eq!(serde_json::to_value(parsed).unwrap(), side);
@@ -4061,6 +4158,7 @@ mod tests {
                 column: None,
                 end_line: None,
                 end_column: None,
+                request: None,
             })),
             ..Default::default()
         };

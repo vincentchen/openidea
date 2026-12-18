@@ -109,12 +109,18 @@ pub(crate) struct Shared {
     idle: Condvar,
     /// Coalesced post-update snapshot refresh.
     snapshot_due: Mutex<Option<Instant>>,
+    /// Set when the warm start rejected the snapshot and the fallback walk had nothing to write:
+    /// the walk's guard, which the next snapshot write keeps.
+    stale_snapshot: Mutex<Option<SystemTime>>,
     /// When the snapshot was last refreshed, and how long the next one waits after it
     /// (see [`snapshot_gap`]).
     snapshot_saved: Mutex<Option<(Instant, Duration)>>,
     /// Directories whose watcher events still need reconciliation before a
     /// refreshed snapshot can be trusted.
     pending_dirs: Mutex<HashSet<PathBuf>>,
+    /// Excess directory counts from a pass that removed nothing. A different discrepancy
+    /// can signal a later replacement, so only skip repeated identical counts.
+    miscounted: Mutex<HashMap<PathBuf, u32>>,
 }
 
 impl Shared {
@@ -142,8 +148,10 @@ impl Shared {
             wake: Condvar::new(),
             idle: Condvar::new(),
             snapshot_due: Mutex::default(),
+            stale_snapshot: Mutex::default(),
             snapshot_saved: Mutex::default(),
             pending_dirs: Mutex::default(),
+            miscounted: Mutex::default(),
         }
     }
 
@@ -153,6 +161,8 @@ impl Shared {
 
     pub(crate) fn set_filter(&self, filter: PathFilter) {
         *self.filter.write() = std::sync::Arc::new(filter);
+        // Folders may have left the scope; one that stays pays at most one more pass.
+        self.miscounted.lock().clear();
     }
 
     pub(crate) fn enqueue(&self, job: Job) {
@@ -247,7 +257,19 @@ impl Shared {
                 let hydration_started = Instant::now();
                 self.load_persisted(&found);
                 let hydration_elapsed = hydration_started.elapsed();
+                let saved = *self.snapshot_saved.lock();
                 self.full_scan(Some(found), snapshot_guard);
+                // A snapshot rejected as stale stays so when nothing indexed changed (a file created
+                // and deleted while the project was closed): replaced after start-up, off its
+                // critical path. "index scope changed" is left alone: an extra content root never starts
+                // warm, and a changed filter is not handled here.
+                if matches!(reason, "directory changed" | "ignore files changed")
+                    && *self.snapshot_saved.lock() == saved
+                    && !self.is_cancelled()
+                {
+                    *self.stale_snapshot.lock() = Some(snapshot_guard);
+                    self.schedule_snapshot();
+                }
                 if !self.is_cancelled() {
                     tracing::info!(
                         mode = "fallback",
@@ -297,18 +319,16 @@ impl Shared {
                         self.wake.wait(&mut q);
                     }
                 }
-                if save_due {
-                    Vec::new()
-                } else {
-                    q.busy = true;
-                    q.jobs.drain(..).collect()
-                }
+                // Busy for the snapshot pass too: it reconciles the folders reported since the last
+                // one, and `wait_idle` must not return halfway through.
+                q.busy = true;
+                if save_due { Vec::new() } else { q.jobs.drain(..).collect() }
             };
             if save_due {
                 self.save_snapshot_now();
-                continue;
+            } else {
+                self.process(jobs);
             }
-            self.process(jobs);
             let mut q = self.queue.lock();
             q.busy = false;
             if q.jobs.is_empty() {
@@ -332,6 +352,9 @@ impl Shared {
             return Err("index scope changed");
         }
         let root = filter.root();
+        // A name that was not valid UTF-8 is treated as failing every warm start; telling it apart
+        // keeps the fallback from rewriting such a snapshot at every start.
+        let stale = |reason| if snapshot.has_lossy_names() { "names not valid UTF-8" } else { reason };
         let validation_started = Instant::now();
         // In parallel: on a network share each stat is a round trip.
         let cancelled = &self.cancelled;
@@ -350,7 +373,7 @@ impl Shared {
             return Err("cancelled");
         }
         if !dirs_valid {
-            return Err("directory changed");
+            return Err(stale("directory changed"));
         }
         let external = crate::store::external_ignore_candidates(root);
         let saved_external: Vec<&str> = (0..snapshot.ignore_len())
@@ -360,19 +383,19 @@ impl Shared {
         if external.len() != saved_external.len()
             || external.iter().zip(&saved_external).any(|(path, saved)| path.to_string_lossy() != **saved)
         {
-            return Err("ignore files changed");
+            return Err(stale("ignore files changed"));
         }
         for i in 0..snapshot.ignore_len() {
             let path = Path::new(snapshot.ignore_path(i));
             let meta = std::fs::metadata(path).ok();
             let present = meta.is_some();
             if present != snapshot.ignore_present(i) {
-                return Err("ignore files changed");
+                return Err(stale("ignore files changed"));
             }
             if let Some(meta) = meta
                 && (mtime_of(&meta) != snapshot.ignore_mtime(i) || meta.len() != snapshot.ignore_size(i))
             {
-                return Err("ignore files changed");
+                return Err(stale("ignore files changed"));
             }
         }
         let validation_elapsed = validation_started.elapsed();
@@ -741,7 +764,7 @@ impl Shared {
             // a follow-up reconcile scan can have scheduled=0 and still need to write it.
             // Respect the refresh backoff for both full and subtree scans so rapid
             // rescans don't rewrite a multi-second snapshot back-to-back.
-            if index_changed || !store.snapshot_exists() {
+            if index_changed || !store.snapshot_exists() || self.stale_snapshot.lock().is_some() {
                 if self.snapshot_may_refresh() {
                     self.write_snapshot(store, &filter, guard);
                 } else {
@@ -955,13 +978,26 @@ impl Shared {
     }
 
     fn write_snapshot(&self, store: &Store, filter: &PathFilter, guard: SystemTime) {
+        // A snapshot still on disk means nothing indexed changed since the rejected start: this
+        // write only replaces it and keeps the fallback walk's guard, so a change since the walk
+        // that no watcher event reported is not blessed into it. Discarded, the old one stays to
+        // hydrate the next start, as it would have without the attempt.
+        let replacing = self.stale_snapshot.lock().take().filter(|_| store.snapshot_exists());
+        let guard = replacing.map_or(guard, |walk| walk.min(guard));
         let d = self.data.read();
         let started = Instant::now();
-        if let Err(e) = store.save_snapshot(&d, filter, guard) {
-            tracing::warn!("index snapshot: {e}");
-        }
+        let outcome = store.save_snapshot(&d, filter, guard);
         let cost = started.elapsed();
-        tracing::info!("index snapshot: written in {cost:?}");
+        match outcome {
+            Ok(None) => tracing::info!("index snapshot: written in {cost:?}"),
+            Ok(Some(changed)) => {
+                if replacing.is_none() {
+                    store.remove_snapshot();
+                }
+                tracing::info!("index snapshot: discarded after {cost:?}, {changed:?} changed since the scan")
+            }
+            Err(e) => tracing::warn!("index snapshot: {e}"),
+        }
         *self.snapshot_saved.lock() = Some((Instant::now(), snapshot_gap(cost)));
     }
 
@@ -1127,6 +1163,41 @@ impl Shared {
         self.schedule_snapshot();
     }
 
+    /// The walked folders that were replaced (renamed away and created again, or another folder
+    /// moved into place), which the watcher reports as a change to the folder alone. `known`
+    /// counts, per walked folder, the files its walk found that are indexed; a folder whose walk
+    /// read every entry yet found fewer than the index has below it (less the content roots
+    /// nested in it, walked with their own root) has stale entries. Where the count can't be
+    /// trusted to cover this folder alone, the entries are kept.
+    fn replaced_folders<'a>(
+        &self,
+        filter: &PathFilter,
+        walked: &'a [(PathBuf, std::ops::Range<usize>, bool)],
+        known: &[u32],
+    ) -> HashMap<&'a Path, u32> {
+        let d = self.data.read();
+        // Files indexed below a display path, when they are this folder's; `None` when not.
+        let below = |rel: &str, abs: &Path| match d.dirs.get(format!("{rel}/").as_str()) {
+            Some((path, count, _)) => (path == abs).then_some(*count),
+            None => Some(0),
+        };
+        let mut replaced = HashMap::new();
+        for ((dir, _, complete), &known) in walked.iter().zip(known) {
+            let Some(rel) = filter.rel(dir).filter(|_| *complete) else { continue };
+            let Some(all) = below(&rel, dir).filter(|&all| known < all) else { continue };
+            if filter.display_shared(dir, &rel) {
+                continue;
+            }
+            let nested: Option<u32> = filter.roots_below(dir).map(|(name, path)| below(name, path)).sum();
+            let Some(nested) = nested else { continue };
+            let missing = all.saturating_sub(nested).saturating_sub(known);
+            if missing > 0 && self.miscounted.lock().get(dir.as_path()) != Some(&missing) {
+                replaced.insert(dir.as_path(), missing);
+            }
+        }
+        replaced
+    }
+
     fn process(&self, jobs: Vec<Job>) {
         let mut changed: Vec<PathBuf> = Vec::new();
         let mut removed: Vec<PathBuf> = Vec::new();
@@ -1149,7 +1220,7 @@ impl Shared {
         {
             let mut pending = self.pending_dirs.lock();
             for path in changed.iter().chain(removed.iter()) {
-                let dir = if path.is_dir() {
+                let dir = if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
                     path.clone()
                 } else {
                     path.parent().map_or_else(|| path.clone(), Path::to_owned)
@@ -1203,19 +1274,20 @@ impl Shared {
                 gone_dirs.insert(path);
             }
         }
-        if !gone_dirs.is_empty() {
-            let gone = self.data.write().remove_trees(&gone_dirs);
-            deletes.extend(gone.iter().filter_map(|p| filter.store_key(p)));
-        }
-        if !deletes.is_empty() {
-            touched = true;
-            self.persist(&[], &deletes, false);
-        }
-
         let mut files: Vec<Found> = Vec::new();
         let mut seen = HashSet::new();
         let mut by_dir: HashMap<PathBuf, HashSet<PathBuf>> = HashMap::new();
+        // Each walked folder and the range of `files` its walk produced.
+        let mut walked: Vec<(PathBuf, std::ops::Range<usize>, bool)> = Vec::new();
         for path in changed {
+            // A file or symlink replacing a directory has no walk to reconcile. Check the
+            // original path before canonicalization redirects a symlink to its target.
+            if let Some(rel) = filter.rel(&path)
+                && self.data.read().dirs.contains_key(format!("{rel}/").as_str())
+                && path.symlink_metadata().is_ok_and(|m| !m.is_dir())
+            {
+                gone_dirs.insert(path.clone());
+            }
             // A watcher path may have a symlink ancestor even when its spelling
             // is inside the root. Resolve it on the worker before reading it.
             let Ok(path) = dunce::canonicalize(&path) else { continue };
@@ -1227,13 +1299,28 @@ impl Shared {
                 continue;
             }
             if meta.is_dir() {
-                files.extend(filter.walk(&path, &self.cancelled));
+                if self.data.write().remove(&path).is_some() {
+                    deletes.extend(filter.store_key(&path));
+                }
+                let start = files.len();
+                let (found, complete) = filter.walk_checked(&path, &self.cancelled);
+                files.extend(found);
+                walked.push((path, start..files.len(), complete));
             } else if meta.is_file()
                 && let Some(dir) = path.parent()
             {
                 by_dir.entry(dir.to_owned()).or_default().insert(path);
             }
         }
+        if !gone_dirs.is_empty() {
+            let gone = self.data.write().remove_trees(&gone_dirs);
+            deletes.extend(gone.iter().filter_map(|p| filter.store_key(p)));
+        }
+        if !deletes.is_empty() {
+            touched = true;
+            self.persist(&[], &deletes, false);
+        }
+
         // Listing the folder applies every ignore file (nested, global) to tell ignored files apart.
         let wanted = |path: &Path| path.parent().and_then(|dir| by_dir.get(dir)).is_some_and(|w| w.contains(path));
         // Folders with few changed files are read one after another; a folder
@@ -1245,9 +1332,50 @@ impl Shared {
             files.extend(filter.list_dir(dir).into_iter().filter(|f| named.contains(&f.path)));
         }
         files.extend(filter.list_files(quiet, wanted));
-        let files: Vec<(Found, Option<ContentHash>)> = {
+        let files: Vec<(Found, Option<ContentHash>)> = if walked.is_empty() {
             let d = self.data.read();
             files.into_iter().filter_map(|f| prev_hash_if_stale(&d, &f).map(|h| (f, h))).collect()
+        } else {
+            let d = self.data.read();
+            let mut known = vec![0u32; walked.len()];
+            let mut range = walked.iter().map(|(_, r, _)| r).enumerate().peekable();
+            let prev: Vec<Option<Option<ContentHash>>> = files
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    while range.next_if(|(_, r)| r.end <= i).is_some() {}
+                    let entry = d.get(&f.path);
+                    if entry.is_some()
+                        && let Some(&(w, r)) = range.peek()
+                        && r.contains(&i)
+                    {
+                        known[w] += 1;
+                    }
+                    prev_hash_of(entry, f)
+                })
+                .collect();
+            drop(d);
+            let replaced = self.replaced_folders(&filter, &walked, &known);
+            if !replaced.is_empty() {
+                // Anything this batch found stays, whichever walk or listing found it.
+                let seen: HashSet<&Path> = files.iter().map(|f| f.path.as_path()).collect();
+                let gone = self.data.write().remove_stale_below(&replaced, |path, dir| {
+                    !seen.contains(path) && filter.root_of(path) == filter.root_of(dir)
+                });
+                let mut futile = replaced;
+                for path in &gone {
+                    for dir in path.ancestors().skip(1) {
+                        futile.remove(dir);
+                    }
+                }
+                self.miscounted.lock().extend(futile.into_iter().map(|(dir, n)| (dir.to_owned(), n)));
+                if !gone.is_empty() {
+                    touched = true;
+                    let keys: Vec<String> = gone.iter().filter_map(|p| filter.store_key(p)).collect();
+                    self.persist(&[], &keys, false);
+                }
+            }
+            files.into_iter().zip(prev).filter_map(|(f, h)| h.map(|h| (f, h))).collect()
         };
         if !files.is_empty() {
             touched = true;
@@ -1301,7 +1429,11 @@ type Indexed = (FileEntry, Vec<StoredSymbol>);
 /// `Some(prev_hash)` when `f` is missing or stale in `d` (`None` inner hash when
 /// the file must be parsed fresh); `None` when `d` is already current for `f`.
 fn prev_hash_if_stale(d: &IndexData, f: &Found) -> Option<Option<ContentHash>> {
-    match d.get(&f.path) {
+    prev_hash_of(d.get(&f.path), f)
+}
+
+fn prev_hash_of(entry: Option<&FileEntry>, f: &Found) -> Option<Option<ContentHash>> {
+    match entry {
         None => Some(None),
         Some(e) if e.stale_for(f) => Some((!e.ignored).then_some(e.hash)),
         Some(_) => None,
@@ -1589,6 +1721,109 @@ mod metric_tests {
         assert_eq!(shared.data.read().symbol_count, 1);
     }
 
+    /// The write that replaces a rejected snapshot keeps the fallback walk's guard: a file created
+    /// since, which no watcher event may report, is not blessed into it, and the snapshot on disk
+    /// stays for the next start to hydrate from.
+    #[test]
+    fn a_kept_guard_still_discards_later_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        std::fs::write(root.join("main.rs"), "fn main() {}\n").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let mut index = shared(&root);
+        index.store = Some(Store::open(&dir.path().join("cache"), &root, "metrics-test").unwrap());
+        index.scan(None, &[], None, SystemTime::now()).unwrap();
+        let store = index.store.as_ref().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        *index.stale_snapshot.lock() = Some(SystemTime::now());
+        *index.snapshot_saved.lock() = None;
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(root.join("b/new.rs"), "fn new() {}\n").unwrap();
+        index.save_snapshot_now();
+        assert!(index.snapshot_saved.lock().is_some(), "the replacement was not attempted");
+        assert!(store.snapshot_exists(), "the snapshot on disk was dropped");
+        let snapshot = store.load_snapshot().unwrap();
+        let b = (0..snapshot.dirs_len()).find(|&i| snapshot.dir(i) == "b").unwrap();
+        assert_ne!(snapshot.dir_mtime(b), mtime_of(&std::fs::metadata(root.join("b")).unwrap()), "blessed b/");
+        assert!(index.stale_snapshot.lock().is_none(), "kept for one write only");
+    }
+
+    /// Any scan after the rejected start replaces the snapshot, also one that indexes nothing new
+    /// and clears the pending timer.
+    #[test]
+    fn a_scan_replaces_a_rejected_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("main.rs"), "fn main() {}\n").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let mut index = shared(&root);
+        index.store = Some(Store::open(&dir.path().join("cache"), &root, "metrics-test").unwrap());
+        index.scan(None, &[], None, SystemTime::now()).unwrap();
+        *index.stale_snapshot.lock() = Some(SystemTime::now());
+        *index.snapshot_saved.lock() = None;
+        index.scan(None, &[], None, SystemTime::now()).unwrap();
+        assert!(index.snapshot_saved.lock().is_some());
+        assert!(index.stale_snapshot.lock().is_none());
+    }
+
+    /// A snapshot holding a name that was not UTF-8 fails every warm start. It is rejected for that
+    /// reason, which the fallback does not replace: rewriting it at every start would not help.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_snapshot_with_lossy_names_is_rejected_for_that_reason() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(root.join(std::ffi::OsStr::from_bytes(b"bad\xff"))).unwrap();
+        std::fs::write(root.join("main.rs"), "fn main() {}\n").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let mut index = shared(&root);
+        index.store = Some(Store::open(&dir.path().join("cache"), &root, "metrics-test").unwrap());
+        index.scan(None, &[], None, SystemTime::now()).unwrap();
+        assert_eq!(index.try_fast_start(), Err("names not valid UTF-8"));
+    }
+
+    /// A snapshot the warm start rejects is stale even when nothing indexed changed: the fallback
+    /// scan replaces it, so the next start is warm again.
+    #[test]
+    fn a_rejected_snapshot_is_rewritten_by_the_fallback_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let cache = dir.path().join("cache");
+        let open = || {
+            let mut index = shared(&root);
+            index.store = Some(Store::open(&cache, &root, "metrics-test").unwrap());
+            index
+        };
+        open().scan(None, &[], None, SystemTime::now()).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        // A file created and deleted while the project was closed: only the folder's mtime moved.
+        std::fs::write(root.join("src/main.rs.swp"), "").unwrap();
+        std::fs::remove_file(root.join("src/main.rs.swp")).unwrap();
+        let index = open();
+        let (idle, written) = std::thread::scope(|s| {
+            s.spawn(|| index.run(true));
+            let idle = index.wait_idle(Duration::from_secs(30));
+            // Replaced off start-up: the worker writes it once the delay has passed.
+            let store = index.store.as_ref().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while index.snapshot_saved.lock().is_none() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let written = store.snapshot_exists();
+            index.cancel();
+            (idle, written)
+        });
+        assert!(idle && written);
+        drop(index);
+        assert_eq!(open().try_fast_start(), Ok(()));
+    }
+
     #[test]
     fn no_change_scan_skips_snapshot_rewrite() {
         let dir = tempfile::tempdir().unwrap();
@@ -1786,6 +2021,85 @@ mod metric_tests {
         // The project is closing: its validation stops instead of statting the rest of a tree.
         assert_eq!(index.data.read().file_count, 0);
         assert_eq!(count.load(Ordering::Relaxed), 0);
+    }
+
+    /// Collects the messages logged while it is the default subscriber.
+    struct Messages(Arc<Mutex<Vec<String>>>);
+    impl tracing::Subscriber for Messages {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Message(Option<String>);
+            impl tracing::field::Visit for Message {
+                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                    if field.name() == "message" {
+                        self.0 = Some(format!("{value:?}"));
+                    }
+                }
+            }
+            let mut message = Message(None);
+            event.record(&mut message);
+            self.0.lock().extend(message.0);
+        }
+    }
+
+    /// A discarded write is logged as discarded, naming the folder, not as written.
+    #[test]
+    fn a_discarded_snapshot_write_is_logged_as_discarded() {
+        // With a single dispatcher, tracing caches a callsite's interest from whichever thread
+        // registers it first: a second one keeps this test's subscriber from being skipped.
+        let _other = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(root.join("out")).unwrap();
+        std::fs::write(root.join("main.rs"), "fn main() {}\n").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let mut index = shared(&root);
+        index.store = Some(Store::open(&dir.path().join("cache"), &root, "metrics-test").unwrap());
+        index.scan(None, &[], None, SystemTime::now()).unwrap();
+        let store = index.store.as_ref().unwrap();
+        let filter = index.filter();
+        std::thread::sleep(Duration::from_millis(20));
+        let guard = SystemTime::now();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(root.join("out/next.txt"), "").unwrap();
+        let messages: Arc<Mutex<Vec<String>>> = Arc::default();
+        tracing::subscriber::with_default(Messages(messages.clone()), || index.write_snapshot(store, &filter, guard));
+        let logged = std::mem::take(&mut *messages.lock());
+        assert!(logged.iter().all(|m| !m.contains("written")), "{logged:?}");
+        assert!(logged.iter().any(|m| m.contains("discarded") && m.contains("\"out\"")), "{logged:?}");
+    }
+
+    /// A write dropped because a folder changed after the scan names that folder, so its log line
+    /// can say so instead of "written".
+    #[test]
+    fn a_discarded_snapshot_write_names_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(root.join("out")).unwrap();
+        std::fs::write(root.join("main.rs"), "fn main() {}\n").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let mut index = shared(&root);
+        index.store = Some(Store::open(&dir.path().join("cache"), &root, "metrics-test").unwrap());
+        index.scan(None, &[], None, SystemTime::now()).unwrap();
+        let store = index.store.as_ref().unwrap();
+        let filter = index.filter();
+        std::thread::sleep(Duration::from_millis(20));
+        let guard = SystemTime::now();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(root.join("out/next.txt"), "").unwrap();
+        assert_eq!(store.save_snapshot(&index.data.read(), &filter, guard), Ok(Some("out".to_owned())));
+        let later = SystemTime::now() + Duration::from_secs(2);
+        assert_eq!(store.save_snapshot(&index.data.read(), &filter, later), Ok(None));
+        assert!(store.snapshot_exists());
     }
 
     #[test]

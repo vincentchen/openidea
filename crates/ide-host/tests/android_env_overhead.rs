@@ -159,6 +159,7 @@ fn projects_without_android_keep_their_environment() {
                                 cols: 80,
                                 rows: 24,
                                 shell_integration: false,
+                                use_project_sdks: false,
                             },
                             ops::Channel::new(|_| {}),
                         )
@@ -181,6 +182,7 @@ fn projects_without_android_keep_their_environment() {
                             vec![],
                             None,
                             progress,
+                            false,
                         )
                         .await
                         .unwrap();

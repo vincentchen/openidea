@@ -114,6 +114,11 @@ export async function stubDesktop(page: Page) {
             return listeners.length;
           }
           const handler = ipc.handlers[cmd];
+          // Mouse hovers ask for the hover plus its plugin source; a spec that stubs only
+          // `lsp_hover` gets that hover with no source, as from a backend without plugins.
+          if (!handler && cmd === "lsp_mouse_hover" && ipc.handlers.lsp_hover) {
+            return [await ipc.handlers.lsp_hover(args), null];
+          }
           // Tauri plugin calls (windows, events) succeed quietly; app commands are what tests stub.
           if (!handler && cmd.startsWith("plugin:")) return null;
           if (!handler) throw { kind: "unavailable", message: `${cmd} is not stubbed`, detail: null };
@@ -184,8 +189,22 @@ export async function visibleToolWindows(page: Page): Promise<string[]> {
 }
 
 export async function doubleShift(page: Page) {
-  await page.keyboard.press("Shift");
-  await page.keyboard.press("Shift");
+  // The gesture window is 300 ms (DOUBLE_TAP_STEP_MS). On a loaded CI runner two
+  // `press` calls can land further apart than that — one CI trace showed 344 ms —
+  // and the gesture is silently dropped. A real user in the same situation just
+  // taps Shift again, so retry the gesture once before giving up. The header
+  // button is not a fallback here: the shortcut itself is what callers exercise.
+  const dialog = page.getByRole("dialog", { name: "Search Everywhere" });
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await page.keyboard.press("Shift");
+    await page.keyboard.press("Shift");
+    try {
+      await dialog.waitFor({ state: "visible", timeout: 400 });
+      return;
+    } catch {
+      // The gesture missed its window; tap again.
+    }
+  }
 }
 
 /** Opens a top-level sample file from the Project tree and waits for the editor. */

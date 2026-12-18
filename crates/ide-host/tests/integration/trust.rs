@@ -39,6 +39,7 @@ async fn a_commands_trust_class_decides_where_it_runs() {
     // Toolchain detection runs from Settings opened on the Welcome screen, but not in Restricted Mode.
     assert!(ide_host::ops::sdk::sdk_detect(&host, "welcome", ide_sdk::SdkKind::Zig).await.is_ok());
     assert!(ide_host::ops::sdk::sdk_detect(&host, "main", ide_sdk::SdkKind::Zig).await.is_err());
+    assert!(ide_host::ops::sdk::sdk_inspect(&host, "main", ide_sdk::SdkKind::Zig, "/sdk".into()).await.is_err());
     assert!(ide_host::ops::sdk::sdk_dotnet_status(&host, "main").await.is_err());
     assert!(ide_host::ops::sdk::sdk_dotnet_pin(&host, "main", "10.0.100".into()).await.is_err());
     assert!(ide_host::ops::sdk::sdk_dotnet_user_secrets(&host, "main", "id".into()).await.is_err());
@@ -199,6 +200,7 @@ async fn malicious_project_stays_editable_then_starts_in_place_after_trust() {
             vec![],
             None,
             ops::Channel::new(|_| {}),
+            false,
         )
     };
     assert!(sync().await.is_err(), "restricted build marker: {}", root.join("build.marker").exists());
@@ -252,6 +254,7 @@ async fn restricted_terminal_keeps_user_input_but_ignores_project_startup_comman
             cols: 80,
             rows: 24,
             shell_integration: false,
+            use_project_sdks: false,
         },
         ops::Channel::new(|_| {}),
     )

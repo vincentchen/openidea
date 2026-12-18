@@ -178,6 +178,15 @@ describe("t / locales", () => {
     expect(txTemplate("Retry failed")).toBe(`${tx("Retry")}失败`);
     expect(txTemplate("Sync with OS")).toBe("与操作系统同步");
     expect(txTemplate("Something else entirely")).toBe("Something else entirely");
+    expect(txTemplate("Laravel Pint: configuration file /work/shop/build/pint.json does not exist")).toBe(
+      "Laravel Pint：配置文件 /work/shop/build/pint.json 不存在",
+    );
+    expect(txTemplate("Laravel Pint: PHP is not installed")).toBe("Laravel Pint：未安装 PHP");
+    expect(
+      txTemplate(
+        "Laravel Pint is selected to reformat PHP files, but the project has no vendor/bin/pint or no pint.json",
+      ),
+    ).toBe("已选择 Laravel Pint 重新格式化 PHP 文件，但项目中没有 vendor/bin/pint 或 pint.json");
     expect(
       txTemplate(
         "The PHP language server can't rename this symbol; renaming only the plugin's indexed names would leave it half renamed",
@@ -304,8 +313,12 @@ describe("catalogs", () => {
   const OWN_SCRIPT = new Set(["zh", "ko"]);
   /** Product names intentionally kept as written in every locale. */
   const SAME_AS_ENGLISH = new Set([
+    // The product name (Open In › OpenIDEA).
+    "OpenIDEA",
     // The feature name, as the agents call it.
     "Swarm",
+    // Java's term: IDEA's Lambda gutter icon option keeps it untranslated.
+    "Lambda",
     "SCREAMING_SNAKE_CASE",
     "camelCase",
     // Microsoft's product name, the .NET project menu's EF Core submenu.
@@ -314,6 +327,10 @@ describe("catalogs", () => {
     "fillfactor=70, autovacuum_enabled=false",
     // The placeholder of an Xcode run configuration's project or workspace field.
     "App.xcodeproj",
+    // An AVD's Android API level in the run device chooser, as Android Studio shows it in every locale.
+    "API {level}",
+    // A device connected over wireless debugging, the same word in Chinese, Japanese and Korean.
+    "Wi-Fi",
     // The Swift settings field naming the Xcode a project uses.
     "Xcode",
     // The Android settings page, named after the platform as in Android Studio.
@@ -352,6 +369,7 @@ describe("catalogs", () => {
     // The character set's name, as the Memory View's text column header.
     "ASCII",
     "ID:",
+    "Perforce",
     "Code Vision",
     "JUnit",
     "HotSwap",
@@ -441,6 +459,8 @@ describe("catalogs", () => {
     "add",
     // Protocol acronym used as the Settings › Agents › MCP page title.
     "MCP",
+    // Example URL placeholder for Settings › Tools › Mobile Pairing › Relay URLs.
+    "https://relay.example:3340",
   ]);
   const translated = SUPPORTED_LOCALES.filter((locale) => locale !== "en").sort();
 

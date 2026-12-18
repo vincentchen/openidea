@@ -13,10 +13,10 @@ use crate::server::{Running, Server};
 use crate::text::DocText;
 use crate::types::{HierarchyItem, ReferencesIncomplete};
 use crate::{DocSnap, LspManager, Target};
-use futures::StreamExt;
+use futures::{StreamExt, TryFutureExt};
 use ide_core::{CancellationToken, IdeError, IdeResult, LanguageId, Location, Pos};
 use lsp_types as lsp;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -36,6 +36,8 @@ const INDEX_WAIT: Duration = Duration::from_secs(10);
 const COVERED_FILES: &str = "openidea.workspace.coveredFiles";
 /// Optional server command: directories whose files of its languages it all analyses.
 const COVERED_ROOTS: &str = "openidea.workspace.coveredRoots";
+/// Hybrid Vue server: delegates TypeScript project ownership to its companion `vtsls`.
+const VUE_SERVER: &str = "vue-language-server";
 
 /// Project files that may mention a symbol.
 #[derive(Clone, Debug)]
@@ -116,7 +118,7 @@ impl LspManager {
     /// Runs `query` on `t`; then again with the project files that mention the
     /// symbol at `pos` outside `covered(first)` and the server's analysis scope opened.
     /// A first answer that is empty while the server indexes is retried once
-    /// indexing ends. `first_found` gets the first answer before the other files are searched.
+    /// indexing ends. `first_found` can show the answer while candidate discovery is still running.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn widened<R, F, Fut>(
         &self,
@@ -136,17 +138,32 @@ impl LspManager {
         // gopls searches the view of the file asked about; files opened for it only get views of
         // their own (see `go_scope`).
         let word = search_word(snap, pos).filter(|_| t.caps().open_close && snap.language.as_str() != "go");
-        let reports_scope = has_command(t, COVERED_FILES);
+        let tsserver_scope = self.tsserver_scope_target(t);
+        let reports_scope = has_command(t, COVERED_FILES) || tsserver_scope.is_some();
         let limit = if reports_scope { MAX_SCOPE_CANDIDATES } else { MAX_CANDIDATES };
+        let widening = word.is_some() && self.candidates_hook.read().is_some();
+        let initial = query().map_ok(|first| {
+            // A retry replaces the initial answer, including any virtual locations.
+            let retry = indexing && covered(&first).is_empty();
+            if widening && !retry && !cancel.is_cancelled() {
+                first_found(&first);
+            }
+            (first, retry)
+        });
         let candidates = async {
             let w = word?;
             let skip = if reports_scope { self.covered_roots(t, cancel).await } else { Vec::new() };
             self.candidates(t, w, limit, skip, cancel).await
         };
-        let (first, candidates) = futures::join!(query(), candidates);
-        let mut first = first?;
-        if indexing && covered(&first).is_empty() && t.server.wait_indexed(INDEX_WAIT, cancel).await {
-            first = query().await?;
+        let (first, candidates) = futures::join!(initial, candidates);
+        let (mut first, retry) = first?;
+        if retry {
+            if t.server.wait_indexed(INDEX_WAIT, cancel).await {
+                first = query().await?;
+            }
+            if candidates.is_some() && !cancel.is_cancelled() {
+                first_found(&first);
+            }
         }
         if cancel.is_cancelled() {
             return Err(IdeError::cancelled());
@@ -158,12 +175,9 @@ impl LspManager {
         if candidates.limit_hit {
             incomplete = incomplete.or(Some(ReferencesIncomplete::TooManyFiles));
         }
-        // Opening the other candidate files and asking again takes the server a while: what it
-        // found in its own scope can be shown meanwhile.
-        first_found(&first);
         let known: HashSet<PathBuf> = covered(&first).into_iter().chain([snap.path.clone()]).collect();
         let files: Vec<PathBuf> = candidates.files.into_iter().filter(|f| !known.contains(f)).collect();
-        let mut files = self.files_beyond_scope(t, files, cancel).await;
+        let mut files = self.files_beyond_scope(t, &snap.path, tsserver_scope.as_ref(), files, cancel).await;
         if cancel.is_cancelled() {
             return Err(IdeError::cancelled());
         }
@@ -217,22 +231,78 @@ impl LspManager {
         }
     }
 
-    async fn files_beyond_scope(&self, t: &Target, files: Vec<PathBuf>, cancel: &CancellationToken) -> Vec<PathBuf> {
-        if files.is_empty() || !has_command(t, COVERED_FILES) {
+    /// Target that can answer tsserver `projectInfo` for `t`: `t` itself when it hosts a
+    /// tsserver project (vtsls), or the companion vtsls at the same root for `vue-language-server`.
+    fn tsserver_scope_target(&self, t: &Target) -> Option<Target> {
+        if t.server.config.tsserver_project && has_command(t, crate::ts_file_moves::COMMAND) {
+            return Some(Target { server: t.server.clone(), run: t.run.clone(), doc_caps: t.doc_caps.clone() });
+        }
+        if t.server.name != VUE_SERVER {
+            return None;
+        }
+        let host =
+            self.servers.lock().iter().find(|s| s.config.tsserver_project && s.root == t.server.root).cloned()?;
+        let run = host.running()?;
+        let target = Target { server: host, run, doc_caps: None };
+        has_command(&target, crate::ts_file_moves::COMMAND).then_some(target)
+    }
+
+    async fn files_beyond_scope(
+        &self,
+        t: &Target,
+        origin: &Path,
+        tsserver_scope: Option<&Target>,
+        files: Vec<PathBuf>,
+        cancel: &CancellationToken,
+    ) -> Vec<PathBuf> {
+        if files.is_empty() {
             return files;
         }
-        let uris: Vec<String> = files.iter().map(|p| crate::uri::path_to_uri_string(p)).collect();
-        let params = json!({ "command": COVERED_FILES, "arguments": [uris] });
-        // An unsupported, failed or malformed scope answer must not remove candidates.
-        let covered: IdeResult<Vec<String>> =
-            self.call(t, "workspace/executeCommand", params, Some(cancel), crate::DEFAULT_TIMEOUT).await;
-        match covered {
-            Ok(covered) => {
-                let covered: HashSet<_> = covered.into_iter().collect();
-                files.into_iter().zip(uris).filter_map(|(f, uri)| (!covered.contains(&uri)).then_some(f)).collect()
+        if has_command(t, COVERED_FILES) {
+            let uris: Vec<String> = files.iter().map(|p| crate::uri::path_to_uri_string(p)).collect();
+            let params = json!({ "command": COVERED_FILES, "arguments": [uris] });
+            // An unsupported, failed or malformed scope answer must not remove candidates.
+            let covered: IdeResult<Vec<String>> =
+                self.call(t, "workspace/executeCommand", params, Some(cancel), crate::DEFAULT_TIMEOUT).await;
+            return match covered {
+                Ok(covered) => {
+                    let covered: HashSet<_> = covered.into_iter().collect();
+                    files.into_iter().zip(uris).filter_map(|(f, uri)| (!covered.contains(&uri)).then_some(f)).collect()
+                }
+                Err(e) => {
+                    tracing::debug!("{}: analysis scope unavailable: {}", t.server.name, e.message);
+                    files
+                }
+            };
+        }
+        let Some(ts_target) = tsserver_scope else {
+            return files;
+        };
+        let params = json!({
+            "command": crate::ts_file_moves::COMMAND,
+            "arguments": ["projectInfo", { "file": origin, "needFileNameList": true }],
+        });
+        let info: IdeResult<Value> =
+            self.call(ts_target, "workspace/executeCommand", params, Some(cancel), crate::DEFAULT_TIMEOUT).await;
+        match info {
+            Ok(resp) if resp.get("success").and_then(Value::as_bool) != Some(false) => {
+                let Some(names) = resp
+                    .pointer("/body/fileNames")
+                    .or_else(|| resp.get("fileNames"))
+                    .and_then(Value::as_array)
+                    .filter(|a| !a.is_empty())
+                else {
+                    return files;
+                };
+                let covered: HashSet<String> = names.iter().filter_map(Value::as_str).map(normalize_ts_path).collect();
+                if covered.is_empty() {
+                    return files;
+                }
+                files.into_iter().filter(|f| !covered.contains(&normalize_ts_path(&f.to_string_lossy()))).collect()
             }
+            Ok(_) => files,
             Err(e) => {
-                tracing::debug!("{}: analysis scope unavailable: {}", t.server.name, e.message);
+                tracing::debug!("{}: tsserver projectInfo unavailable: {}", ts_target.server.name, e.message);
                 files
             }
         }
@@ -265,13 +335,39 @@ impl LspManager {
             return GoMentions::default();
         };
         let (origin, declared) = (snap.path.clone(), declaration.path.to_path_buf());
+        let single = declarations.len() == 1;
+        let open: std::collections::HashMap<_, _> =
+            self.docs.lock().values().map(|d| (d.canonical.clone(), d.text.clone())).collect();
+        let stop = cancel.clone();
         let files = tokio::task::spawn_blocking(move || {
+            let cancelled = || stop.is_cancelled();
+            let read = |path: &Path| {
+                if let Some(text) = dunce::canonicalize(path).ok().and_then(|key| open.get(&key)) {
+                    return Some(text.as_str().to_owned());
+                }
+                std::fs::read_to_string(path).ok()
+            };
+            let declared_package = std::cell::OnceCell::new();
             crate::go_scope::files_beyond_search(&origin, &declared, candidates.files)
                 .into_iter()
+                .take_while(|_| !cancelled())
                 .filter_map(|f| {
-                    let text = std::fs::read_to_string(&f).ok()?;
+                    let text = read(&f)?;
                     let ranges = crate::go_scope::word_ranges(&text, &word);
-                    (!ranges.is_empty()).then(|| (f, DocText::new(&text), ranges))
+                    if ranges.is_empty() {
+                        return None;
+                    }
+                    // Each transient file can cost gopls a new view. Only skip it
+                    // when all mentions resolve locally in a different package.
+                    if single
+                        && let Some(declaration) = declared_package
+                            .get_or_init(|| crate::go_scope::local_package(&read(&declared)?, "", &cancelled))
+                        && let Some(this) = crate::go_scope::local_package(&text, &word, &cancelled)
+                        && declaration != &this
+                    {
+                        return None;
+                    }
+                    Some((f, DocText::new(&text), ranges))
                 })
                 .collect::<Vec<_>>()
         })
@@ -602,4 +698,20 @@ impl Drop for TransientFiles<'_> {
 
 fn has_command(t: &Target, command: &str) -> bool {
     t.caps().commands().iter().any(|c| c == command)
+}
+
+fn normalize_ts_path(raw: &str) -> String {
+    let mut s = raw.replace('\\', "/");
+    if let Some(rest) = s.strip_prefix("//?/") {
+        s = rest.to_owned();
+    }
+    if cfg!(target_os = "macos")
+        && let Some(rest) = s.strip_prefix("/private/")
+    {
+        s = format!("/{rest}");
+    }
+    if cfg!(windows) {
+        s = s.to_lowercase();
+    }
+    s
 }

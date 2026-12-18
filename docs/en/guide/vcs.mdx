@@ -3,7 +3,7 @@ title: "Version control"
 description: "Commit, branch, merge, rebase, stash and review history with the built-in Git integration, and work in Subversion working copies."
 ---
 
-OpenIDEA has built-in Git support, and works in [Subversion](#subversion) working copies with the same windows and shortcuts. The rest of this page describes Git unless it says otherwise.
+OpenIDEA has built-in Git support, and works in [Subversion](#subversion) working copies and [Perforce](/en/guide/perforce) client workspaces with the same windows and shortcuts. The rest of this page describes Git unless it says otherwise.
 
 It reads repository state (status, diffs, blame, log) in-process, and runs the `git` executable for everything that changes the repository, so hooks, credentials, signing and your Git config behave as on the command line. You need Git installed. OpenIDEA finds it through `OPENIDEA_GIT`, then `PATH`, then the usual install locations; set an explicit path in **Settings › Version Control › Git › Path to Git executable** and click **Test** to check it.
 
@@ -141,6 +141,17 @@ Other ways to compare:
 
 - **Compare with Branch or Revision…** and **Compare with Revision…** for the current file, or for folders (a list of changed files).
 - **Compare With…** (`⌘D` / `Ctrl+D` in the Project view), **Compare Files**, **Compare File with Editor** (the selected file against the active editor's, at its caret), **Compare Directories** (with copy left/right) and **View › Compare with Clipboard**.
+
+### Compare Directories
+
+Select two folders (or two archives such as `.jar` / `.zip`, or a folder and an archive) and run **Compare Directories**, or run `openidea diff <folder1> <folder2>` from a terminal. The tab lists both sides with their size and date; the file selected in the table is compared below it.
+
+- **Compare by** binary content, text (charset and line separators ignored), size, or size and timestamp. The toolbar buttons show or hide files only on the left, different files, identical files and files only on the right; the line under the table counts each kind.
+- **Filter by name** takes text or patterns: `*.java`, `!build/*` to exclude, `&` and `|` to combine terms.
+- The `*` column holds each row's operation. Click it or press `Space` to cycle it. Select several rows (`Shift`/`⌘`/`Ctrl`-click) and right-click for **Set Copy to Right / Left**, **Set Delete**, **Set Do Nothing**, **Set Mirror to Right / Left** (make the other side identical) and **Set Default**; on a folder row they apply to the differences below it. `⌘Z` / `Ctrl+Z` in the table undoes the last change of the operations.
+- **Synchronize Selected** and **Synchronize All** (`⌘Enter` / `Ctrl+Enter`) run the operations; the table updates in place. **Synchronize All** covers the rows the filters show, and says how many hidden rows it leaves alone. **Warn When Delete** in the context menu decides whether deletions and overwrites are confirmed first.
+- `Enter` or `⌘D` / `Ctrl+D` opens the selected file's diff in a tab, `F4` jumps to its source, and **Swap Sides** exchanges the folders and keeps the planned operations. **Compare New Files with Each Other** diffs a file only on the left against one only on the right.
+- Archives are compared read-only, without extracting them.
 
 ## Branches
 
@@ -325,5 +336,5 @@ Not available for Subversion yet: History for Selection, committing only part of
 
 ## Not supported
 
-- Mercurial, Perforce and other systems.
+- Mercurial and other systems.
 - Git LFS beyond the large-file warning.

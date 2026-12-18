@@ -27,7 +27,9 @@ import type { BracketSyntax } from "./rainbowBrackets";
 import { _languageMode, editorsFor } from "@/editor/api";
 import { wildcardMatch } from "@/platform/fileTypes";
 import { JS_TAGS } from "./jsTags";
+import { rustMacro, rustSelf } from "./highlight";
 import { docCommentTags } from "./docCommentTags";
+import { COMMENT_HOSTS, withCommentInjections } from "./commentHosts";
 import type { FencedCodeMode } from "./markdown";
 import { sqlEditorLanguage } from "../../sqlEditorLanguage";
 
@@ -249,10 +251,10 @@ const OWN_MODES = [
       load: () => import("./templateLanguages").then((m) => m.javascriptWithTemplates(config, templateLanguage)),
     }),
   ),
-  // JPQL / SQL in `@Query`, SpEL and property placeholders in Spring annotation strings.
+  // JPQL / SQL in `@Query`, SpEL and property placeholders in Spring annotation strings; `// language=` comments.
   LanguageDescription.of({
     name: "Java",
-    load: () => import("./javaInjections").then((m) => m.javaWithInjections()),
+    load: () => import("./javaInjections").then((m) => m.javaWithInjections(templateLanguage)),
   }),
   // Only for template literals: `.graphql` files keep the backend's tree-sitter highlighting.
   LanguageDescription.of({
@@ -270,6 +272,12 @@ const OWN_MODES = [
     alias: ["erb", "rhtml"],
     extensions: ["erb", "rhtml"],
     load: () => import("./erb").then((m) => m.erb()),
+  }),
+  LanguageDescription.of({
+    name: "T4",
+    alias: ["t4", "tt"],
+    extensions: ["tt", "ttinclude"],
+    load: () => import("./t4").then((m) => m.t4()),
   }),
   LanguageDescription.of({
     name: "Blade",
@@ -321,6 +329,11 @@ const OWN_MODES = [
     extensions: ["astro"],
     load: () => import("./astro").then((m) => m.astro()),
   }),
+  LanguageDescription.of({
+    name: "Svelte",
+    extensions: ["svelte"],
+    load: () => import("./svelte").then((m) => m.svelte()),
+  }),
   // Overrides the language-data HTML mode so versioned `<script>` types highlight as JavaScript.
   LanguageDescription.of({
     name: "HTML",
@@ -340,21 +353,8 @@ const OWN_MODES = [
     extensions: ["vue"],
     load: () => import("./vue").then((m) => m.vueLanguage()),
   }),
-  LanguageDescription.of({
-    name: "YAML",
-    alias: ["yml"],
-    extensions: ["yaml", "yml"],
-    load: async () => {
-      const support = await languageData.find((l) => l.name === "YAML")!.load();
-      // @lezer/yaml can give a mapping that follows comment lines an inverted range when it
-      // lands on a tree buffer boundary (1024 entries by default); highlighting then skips
-      // the whole mapping. Larger buffers keep ordinary YAML files in one.
-      return new LanguageSupport(
-        (support.language as LRLanguage).configure({ bufferLength: 1 << 16 }),
-        support.support,
-      );
-    },
-  }),
+  // Keep filename detection without the oversized buffers that overflowed on dense YAML (#10822).
+  languageData.find((l) => l.name === "YAML")!,
   LanguageDescription.of({
     name: "TOML",
     load: async () => new LanguageSupport(StreamLanguage.define((await import("./toml")).tomlParser)),
@@ -588,12 +588,23 @@ const EXTRA_TAGS: Record<string, Parameters<typeof styleTags>[0]> = {
   Java: JAVA_TAGS,
   // CLion colours `this` as a keyword, RustRover `self`.
   "C++": { this: t.keyword },
-  Rust: { self: t.keyword },
+  Rust: {
+    self: rustSelf,
+    "MacroInvocation/Identifier MacroInvocation/ScopedIdentifier/Identifier": rustMacro,
+    "MacroInvocation/TypeIdentifier MacroInvocation/ScopedIdentifier/TypeIdentifier": rustMacro,
+    'MacroInvocation/"!"': rustMacro,
+    // The grammar tags every `!` as a macro's; a negation is an operator.
+    'UnaryExpression/"!"': t.logicOperator,
+  },
   PHP: {
     "; ,": t.separator,
     "ClassDeclaration/Name BaseClause/Name InterfaceClause/Name": t.className,
     "MethodDeclaration/Name FunctionDefinition/Name": t.function(t.definition(t.variableName)),
     "PropertyDeclaration/VariableDeclarator/VariableName": t.definition(t.propertyName),
+    // `#[Name, …]` takes the Metadata colour, as PhpStorm; arguments keep their own.
+    'Attributes/"#[" Attributes/"]" Attribute/Name Attribute/QualifiedName/...': t.annotation,
+    // Outranks the stock namespace and `\\` tags, which would otherwise win over the inherited colour.
+    'Attribute/QualifiedName/NamespaceName/... Attribute/QualifiedName/"\\\\"': t.annotation,
   },
   Go: GO_TAGS,
   CSS: CSS_TAGS,
@@ -749,8 +760,14 @@ function patchSupport(desc: LanguageDescription, support: LanguageSupport): Lang
   const props = [...(extra ? [styleTags(extra)] : []), ...(EXTRA_PROPS[desc.name] ?? [])];
   const language =
     props.length && support.language instanceof LRLanguage ? support.language.configure({ props }) : support.language;
-  const result = new LanguageSupport(language, [
-    support.support,
+  const host = COMMENT_HOSTS[desc.name];
+  // `# language=sql` and `// language=sql` name the language of the string after them.
+  const injected =
+    host && language instanceof LRLanguage
+      ? withCommentInjections(new LanguageSupport(language, support.support), host, templateLanguage)
+      : null;
+  const result = new LanguageSupport(injected?.language ?? language, [
+    injected?.support ?? support.support,
     ...(EXTRA_SUPPORT[desc.name] ?? []),
     docCommentTags(desc.name),
     EditorView.editorAttributes.of({ "data-language": desc.name }),

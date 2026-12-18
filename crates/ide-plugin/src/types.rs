@@ -235,6 +235,7 @@ pub enum EventKind {
     RunExited,
     TerminalExited,
     ContentTabAction,
+    DiffReviewAction,
     ExtensionsChanged,
     FileOpened,
     FileSaved,
@@ -257,13 +258,16 @@ pub enum EventKind {
     /// A Java debug session redefined classes through HotSwap (API 1.23):
     /// JSON `{session, config, classes, error}` (`Event::Other`).
     JavaClassesRedefined,
+    /// An agent provider's cached usage limits changed or were cleared (API 1.24):
+    /// JSON `{provider}` (`Event::Other`, requires `agents.limits`).
+    AgentLimitsChanged,
     Scheduled,
     /// A timer the plugin set with `events.schedule` fired (API 1.21); delivered without subscribing.
     Timer,
 }
 
 impl EventKind {
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 28] = [
         Self::DocumentChanged,
         Self::WebsocketReady,
         Self::FileClosed,
@@ -274,6 +278,7 @@ impl EventKind {
         Self::RunExited,
         Self::TerminalExited,
         Self::ContentTabAction,
+        Self::DiffReviewAction,
         Self::ExtensionsChanged,
         Self::FileOpened,
         Self::FileSaved,
@@ -288,6 +293,7 @@ impl EventKind {
         Self::ProjectTreeExpanded,
         Self::BuildSynced,
         Self::JavaClassesRedefined,
+        Self::AgentLimitsChanged,
         Self::Scheduled,
         Self::Timer,
     ];
@@ -304,6 +310,7 @@ impl EventKind {
             Self::RunExited => "run-exited",
             Self::TerminalExited => "terminal-exited",
             Self::ContentTabAction => "content-tab-action",
+            Self::DiffReviewAction => "diff-review-action",
             Self::ExtensionsChanged => "extensions-changed",
             Self::FileOpened => "file-opened",
             Self::FileSaved => "file-saved",
@@ -318,6 +325,7 @@ impl EventKind {
             Self::ProjectTreeExpanded => "project-tree-expanded",
             Self::BuildSynced => "build-synced",
             Self::JavaClassesRedefined => "java-classes-redefined",
+            Self::AgentLimitsChanged => "agent-limits-changed",
             Self::Scheduled => "scheduled",
             Self::Timer => "timer",
         }
@@ -333,12 +341,14 @@ impl EventKind {
         match self {
             Self::ActionPerformed | Self::InputModeChanged => Some(ide_extension::Capability::InputEvents),
             Self::RunOutput => Some(ide_extension::Capability::RunOutput),
+            Self::AgentLimitsChanged => Some(ide_extension::Capability::AgentsLimits),
             Self::Scheduled
             | Self::Timer
             | Self::RunStarted
             | Self::RunExited
             | Self::TerminalExited
             | Self::ContentTabAction
+            | Self::DiffReviewAction
             | Self::ExtensionsChanged => None,
             _ => Some(ide_extension::Capability::Events),
         }
@@ -487,6 +497,22 @@ pub struct PluginResolvableCompletionList {
     pub incomplete: bool,
 }
 
+/// One usage-limit window reported by an agent (API 1.24).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentUsageLimit {
+    pub window: String,
+    pub used_percent: f64,
+    pub resets_ms: Option<f64>,
+}
+
+/// Payload delivered to `agent-limits-changed` event subscribers (API 1.24).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentLimitsChangedEvent {
+    pub provider: String,
+}
+
 /// Stdout/stderr output chunk delivered to `run-output` event subscribers (API 1.21).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -508,6 +534,7 @@ pub enum WorkbenchEvent {
     RunExited(crate::RunExited),
     TerminalExited(crate::TerminalExited),
     ContentTabAction(crate::ContentTabAction),
+    DiffReviewAction(crate::DiffReviewEvent),
     FileClosed(String),
     SettingsChanged(Vec<String>),
     /// Ids of extension points the receiving plugin declares whose contributions changed.
@@ -536,6 +563,8 @@ pub enum WorkbenchEvent {
     },
     /// A Java debug session redefined classes through HotSwap (API 1.23).
     JavaClassesRedefined(JavaClassesRedefined),
+    /// An agent provider's cached usage limits changed or were cleared (API 1.24).
+    AgentLimitsChanged(AgentLimitsChangedEvent),
     Scheduled,
     /// A timer this plugin set with `events.schedule` fired (API 1.21): its id.
     Timer(String),
@@ -551,6 +580,7 @@ impl WorkbenchEvent {
             Self::RunExited(_) => EventKind::RunExited,
             Self::TerminalExited(_) => EventKind::TerminalExited,
             Self::ContentTabAction(_) => EventKind::ContentTabAction,
+            Self::DiffReviewAction(_) => EventKind::DiffReviewAction,
             Self::FileClosed(_) => EventKind::FileClosed,
             Self::SettingsChanged(_) => EventKind::SettingsChanged,
             Self::ExtensionsChanged(_) => EventKind::ExtensionsChanged,
@@ -568,6 +598,7 @@ impl WorkbenchEvent {
             Self::ProjectTreeExpanded(_) => EventKind::ProjectTreeExpanded,
             Self::BuildSynced { .. } => EventKind::BuildSynced,
             Self::JavaClassesRedefined(_) => EventKind::JavaClassesRedefined,
+            Self::AgentLimitsChanged(_) => EventKind::AgentLimitsChanged,
             Self::Scheduled => EventKind::Scheduled,
             Self::Timer(_) => EventKind::Timer,
         }
@@ -648,8 +679,10 @@ pub struct Limits {
     /// Edit-path calls still running after this are interrupted (the instance
     /// is rebuilt on next use).
     pub edit_hard: Duration,
-    /// Linear memory cap per plugin.
+    /// Total bytes across all linear memories of the plugin.
     pub memory_bytes: usize,
+    /// Total elements across all tables of the plugin.
+    pub table_elements: usize,
     /// Wait before restarting after a crash; doubles with each consecutive crash.
     pub restart_backoff: Duration,
     /// Consecutive crashes after which the plugin is stopped for the session.
@@ -667,6 +700,7 @@ impl Default for Limits {
             edit_soft: Duration::from_millis(50),
             edit_hard: Duration::from_millis(500),
             memory_bytes: 256 << 20,
+            table_elements: 1 << 20,
             restart_backoff: Duration::from_secs(1),
             max_failures: 3,
             idle_timeout: Some(Duration::from_secs(300)),
@@ -1252,6 +1286,8 @@ pub struct WebTabPatch {
     pub icon_data: Option<String>,
     pub params: Option<String>,
     pub badge: Option<TabBadge>,
+    #[serde(default)]
+    pub badge_text: Option<String>,
     pub badge_tooltip: Option<String>,
 }
 
@@ -1426,6 +1462,47 @@ pub struct SdkInfo {
     pub source: String,
     pub home: Option<String>,
     pub active: bool,
+}
+
+/// Project Structure a plugin contributes (`project-structure.set`, API 1.24).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StructureContribution {
+    pub source_roots: Vec<String>,
+    pub test_roots: Vec<String>,
+    pub resource_roots: Vec<String>,
+    pub test_resource_roots: Vec<String>,
+    pub excluded: Vec<String>,
+    pub libraries: Vec<StructureLibrary>,
+    pub modules: Vec<StructureModule>,
+}
+
+/// A library of a [`StructureContribution`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StructureLibrary {
+    pub name: String,
+    pub classes: Vec<String>,
+    pub sources: Vec<String>,
+    pub javadocs: Vec<String>,
+    pub scope: String,
+}
+
+/// A module's JDK and language level in a [`StructureContribution`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StructureModule {
+    pub path: String,
+    pub jdk: Option<String>,
+    pub language_level: Option<String>,
+    pub dependencies: Vec<StructureDependency>,
+}
+
+/// A module's dependency in a [`StructureContribution`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StructureDependency {
+    /// `module` or `library`.
+    pub kind: String,
+    pub target: String,
+    pub scope: String,
+    pub exported: bool,
 }
 
 /// Origin of an artifact returned by `build.artifacts` (API 1.21).

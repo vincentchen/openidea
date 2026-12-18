@@ -5,6 +5,7 @@ import { resetMermaidForTests } from "../viewers/markdown/mermaid";
 import { hostedSvg } from "../viewers/markdown/diagramHost";
 import { StrictMode } from "react";
 import { registerAction } from "@/platform/actions";
+import * as themeWatch from "@/platform/themeWatch";
 import { useProject } from "@/platform/project";
 import { useProjectRoots } from "@/platform/projectRoots";
 import type { SymbolMatch } from "@/platform/ipc";
@@ -154,6 +155,64 @@ it("keeps web links external", () => {
   fireEvent.click(screen.getByRole("link"));
   expect(openExternalUrl).toHaveBeenCalledWith("https://example.com/image.jpg");
   expect(openFile).not.toHaveBeenCalled();
+});
+
+it("turns inline-code http(s) URLs into external links and leaves commands, templates, and code blocks plain", () => {
+  const { container } = render(
+    <Markdown
+      text={[
+        "**Dashboard (`https://status.example.org` / staging `http://localhost:5173/docs?tab=api#links`)**",
+        "",
+        "Plain: `curl https://status.example.org`, `https://<host>/api/{id}`, `https://example.org/...`, `file:///etc/passwd`, `javascript:alert(1)`.",
+        "",
+        "[`https://linked.example.org`](https://other.example.org)",
+        "",
+        "```text",
+        "https://fenced.example.org",
+        "```",
+      ].join("\n")}
+      cwd="/repo"
+    />,
+  );
+  const links = screen.getAllByRole("link");
+  expect(links.map((link) => link.getAttribute("href"))).toEqual([
+    "https://status.example.org",
+    "http://localhost:5173/docs?tab=api#links",
+    "https://other.example.org",
+  ]);
+  expect(links[0]).toHaveAttribute("title", "https://status.example.org");
+  expect(links[0]!.querySelector("code")?.textContent).toBe("https://status.example.org");
+  expect(links[2]!.querySelector("a")).toBeNull();
+  expect(container.querySelector("pre a")).toBeNull();
+
+  fireEvent.click(links[0]!);
+  expect(openExternalUrl).toHaveBeenCalledExactlyOnceWith("https://status.example.org");
+  expect(openFile).not.toHaveBeenCalled();
+
+  const innerNode = links[1]!.querySelector("code")!.firstChild!;
+  const outerNode = container.querySelectorAll("p")[1]!.firstChild!;
+  const selectNode = (node: Node) => {
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(range);
+  };
+  try {
+    selectNode(innerNode);
+    fireEvent.click(links[1]!, { detail: 1 });
+    expect(openExternalUrl).toHaveBeenCalledTimes(1);
+    fireEvent.click(links[1]!, { detail: 0 });
+    expect(openExternalUrl).toHaveBeenCalledTimes(2);
+    expect(openExternalUrl).toHaveBeenLastCalledWith("http://localhost:5173/docs?tab=api#links");
+
+    selectNode(outerNode);
+    fireEvent.click(links[1]!, { detail: 1 });
+    expect(openExternalUrl).toHaveBeenCalledTimes(3);
+    expect(openExternalUrl).toHaveBeenLastCalledWith("http://localhost:5173/docs?tab=api#links");
+  } finally {
+    window.getSelection()?.removeAllRanges();
+  }
 });
 
 it.each([
@@ -313,6 +372,22 @@ it("drops a reply attribute that names another host, so nothing fetches on rende
 });
 
 describe("mermaid diagrams in a reply", () => {
+  it("only starts watching the theme when the reply streams a diagram", async () => {
+    const subscribe = vi.spyOn(themeWatch, "subscribeTheme");
+    const snapshot = vi.spyOn(themeWatch, "themeKey");
+    try {
+      const { rerender } = render(<Markdown text="Result" cwd="/repo" />);
+      expect(subscribe).not.toHaveBeenCalled();
+      expect(snapshot).not.toHaveBeenCalled();
+      rerender(<Markdown text={`Result\n\n${FENCE}`} cwd="/repo" />);
+      expect(subscribe).toHaveBeenCalled();
+      await waitFor(() => expect(mermaid.render).toHaveBeenCalled());
+    } finally {
+      subscribe.mockRestore();
+      snapshot.mockRestore();
+    }
+  });
+
   it.each(["````", "~~~~"])("waits for a matching %s fence even when the partial diagram is valid", async (fence) => {
     const start = `> ${fence}mermaid\n> ${DIAGRAM.replaceAll("\n", "\n> ")}`;
     const reply = (text: string) => <Markdown text={text} streaming cwd="/repo" />;
@@ -1157,6 +1232,17 @@ describe("inline semantic entities", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("renders GitHub PR and Issue URLs in inline code as entity links", () => {
+    const { container } = render(<Markdown text={"PR: `https://github.com/l0ng-ai/openidea/pull/5359`"} cwd="/repo" />);
+    const link = container.querySelector<HTMLAnchorElement>("a[data-gh-kind]");
+    expect(link).not.toBeNull();
+    expect(link!.getAttribute("href")).toBe("https://github.com/l0ng-ai/openidea/pull/5359");
+    expect(link!.dataset.ghKind).toBe("pr");
+    expect(link!.dataset.ghNumber).toBe("5359");
+    expect(link!.querySelector("svg")).not.toBeNull();
+    expect(link!.querySelector("code")?.textContent).toBe("https://github.com/l0ng-ai/openidea/pull/5359");
   });
 
   it("renders commit SHAs as clickable chips with a commit icon", () => {

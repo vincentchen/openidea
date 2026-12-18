@@ -35,6 +35,8 @@ export interface GitSettingsValid {
   inlineBlame: boolean;
   inlineBlameClickable: boolean;
   showBranchInProjectView: boolean;
+  /** Also show incoming/outgoing commit counts and the working-tree marker beside the branch. */
+  showSyncDetailsInProjectView: boolean;
   syncBranchOperations: boolean;
   executable: string;
   cloneSubmodules: boolean;
@@ -148,6 +150,8 @@ export interface BuildSettingsValid {
   focusToolWindow: BuildToolWindowWhen;
   /** Build an Xcode project in the background until it has a build log for code insight. */
   xcodeIndexBuild: boolean;
+  /** Extra javac arguments for projects built from their Project Structure. */
+  javacOptions: string;
 }
 
 export interface ConsoleSettingsValid {
@@ -218,6 +222,7 @@ export interface TerminalSettingsValid {
   shellPath: string;
   tabName: string;
   appTitleAsTabName: TerminalAppTitle;
+  keepSshTabName: boolean;
   audibleBell: boolean;
   closeOnExit: boolean;
   mouseReporting: boolean;
@@ -229,6 +234,7 @@ export interface TerminalSettingsValid {
   rightClickPaste: boolean;
   overrideIdeShortcuts: boolean;
   shellIntegration: boolean;
+  useProjectSdks: boolean;
   highlightHyperlinks: boolean;
   runCommandsUsingIde: boolean;
   optionAsMeta: boolean;
@@ -338,6 +344,7 @@ export const DEFAULT_WORKFLOW: WorkflowSettings = {
       inlineBlame: false,
       inlineBlameClickable: true,
       showBranchInProjectView: true,
+      showSyncDetailsInProjectView: false,
       syncBranchOperations: true,
       executable: "",
       cloneSubmodules: true,
@@ -403,9 +410,10 @@ export const DEFAULT_WORKFLOW: WorkflowSettings = {
     svn: { executable: "", interactive: true, useCustomConfigDir: false, configDir: "", branchConfigurations: {} },
   },
   build: {
-    openToolWindow: "always",
+    openToolWindow: "onError",
     focusToolWindow: "never",
     xcodeIndexBuild: true,
+    javacOptions: "",
   },
   console: {
     softWrap: false,
@@ -463,6 +471,7 @@ export const DEFAULT_WORKFLOW: WorkflowSettings = {
     shellPath: "",
     tabName: "Local",
     appTitleAsTabName: "running",
+    keepSshTabName: false,
     audibleBell: true,
     closeOnExit: true,
     mouseReporting: true,
@@ -472,6 +481,7 @@ export const DEFAULT_WORKFLOW: WorkflowSettings = {
     rightClickPaste: false,
     overrideIdeShortcuts: true,
     shellIntegration: true,
+    useProjectSdks: false,
     highlightHyperlinks: true,
     runCommandsUsingIde: true,
     optionAsMeta: false,
@@ -537,6 +547,7 @@ export function validateVcs(raw: unknown): VcsSettingsValid {
       inlineBlame: bool(g.inlineBlame, d.git.inlineBlame),
       inlineBlameClickable: bool(g.inlineBlameClickable, d.git.inlineBlameClickable),
       showBranchInProjectView: bool(g.showBranchInProjectView, d.git.showBranchInProjectView),
+      showSyncDetailsInProjectView: bool(g.showSyncDetailsInProjectView, d.git.showSyncDetailsInProjectView),
       syncBranchOperations: bool(g.syncBranchOperations, d.git.syncBranchOperations),
       executable: text(g.executable, d.git.executable).trim(),
       cloneSubmodules: bool(g.cloneSubmodules, d.git.cloneSubmodules),
@@ -639,6 +650,7 @@ export function validateBuild(raw: unknown): BuildSettingsValid {
     openToolWindow: oneOf(v.openToolWindow, when, d.openToolWindow),
     focusToolWindow: oneOf(v.focusToolWindow, when, d.focusToolWindow),
     xcodeIndexBuild: bool(v.xcodeIndexBuild, d.xcodeIndexBuild),
+    javacOptions: text(v.javacOptions, d.javacOptions),
   };
 }
 
@@ -737,6 +749,7 @@ export function validateTerminal(raw: unknown): TerminalSettingsValid {
     shellPath: text(v.shellPath, d.shellPath).trim(),
     tabName: nonEmpty(v.tabName, d.tabName),
     appTitleAsTabName: oneOf(v.appTitleAsTabName, ["running", "always", "off"] as const, d.appTitleAsTabName),
+    keepSshTabName: bool(v.keepSshTabName, d.keepSshTabName),
     audibleBell: bool(v.audibleBell, d.audibleBell),
     closeOnExit: bool(v.closeOnExit, d.closeOnExit),
     mouseReporting: bool(v.mouseReporting, d.mouseReporting),
@@ -746,6 +759,7 @@ export function validateTerminal(raw: unknown): TerminalSettingsValid {
     rightClickPaste: bool(v.rightClickPaste, d.rightClickPaste),
     overrideIdeShortcuts: bool(v.overrideIdeShortcuts, d.overrideIdeShortcuts),
     shellIntegration: bool(v.shellIntegration, d.shellIntegration),
+    useProjectSdks: bool(v.useProjectSdks, d.useProjectSdks),
     highlightHyperlinks: bool(v.highlightHyperlinks, d.highlightHyperlinks),
     runCommandsUsingIde: bool(v.runCommandsUsingIde, d.runCommandsUsingIde),
     optionAsMeta: bool(v.optionAsMeta, d.optionAsMeta),

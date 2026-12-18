@@ -1,4 +1,5 @@
 //! Java launch support: classpath / JDK resolution and the java-debug server (jdtls).
+pub mod bytecode;
 pub(crate) mod cache;
 
 use crate::Host;
@@ -16,6 +17,20 @@ use ide_core::{CancellationToken, IdeError, IdeResult, RequestId};
 use ide_lsp::jdtls::{JavaBuildStatus, JavaLaunchInfo};
 use ide_run::BuildPolicy;
 use std::path::{Path, PathBuf};
+
+/// The editor’s encoding for a single Java source, expressed as a Java charset name.
+pub(super) fn source_encoding(documents: &ide_workspace::Documents, file: &Path) -> String {
+    let label = match documents.by_path(file) {
+        Some(id) => documents.snapshot(id).map(|doc| doc.encoding),
+        None => documents.load_file(file).map(|loaded| loaded.encoding),
+    };
+    let encoding = label.ok().and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()));
+    match encoding.map_or("UTF-8", |encoding| encoding.name()) {
+        // `UTF-16` reads the byte order mark; the LE/BE charsets reject it.
+        "UTF-16LE" | "UTF-16BE" => "UTF-16".to_owned(),
+        name => name.to_owned(),
+    }
+}
 
 /// Cancellable with `cancel_request(request)`.
 /// Builds according to `policy`, then resolves the runtime (or test)
@@ -35,6 +50,7 @@ pub async fn java_resolve_launch(
     debug: bool,
     policy: BuildPolicy,
     request: RequestId,
+    include_provided: bool,
     on_event: Channel<BuildEvent>,
 ) -> IdeResult<JavaLaunchInfo> {
     // Resources a Gradle build filters or renames are processed by Gradle, replacing the language
@@ -44,7 +60,8 @@ pub async fn java_resolve_launch(
     let events: LaunchEvents = std::sync::Arc::new(move |event| {
         let _ = on_event.send(event);
     });
-    let result = resolve_launch(host, window, module, test, debug, policy, &cancel, Some(events)).await;
+    let result =
+        resolve_launch(host, window, module, test, debug, policy, include_provided, &cancel, Some(events)).await;
     host.end_request(request);
     result
 }
@@ -57,6 +74,7 @@ pub(crate) async fn resolve_launch(
     test: bool,
     debug: bool,
     policy: BuildPolicy,
+    include_provided: bool,
     cancel: &CancellationToken,
     events: Option<LaunchEvents>,
 ) -> IdeResult<JavaLaunchInfo> {
@@ -76,7 +94,18 @@ pub(crate) async fn resolve_launch(
             .map_err(|e| IdeError::internal(e.to_string()))??
     });
     if !project.lsp.java_served_by_jdtls(&module) {
-        return resolve_launch_without_jdtls(host, &project, module, scope, test, policy, cancel, events).await;
+        return resolve_launch_without_jdtls(
+            host,
+            &project,
+            module,
+            scope,
+            test,
+            policy,
+            include_provided,
+            cancel,
+            events,
+        )
+        .await;
     }
     let launches = project.java_launches.for_cache(&scope.cache);
     let prefer_maven = scope.settings.languages.java.maven.delegate_build;
@@ -106,7 +135,18 @@ pub(crate) async fn resolve_launch(
     };
     // A dependency-only POM has no Java project in jdtls, but is a valid launch classpath.
     if is_maven_aggregator(&scope.root, &model, &module) {
-        return resolve_launch_without_jdtls(host, &project, module, scope, test, policy, cancel, events).await;
+        return resolve_launch_without_jdtls(
+            host,
+            &project,
+            module,
+            scope,
+            test,
+            policy,
+            include_provided,
+            cancel,
+            events,
+        )
+        .await;
     }
     // A Maven or Gradle module is built by the IDE's Java build ([`served_by_service`]), unless
     // the launch debugs with java-debug, whose HotSwap reloads what jdtls compiles (ecj's
@@ -130,7 +170,18 @@ pub(crate) async fn resolve_launch(
                     }
                 };
                 let kind = build.then_some(build_kind);
-                build_with_service(&service, &data_dir, &scope, &model, &module, test, kind, &cancel, &on_event)
+                build_with_service(
+                    &service,
+                    &data_dir,
+                    &scope,
+                    &model,
+                    &module,
+                    test,
+                    kind,
+                    include_provided,
+                    &cancel,
+                    &on_event,
+                )
             })
             .await
             .map_err(|e| IdeError::internal(e.to_string()))??
@@ -245,7 +296,8 @@ pub(crate) async fn resolve_launch(
             // m2e runs inside jdtls on the server JDK and can resolve a different
             // Maven profile/classifier than the module build. Ask the same Maven
             // process that built the module for its runtime/test dependencies.
-            let maven_cp = compile::module_classpaths(root, &model, &probed, test, local_repo, cache, &cancel);
+            let maven_cp =
+                compile::module_classpaths(root, &model, &probed, test, include_provided, local_repo, cache, &cancel);
             merge_maven_launch_classpath(&mut class_paths, &mut info, maven_cp, &snapshotted)?;
         } else {
             append_unique_class_paths(&mut class_paths, std::mem::take(&mut info.class_paths));
@@ -296,16 +348,17 @@ fn build_with_service(
     module: &Path,
     test: bool,
     kind: Option<compile::BuildKind>,
+    include_provided: bool,
     cancel: &CancellationToken,
     on_event: &(dyn Fn(BuildEvent) + Sync),
 ) -> IdeResult<Option<LaunchOutputs>> {
     let service =
         ServiceBuild { service, data_dir, root: &scope.root, cache: &scope.cache, settings: &scope.settings, model };
     match kind {
-        Some(kind) => service.build(Target::Launch { module, test }, kind, cancel, on_event),
+        Some(kind) => service.build(Target::Launch { module, test, include_provided }, kind, cancel, on_event),
         // No build: the outputs of the last one, when there was one.
         None => Ok(service
-            .with(module, |build| build.recorded_launch(module, test))
+            .with(module, |build| build.recorded_launch(module, test, include_provided))
             .flatten()
             .map(|class_paths| LaunchOutputs { class_paths, ..Default::default() })),
     }
@@ -464,6 +517,7 @@ async fn resolve_launch_without_jdtls(
     scope: std::sync::Arc<workspace::Scope>,
     test: bool,
     policy: BuildPolicy,
+    include_provided: bool,
     cancel: &CancellationToken,
     events: Option<LaunchEvents>,
 ) -> IdeResult<JavaLaunchInfo> {
@@ -494,6 +548,7 @@ async fn resolve_launch_without_jdtls(
                     &module,
                     test,
                     (policy != BuildPolicy::NoBuild).then_some(kind),
+                    include_provided,
                     &cancel,
                     &on_event,
                 ) {
@@ -569,9 +624,17 @@ async fn resolve_launch_without_jdtls(
             || {
                 let local_repo = ide_sdk::apply::maven_local_repository(root, settings);
                 if aggregator && policy == BuildPolicy::NoBuild {
-                    compile::module_classpath_without_build(root, &model, &module, test, cache, &cancel)
+                    compile::module_classpath_without_build(
+                        root,
+                        &model,
+                        &module,
+                        test,
+                        include_provided,
+                        cache,
+                        &cancel,
+                    )
                 } else {
-                    compile::module_classpath(root, &model, &module, test, local_repo, cache, &cancel)
+                    compile::module_classpath(root, &model, &module, test, include_provided, local_repo, cache, &cancel)
                 }
             },
         )?;
@@ -985,6 +1048,21 @@ pub async fn java_debug_server(host: &Host, window: &str, module: PathBuf) -> Id
     let project = host.project(window)?;
     let module = project.root.join(module);
     project.lsp.java_debug_server(&module).await
+}
+
+/// The name jdtls imported `module`'s Java project under, from java-debug's main-class resolution
+/// (`main_class` picks among several); `None` when it found no main class to tell.
+#[command(trust = trusted)]
+pub async fn java_project_name(
+    host: &Host,
+    window: &str,
+    module: PathBuf,
+    main_class: Option<String>,
+) -> IdeResult<Option<String>> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    let module = project.root.join(module);
+    project.lsp.java_project_name(&module, main_class.as_deref()).await
 }
 
 /// Incremental build of the jdtls workspace serving `module` (e.g. before HotSwap).
@@ -2001,4 +2079,4 @@ fn java_string_literal(s: &str) -> String {
     out
 }
 
-ide_command::domain!(java: java_build_workspace, java_debug_adapter, java_debug_server, java_junit_runner, java_library_constants, java_resolve_launch);
+ide_command::domain!(java: java_build_workspace, java_debug_adapter, java_debug_server, java_junit_runner, java_library_constants, java_project_name, java_resolve_launch);

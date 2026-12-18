@@ -42,6 +42,7 @@ import {
   ToolSettings,
   useLanguageChoices,
 } from "./ServerSettings";
+import { runningServer, serverChoiceToggles, serverChoiceValue, VUE_HYBRID_SERVERS } from "./serverChoice";
 import { serverKey, type ServerEntry } from "./serverConfig";
 import {
   cancelInstall,
@@ -53,6 +54,7 @@ import {
   useTools,
   type InstallJob,
 } from "./store";
+import { downloadAllToolUpdates } from "./autoUpdate";
 import styles from "./LanguageServersPage.module.css";
 import { LOCALES, resolveLocale, tx, useI18n } from "@/platform/i18n";
 
@@ -93,16 +95,19 @@ function languageEntry(name: string, tools: ToolInfo[]): LanguageEntry {
   // When there is a primary server with fallbacks for this language, an additional
   // server (e.g. Ruff) does not satisfy that chain. Require >1 chain member in this
   // language so a shared server's alternatives from another language do not drop
-  // this language's standalone primary server (e.g. YAML + phpantom, Vue/CSS + vtsls).
+  // this language's standalone primary server (e.g. YAML + phpantom, CSS + vtsls).
   const serverNames = new Set(servers.map((t) => t.name));
   const alternatives = servers.filter((t) => t.alternatives.filter((a) => serverNames.has(a)).length > 1);
-  const primaryServers = alternatives.length ? alternatives : servers;
+  const required = name === "Vue" ? servers.filter((t) => VUE_HYBRID_SERVERS.has(t.name)) : [];
+  const primaryServers = required.length ? required : alternatives.length ? alternatives : servers;
   const debuggers = tools.filter((t) => t.kind === "debugger");
   const noServer = primaryServers.length > 0 && !primaryServers.some(available);
   const noDebugger = debuggers.length > 0 && !debuggers.some(available);
-  const missing = [noServer && firstToInstall(primaryServers), noDebugger && firstToInstall(debuggers)].filter(
-    (t): t is ToolInfo => !!t,
-  );
+  const missing = [
+    ...required.filter((t) => !available(t)),
+    !required.length && noServer && firstToInstall(primaryServers),
+    noDebugger && firstToInstall(debuggers),
+  ].filter((t): t is ToolInfo => !!t);
   const state = !missing.length ? "ready" : noServer && (noDebugger || !debuggers.length) ? "none" : "partial";
   return { name, tools, missing, state };
 }
@@ -337,17 +342,12 @@ function ServerChoice({
   );
   const label = common.length ? tx`Language server for ${common.join(", ")}` : tx("Language server");
   const enabled = names.filter((n) => servers[n]?.enabled !== false);
-  const value =
-    enabled.length === names.length
-      ? "auto"
-      : enabled.length === 0
-        ? "none"
-        : enabled.length === 1
-          ? enabled[0]!
-          : null;
-  const running = members.find((t) => enabled.includes(t.name) && t.status !== "missing");
+  const value = serverChoiceValue(names, servers);
+  const running = runningServer(members, enabled);
+  const missing = members.find((t) => t.name === value && t.status === "missing");
+  const warningId = useId();
   const choose = (choice: string) => {
-    for (const n of names) setServerEnabled(form, n, choice === "auto" || choice === n);
+    for (const { name, enabled: on } of serverChoiceToggles(names, choice)) setServerEnabled(form, name, on);
   };
   const order = members.map((t) => shortName(t, common)).join(" → ");
   const extra = (choice: "auto" | "none", text: string, hint: string) => (
@@ -377,15 +377,29 @@ function ServerChoice({
           <Radio
             name={group}
             checked={value === t.name}
-            onChange={() => choose(t.name)}
+            onChange={() => {
+              choose(t.name);
+              table.onSelect(t.name);
+            }}
             aria-label={tx`Use only ${t.displayName}`}
+            aria-describedby={t === missing ? warningId : undefined}
           />
         )}
         trailing={(t) =>
-          t === running && (
+          t === running ? (
             <span className={clsx(styles.tag, styles.runTag)}>
               <T>In use</T>
             </span>
+          ) : (
+            t === missing && (
+              <span
+                id={warningId}
+                className={styles.warnTag}
+                title={tx(t.installHint ?? t.unavailableReason ?? undefined)}
+              >
+                <T>No server in this group will run</T>
+              </span>
+            )
           )
         }
         before={extra("auto", tx("Automatic"), tx`First available: ${order}`)}
@@ -653,7 +667,9 @@ function LanguageDetails({
 }
 
 export function LanguageServersPage() {
-  const { tools, loaded, loading, error, checkingUpdates } = useTools();
+  const { tools, loaded, loading, error, checkingUpdates, updates } = useTools();
+  const [downloadingUpdates, setDownloadingUpdates] = useState(false);
+  const canDownload = tools.some((tool) => updates[tool.name] && tool.installMethod !== "npm");
   const form = useSettingsForm();
   const [query, setQuery] = useState("");
   const [needsSetup, setNeedsSetup] = useState(false);
@@ -803,6 +819,16 @@ export function LanguageServersPage() {
             }}
           />
         )}
+        <IconButton
+          icon="download"
+          size="small"
+          title={canDownload ? "Download Release Updates" : "No updates to download"}
+          disabled={!canDownload || downloadingUpdates}
+          onClick={() => {
+            setDownloadingUpdates(true);
+            void downloadAllToolUpdates().finally(() => setDownloadingUpdates(false));
+          }}
+        />
         <IconButton
           icon="filter"
           size="small"

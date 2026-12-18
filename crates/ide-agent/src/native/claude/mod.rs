@@ -243,10 +243,13 @@ struct State {
     chosen: Vec<(String, String)>,
     tr: Translator,
     turn: Option<Turn>,
+    /// Claude is working without a client prompt to own the turn.
+    autonomous: bool,
     /// A stop that came while no turn ran.
     cancel_at: Option<Instant>,
     /// When the usage limit the CLI last reported as reached resets.
     limit_resets_ms: Option<f64>,
+    subscription: Option<String>,
     terminal_only: Vec<String>,
     titled: bool,
     /// A title is being read or generated.
@@ -492,8 +495,10 @@ impl Shim {
                 chosen: Vec::new(),
                 tr: Translator::new(id, cwd.clone(), self.subagents.load(Ordering::Acquire)),
                 turn: None,
+                autonomous: false,
                 cancel_at: None,
                 limit_resets_ms: None,
+                subscription: None,
                 terminal_only: Vec::new(),
                 titled: false,
                 titling: false,
@@ -520,7 +525,7 @@ impl Shim {
         cmd.current_dir(&self.config.cwd)
             .envs(ide_core::process::shell_env_in(&self.config.cwd))
             .envs(self.config.env.iter().map(|(key, value)| (key, value)));
-        ide_core::process::prepare(&mut cmd);
+        ide_core::process::prepare_tool(&mut cmd, None);
         let out = cmd.arg("--version").output().ok()?;
         let text = ide_core::output_encoding::decode_tool_output(&out.stdout);
         text.split_whitespace().next().filter(|v| out.status.success() && !v.is_empty()).map(str::to_owned)
@@ -667,6 +672,16 @@ impl Shim {
                 let session = self.session(&params)?;
                 session.steer(params.get("prompt").cloned().unwrap_or_default()).map_err(invalid)?;
                 Ok(json!({}))
+            }
+            "_openidea/usage_limits" => {
+                let session = self.session(&params)?;
+                let proc = session.st.lock().proc.clone().ok_or_else(|| internal("Claude Code is not running"))?;
+                let response = rt
+                    .block_on(proc.control(json!({"subtype": "get_usage", "skip_behaviors": true})))
+                    .map_err(internal)?;
+                let mut update = translate::usage_limits(&response);
+                update["plan"] = json!(session.st.lock().subscription);
+                Ok(update)
             }
             "_openidea/context_usage" => {
                 let session = self.session(&params)?;
@@ -961,6 +976,7 @@ impl Session {
         let applied = proc.control(json!({ "subtype": "get_settings" })).await.unwrap_or_default();
         let chosen = {
             let mut st = self.st.lock();
+            st.subscription = init.pointer("/account/subscriptionType").and_then(Value::as_str).map(str::to_owned);
             st.settings = Settings::from_cli(&init, &applied);
             st.settings.no_bypass = no_bypass;
             st.proc = Some(proc.clone());
@@ -1107,16 +1123,13 @@ impl Session {
     fn cancel(&self) {
         let proc = {
             let mut st = self.st.lock();
-            match st.turn.as_mut() {
-                Some(t) => {
-                    t.cancelled = true;
-                    st.proc.clone()
-                }
-                None => {
-                    st.cancel_at = Some(Instant::now());
-                    None
-                }
+            if let Some(turn) = st.turn.as_mut() {
+                turn.cancelled = true;
+            } else if !st.autonomous {
+                st.cancel_at = Some(Instant::now());
+                return;
             }
+            st.proc.clone()
         };
         if let (Some(proc), Some(shim)) = (proc, self.shim()) {
             shim.rt.spawn(async move {
@@ -1221,6 +1234,17 @@ impl Session {
         {
             let mut st = self.st.lock();
             let st = &mut *st;
+            if st.turn.is_none()
+                && let Some(running) = autonomous_state(&msg)
+                && running != st.autonomous
+            {
+                st.autonomous = running;
+                let state = if running { "running" } else { "idle" };
+                updates.push(Update {
+                    session: self.id.clone(),
+                    update: json!({ "sessionUpdate": SESSION_STATE_UPDATE, "state": state }),
+                });
+            }
             match kind {
                 "system" => match msg.get("subtype").and_then(Value::as_str) {
                     Some("compact_boundary") => {
@@ -1257,11 +1281,6 @@ impl Session {
                         if state == Some("idle") && st.turn.as_ref().is_some_and(|t| t.cancelled) {
                             // A stopped turn whose result never came (stopped before it started).
                             finished = st.turn.take().map(|t| (t, TurnEnd::Stop("cancelled")));
-                        } else if let Some(state) = autonomous_state(&msg, st.turn.is_some()) {
-                            updates.push(Update {
-                                session: self.id.clone(),
-                                update: json!({ "sessionUpdate": SESSION_STATE_UPDATE, "state": state }),
-                            });
                         }
                     }
                     _ => updates.extend(st.tr.on_message(&msg)),
@@ -1271,7 +1290,10 @@ impl Session {
                     if info.get("status").and_then(Value::as_str) == Some("rejected") {
                         st.limit_resets_ms = info.get("resetsAt").and_then(Value::as_f64).map(|s| s * 1000.0);
                     }
-                    updates.extend(st.tr.on_rate_limit(&info));
+                    if let Some(mut report) = st.tr.on_rate_limit(&info) {
+                        report.update["plan"] = json!(st.subscription);
+                        updates.push(report);
+                    }
                 }
                 "command_lifecycle" => {
                     let uuid = msg.get("command_uuid").and_then(Value::as_str);
@@ -1571,15 +1593,20 @@ fn join_answers(items: &[&str]) -> String {
         .join(", ")
 }
 
-/// The state a session without a client prompt reported: an autonomous turn the agent
-/// started itself (a background task woke it), or its end.
-fn autonomous_state(msg: &Value, turn_active: bool) -> Option<&'static str> {
-    if turn_active {
+/// Some CLI versions omit `session_state_changed`. A background notification alone
+/// needn't wake Claude, but a new model request does. Its result also ends a stopped turn.
+fn autonomous_state(msg: &Value) -> Option<bool> {
+    if msg.get("parent_tool_use_id").is_some_and(|id| !id.is_null()) {
         return None;
     }
-    match msg.get("state").and_then(Value::as_str) {
-        Some("running") => Some("running"),
-        Some("idle") => Some("idle"),
+    match (msg["type"].as_str()?, msg["subtype"].as_str()) {
+        ("system", Some("session_state_changed")) => match msg["state"].as_str()? {
+            "running" => Some(true),
+            "idle" => Some(false),
+            _ => None,
+        },
+        ("system", Some("status")) if msg["status"] == "requesting" => Some(true),
+        ("result", _) if msg["origin"]["kind"] != "human" => Some(false),
         _ => None,
     }
 }

@@ -343,6 +343,20 @@ describe("Dialog chrome", () => {
     expect(onResizedCenter).toHaveBeenCalledExactlyOnceWith({ w: 400, h: 360 });
   });
 
+  it("fits a modeless dialog back inside the host window after it narrows", () => {
+    render(
+      <Dialog open title="Backup results" modeless resizable="both" onClose={() => {}}>
+        <button>Retry</button>
+      </Dialog>,
+    );
+    const dialog = screen.getByRole("dialog");
+    vi.spyOn(dialog, "getBoundingClientRect").mockReturnValue(new DOMRect(-28, 50, 320, 200));
+
+    fireEvent(window, new Event("resize"));
+
+    expect(dialog.style.translate).toBe("28px 0px");
+  });
+
   it("marks data-resized when opened with initialSize", () => {
     render(
       <Dialog
@@ -484,6 +498,15 @@ describe("Dialog keyboard", () => {
 });
 
 describe("Dialog focus containment", () => {
+  it("takes focus itself if the requested initial target cannot be focused", () => {
+    render(
+      <Dialog open title="Commit" onClose={() => {}}>
+        <div data-autofocus />
+      </Dialog>,
+    );
+    expect(document.activeElement).toBe(screen.getByRole("dialog"));
+  });
+
   it.each(["Enter", "Escape"])("keeps deferred editor focus out and restores it after %s", async (key) => {
     const editor = document.createElement("textarea");
     document.body.append(editor);

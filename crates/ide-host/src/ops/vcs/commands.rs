@@ -31,14 +31,14 @@ fn external_log_of(host: &Host, window: &str, path: &Path) -> Option<std::sync::
 }
 
 #[derive(Deserialize)]
-struct RevisionTarget {
-    repo: PathBuf,
-    revision: String,
-    path: PathBuf,
+pub(super) struct RevisionTarget {
+    pub(super) repo: PathBuf,
+    pub(super) revision: String,
+    pub(super) path: PathBuf,
 }
 
 /// Decodes the `{repo, revision, path}` a `git-revision:` URI carries.
-fn revision_target(uri: &str) -> IdeResult<RevisionTarget> {
+pub(super) fn revision_target(uri: &str) -> IdeResult<RevisionTarget> {
     let encoded = uri
         .strip_prefix("git-revision:")
         .and_then(|s| s.split('/').next())
@@ -63,9 +63,10 @@ pub fn revision_blob_path(uri: &str) -> IdeResult<PathBuf> {
     Ok(target.repo.join(&target.path))
 }
 
-/// Immutable Git objects exposed through the editor's ordinary read-only VFS.
-/// `encoding` re-decodes the blob with it ("Reload with Encoding") instead of
-/// the project's detection.
+/// A file at a revision exposed through the editor's ordinary read-only VFS; one
+/// whose revision moves is read again, see [`super::RevisionDocuments`].
+/// `encoding` re-decodes the blob with it ("Reload with Encoding") instead of the
+/// project's detection.
 pub async fn revision_virtual_document(
     host: &Host,
     window: &str,
@@ -90,6 +91,14 @@ pub async fn revision_virtual_document(
     })
 }
 
+/// Reads the open revision documents of a revision that moves again (a diff's Refresh), as a
+/// repository change does, and returns once that read is done.
+#[command(trust = always)]
+pub async fn vcs_refresh_revision_documents(host: &Host, window: &str) -> IdeResult<()> {
+    host.project(window)?.revision_documents.refresh().await;
+    Ok(())
+}
+
 /// Revision text with the charset it was decoded with and whether a matching
 /// BOM was stripped; `None` when the file is absent at the revision.
 async fn revision_text(
@@ -102,43 +111,49 @@ async fn revision_text(
     let project = host.project(window).ok();
     let external = external_log_of(host, window, path);
     let (path, rev, encoding) = (path.to_path_buf(), rev.to_owned(), encoding.map(str::to_owned));
-    blocking(move || {
-        fn with_repo<T>(
-            project: &Option<std::sync::Arc<Project>>,
-            external: &Option<std::sync::Arc<ide_vcs::Repo>>,
-            path: &Path,
-            f: impl FnOnce(&dyn Backend) -> IdeResult<T>,
-        ) -> IdeResult<T> {
-            match project {
-                Some(project) => project.with_log_backend_of(path, f),
-                None => f(external
-                    .as_ref()
-                    .ok_or_else(|| ide_core::IdeError::unavailable("external Git log is not open"))?
-                    .as_ref()),
-            }
+    blocking(move || read_revision(project.as_deref(), external.as_deref(), &path, &rev, encoding.as_deref())).await
+}
+
+/// [`revision_text`] on the calling thread, which may block: from the project's
+/// repositories and working copies, else from `external`.
+pub(super) fn read_revision(
+    project: Option<&Project>,
+    external: Option<&ide_vcs::Repo>,
+    path: &Path,
+    rev: &str,
+    encoding: Option<&str>,
+) -> IdeResult<Option<(String, &'static encoding_rs::Encoding, bool)>> {
+    fn with_repo<T>(
+        project: Option<&Project>,
+        external: Option<&ide_vcs::Repo>,
+        path: &Path,
+        f: impl FnOnce(&dyn Backend) -> IdeResult<T>,
+    ) -> IdeResult<T> {
+        match project {
+            Some(project) => project.with_log_backend_of(path, f),
+            None => f(external.ok_or_else(|| ide_core::IdeError::unavailable("external Git log is not open"))?),
         }
-        let (text_encoding, charset) = match &encoding {
-            Some(label) => {
-                let charset = encoding_rs::Encoding::for_label(label.trim().as_bytes())
-                    .ok_or_else(|| ide_core::IdeError::invalid(format!("unknown encoding {label:?}")))?;
-                (ide_vcs::TextEncoding::from(charset), charset)
+    }
+    let (text_encoding, charset) = match encoding {
+        Some(label) => {
+            let charset = encoding_rs::Encoding::for_label(label.trim().as_bytes())
+                .ok_or_else(|| ide_core::IdeError::invalid(format!("unknown encoding {label:?}")))?;
+            (ide_vcs::TextEncoding::from(charset), charset)
+        }
+        None => match project {
+            Some(project) => {
+                let text_encoding = project.vcs_encoding(path, Some(rev))?;
+                (text_encoding, text_encoding.charset)
             }
-            None => match &project {
-                Some(project) => {
-                    let text_encoding = project.vcs_encoding(&path, Some(&rev))?;
-                    (text_encoding, text_encoding.charset)
-                }
-                None => (ide_vcs::TextEncoding::from(encoding_rs::UTF_8), encoding_rs::UTF_8),
-            },
-        };
-        let bytes = with_repo(&project, &external, &path, |r| r.file_bytes_at(&path, Some(&rev)))?;
-        let Some(bytes) = bytes else { return Ok(None) };
-        let has_bom = encoding_rs::Encoding::for_bom(&bytes).is_some_and(|(enc, _)| enc == charset);
-        let text =
-            with_repo(&project, &external, &path, |r| r.file_at(&path, Some(&rev), text_encoding))?.unwrap_or_default();
-        Ok(Some((text, charset, has_bom)))
-    })
-    .await
+            None => (ide_vcs::TextEncoding::from(encoding_rs::UTF_8), encoding_rs::UTF_8),
+        },
+    };
+    let Some(bytes) = with_repo(project, external, path, |r| r.file_bytes_at(path, Some(rev)))? else {
+        return Ok(None);
+    };
+    let has_bom = encoding_rs::Encoding::for_bom(&bytes).is_some_and(|(enc, _)| enc == charset);
+    let text = with_repo(project, external, path, |r| r.file_at(path, Some(rev), text_encoding))?.unwrap_or_default();
+    Ok(Some((text, charset, has_bom)))
 }
 impl LogAccess {
     fn new(host: &Host, window: &str, at: Option<&Path>) -> Self {
@@ -570,8 +585,8 @@ pub enum PatchSource {
     Staging { entries: Vec<StagingPatchEntry>, reverse: bool },
     /// Changes made by these commits (oldest first).
     Commits { commits: Vec<String>, reverse: bool },
-    /// Selected files between two revisions, including both paths of a rename.
-    Revisions { before: String, after: String, paths: Vec<PathBuf> },
+    /// Selected files between revisions. A null endpoint denotes the working tree.
+    Revisions { before: Option<String>, after: Option<String>, paths: Vec<PathBuf> },
 }
 
 fn patch_export_base(project: &Project, base: PathBuf) -> IdeResult<PathBuf> {
@@ -665,6 +680,21 @@ fn unavailable_vcs_root(root: &Path) -> VcsRoot {
         resolved_conflicts: Vec::new(),
         unavailable: true,
     }
+}
+
+/// Retry for unavailable repositories: drops the linked worktrees Git removed while the project
+/// knew them; a repository that is only unreachable stays and comes back by itself.
+#[command(trust = always)]
+pub async fn vcs_refresh_roots(host: &Host, window: &str) -> IdeResult<()> {
+    let project = host.project(window)?;
+    blocking(move || {
+        let dropped = project.retry_repositories();
+        if !dropped.is_empty() {
+            project.refresh_detected_roots();
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// The project's repositories, the primary one first.
@@ -3120,7 +3150,7 @@ pub async fn vcs_create_patch(
                 export_patch(r.create_commits_patch(&commits, reverse)?, r.root(), base)
             }),
             PatchSource::Revisions { before, after, paths } => project.with_repo_at(repo.as_deref(), |r| {
-                export_patch(r.create_revisions_patch(&before, &after, &paths)?, r.root(), base)
+                export_patch(r.create_comparison_patch(before.as_deref(), after.as_deref(), &paths)?, r.root(), base)
             }),
         }
     })
@@ -3643,6 +3673,42 @@ pub async fn vcs_backend_changelist_create(
     .await
 }
 
+#[command(trust = trusted)]
+pub async fn vcs_backend_changelist_edit(
+    host: &Host,
+    window: &str,
+    repo: Option<PathBuf>,
+    id: String,
+    name: String,
+    comment: String,
+) -> IdeResult<()> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    blocking(move || {
+        project.with_backend_at(repo.as_deref(), |b| b.edit_changelist(&id, &name, &comment))?;
+        project.vcs_changed();
+        Ok(())
+    })
+    .await
+}
+
+#[command(trust = trusted)]
+pub async fn vcs_backend_changelist_delete(
+    host: &Host,
+    window: &str,
+    repo: Option<PathBuf>,
+    id: String,
+) -> IdeResult<()> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    blocking(move || {
+        project.with_backend_at(repo.as_deref(), |b| b.delete_changelist(&id))?;
+        project.vcs_changed();
+        Ok(())
+    })
+    .await
+}
+
 /// Moves `paths` to changelist `id` of the working copy each belongs to.
 #[command(trust = trusted)]
 pub async fn vcs_backend_changelist_move(host: &Host, window: &str, paths: Vec<PathBuf>, id: String) -> IdeResult<()> {
@@ -3753,6 +3819,8 @@ ide_command::domain!(
     vcs_branches,
     vcs_backend_changelists,
     vcs_backend_changelist_create,
+    vcs_backend_changelist_edit,
+    vcs_backend_changelist_delete,
     vcs_backend_changelist_move,
     vcs_changelists_load,
     vcs_changelists_save,
@@ -3835,6 +3903,7 @@ ide_command::domain!(
     vcs_rebase_with,
     vcs_rebase_with_editor,
     vcs_rebase_editor_reply,
+    vcs_refresh_revision_documents,
     vcs_has_commit,
     vcs_remote,
     vcs_default_push_target,
@@ -3853,6 +3922,7 @@ ide_command::domain!(
     vcs_reword,
     vcs_extract_commit_changes,
     vcs_roots,
+    vcs_refresh_roots,
     vcs_detected_roots,
     vcs_shelf_delete,
     vcs_shelf_diff,

@@ -401,6 +401,11 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
         )}
         <Composer
           id={HOME}
+          optimization={
+            !compareActive && !remote && project?.trusted !== false && provider?.installed && !unavailableModel
+              ? { provider: provider.id, config }
+              : undefined
+          }
           mentions={mentions}
           className={docked ? undefined : styles.composer}
           autoFocus={shown}
@@ -637,7 +642,7 @@ export function HomeEditor({ docked = false, input }: { docked?: boolean; input?
               }))}
               onChange={(path) => {
                 setSelected(path);
-                updateDraft({ base: null, worktreePath: null });
+                updateDraft({ projectRoot: path });
               }}
             />
           ) : projectLabel ? (

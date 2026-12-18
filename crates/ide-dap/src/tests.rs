@@ -131,6 +131,7 @@ struct Script {
     child_request: Option<Value>,
     ignore_configuration_done: bool,
     source_path: Option<String>,
+    library_frame: Option<Value>,
     /// Fail each `stackTrace` request whose frames include this one (java-debug, one frame's source lookup throwing).
     failing_frame: Option<u64>,
     /// Report this process id in the adapter's `process` event (the program being debugged).
@@ -233,6 +234,7 @@ impl Default for Script {
             child_request: None,
             ignore_configuration_done: false,
             source_path: None,
+            library_frame: None,
             failing_frame: None,
             debuggee_pid: None,
             java_process_id: false,
@@ -534,9 +536,11 @@ async fn fake_adapter<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(stream
                 send!(json!({"type": "event", "event": "output", "body": {"category": "stdout", "output": "hello\n"}}));
                 let two_threads =
                     script.java_resume_during_request.as_ref().is_some_and(|(command, _)| *command == "variables");
-                send!(
-                    json!({"type": "event", "event": "stopped", "body": {"reason": "breakpoint", "threadId": 1, "allThreadsStopped": !two_threads}})
-                );
+                let mut stop = json!({"reason": "breakpoint", "threadId": 1, "allThreadsStopped": !two_threads});
+                if script.library_frame.is_some() {
+                    stop["hitBreakpointIds"] = json!([1]);
+                }
+                send!(json!({"type": "event", "event": "stopped", "body": stop}));
                 if two_threads {
                     send!(
                         json!({"type": "event", "event": "stopped", "body": {"reason": "breakpoint", "threadId": 2, "allThreadsStopped": false}})
@@ -570,6 +574,13 @@ async fn fake_adapter<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(stream
                 } else {
                     ok!(msg, json!({"threads": [{"id": 1, "name": "MainThread"}]}));
                 }
+            }
+            "source" => ok!(msg, json!({"content": "package demo; public class OrderBook {}"})),
+            "stackTrace" if let Some(frame) = &script.library_frame => {
+                ok!(
+                    msg,
+                    json!({"stackFrames": [frame, {"id": 11, "name": "App.main", "line": 6, "source": {"path": "/p/App.java"}}]})
+                );
             }
             "stackTrace" if let Some(bad) = script.failing_frame => {
                 let start = msg["arguments"]["startFrame"].as_u64().unwrap();
@@ -1232,6 +1243,79 @@ async fn run_in_terminal_answers_cursor_position_queries() {
         })
         .collect();
     assert!(!output.contains("\x1b[6n"), "{output:?}");
+}
+
+/// java-analyzer starts the JVM through `runInTerminal`, with the classpath it shortened (an
+/// `@argfile` or a manifest jar): the console shows that line, not the one the launch planned.
+#[tokio::test]
+async fn java_analyzer_echo_is_the_command_line_actually_run() {
+    #[cfg(unix)]
+    let program: Vec<String> = vec!["sh".into(), "-c".into(), "echo started".into()];
+    #[cfg(windows)]
+    let program: Vec<String> = vec!["cmd".into(), "/c".into(), "echo started".into()];
+    let h = harness(Script { run_in_terminal: Some(program.clone()), ..Script::default() });
+    h.start(LaunchConfig {
+        adapter: crate::adapter::JAVA_ANALYZER.into(),
+        extra_json: Some(r#"{"__launchEcho": "java -cp a.jar;b.jar;c.jar Main"}"#.into()),
+        ..config()
+    })
+    .await
+    .unwrap();
+    h.wait_event(|e| matches!(e, DebugEvent::Output { output, .. } if output.contains("started"))).await;
+    let console: Vec<String> = h
+        .events
+        .lock()
+        .iter()
+        .filter_map(|e| match e {
+            IdeEvent::Debug { event: DebugEvent::Output { category, output }, .. } if category == "console" => {
+                Some(output.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    let shown = crate::session::command_line_text(&program[0], &program[1..]);
+    assert_eq!(console, [format!("{shown}\n")]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn java_analyzer_echo_survives_failure_before_run_in_terminal() {
+    let h = harness(Script { startup_error: Some("could not launch JVM"), ..Script::default() });
+    let error = h
+        .start(LaunchConfig {
+            adapter: crate::adapter::JAVA_ANALYZER.into(),
+            extra_json: Some(r#"{"__launchEcho": "java -cp x Main"}"#.into()),
+            ..config()
+        })
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("could not launch JVM"), "{error}");
+    assert!(h.events.lock().iter().any(|e| matches!(
+        e,
+        IdeEvent::Debug { event: DebugEvent::Output { category, output }, .. }
+            if category == "console" && output == "java -cp x Main\n"
+    )));
+}
+
+/// An adapter that starts the program itself (java-debug) prints the planned line at once.
+#[tokio::test]
+async fn launch_echo_of_other_adapters_is_printed_at_start() {
+    let h = harness(Script::default());
+    h.start(LaunchConfig { extra_json: Some(r#"{"__launchEcho": "java -cp x Main"}"#.into()), ..config() })
+        .await
+        .unwrap();
+    h.wait_event(|e| matches!(e, DebugEvent::Output { category, output } if category == "console" && output == "java -cp x Main\n"))
+        .await;
+}
+
+#[test]
+fn command_line_text_quotes_like_the_frontend() {
+    use crate::session::command_line_text;
+    let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    assert_eq!(
+        command_line_text("C:\\Program Files\\Java\\bin\\java.exe", &args(&["@C:\\t\\cp.argfile", "Main"])),
+        "\"C:\\\\Program Files\\\\Java\\\\bin\\\\java.exe\" @C:\\t\\cp.argfile Main"
+    );
+    assert_eq!(command_line_text("java", &args(&["", "a \"b\""])), "java \"\" \"a \\\"b\\\"\"");
 }
 
 #[test]
@@ -2849,6 +2933,42 @@ async fn java_windows_source_paths_for_launch_and_attach() {
             h.manager.stop(id).await.unwrap();
         }
     }
+}
+
+#[tokio::test]
+async fn library_frame_follows_the_hit_breakpoint_and_steps_on_its_own_thread() {
+    let frame = json!({"id": 10, "name": "OrderBook.place", "line": 14, "presentationHint": "subtle"});
+    let h = harness(Script { library_frame: Some(frame), ..Script::default() });
+    let file = PathBuf::from("/cache/java-analyzer/sources/src/1234567890abcdef/demo/OrderBook.java");
+    h.manager.set_breakpoints(&h.owner.key, file.clone(), vec![bp(13)]).await.unwrap();
+    let id = h.start(LaunchConfig { adapter: "java-analyzer".into(), ..config() }).await.unwrap();
+    h.wait_event(|e| matches!(e, DebugEvent::Stopped { .. })).await;
+    let frames = h.manager.stack_trace(id, 1).await.unwrap();
+    assert_eq!(frames[0].path.as_deref(), Some(file.as_path()));
+    assert_eq!(frames[0].line, 13);
+    assert!(frames[1].path.as_deref().unwrap().ends_with("App.java"));
+    assert!(h.manager.stack_trace(id, 2).await.unwrap()[0].path.is_none());
+    h.manager.step(id, 1, StepKind::Over).await.unwrap();
+    h.wait_event(|e| matches!(e, DebugEvent::Stopped { reason, .. } if reason == "step")).await;
+    assert_eq!(h.manager.stack_trace(id, 1).await.unwrap()[0].path.as_deref(), Some(file.as_path()));
+    h.manager.stop(id).await.unwrap();
+}
+
+#[tokio::test]
+async fn library_frame_without_a_breakpoint_reads_the_referenced_source_once() {
+    let frame = json!({"id": 10, "name": "OrderBook.place", "line": 14,
+        "source": {"name": "OrderBook.java", "sourceReference": 7, "origin": "orders-sources.jar"}});
+    let h = harness(Script { library_frame: Some(frame), ..Script::default() });
+    let id = h.start(LaunchConfig { adapter: "java-analyzer".into(), ..config() }).await.unwrap();
+    h.wait_event(|e| matches!(e, DebugEvent::Stopped { .. })).await;
+    let frames = h.manager.stack_trace(id, 1).await.unwrap();
+    let path = frames[0].path.as_deref().unwrap();
+    assert!(path.ends_with("OrderBook.java"));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "package demo; public class OrderBook {}");
+    assert_eq!(h.manager.stack_trace(id, 1).await.unwrap()[0].path, frames[0].path);
+    assert_eq!(requests(&h, "source").len(), 1);
+    assert_eq!(h.request("source")["arguments"]["sourceReference"], 7);
+    h.manager.stop(id).await.unwrap();
 }
 
 #[tokio::test]

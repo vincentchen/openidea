@@ -38,11 +38,14 @@ import {
   acceptsEditorDrop,
   dropOnEditor,
   editorDropAllowsSplit,
+  leaveEditorDrop,
+  overEditorDrop,
   getFileDecoration,
   prepareMenuGroups,
   textEditorWrapperFor,
   EditorShownProvider,
   EditorTabIdProvider,
+  editorTabViewTitle,
   useContributions,
   useEditorGroupPanels,
   useFileDecorations,
@@ -73,6 +76,7 @@ import {
   registerDropTarget,
   useSelectionVisibility,
   FILES_DRAG,
+  type MenuItem,
   type TabItem,
   type TabsDnd,
 } from "@/ui";
@@ -147,7 +151,7 @@ function EmptyEditorArea() {
       accepts: (type, data) => type === EDITOR_TAB_MIME || type === FILES_DRAG || acceptsEditorDrop(type, data),
       over: (data) => setOver(data.type !== FILES_DRAG || droppedFiles(data.payload).length > 0),
       leave: () => setOver(false),
-      drop: (data) => {
+      drop: (data, x, y) => {
         setOver(false);
         const paneId = Object.keys(useTabs.getState().panes)[0];
         if (!paneId) return;
@@ -156,7 +160,7 @@ function EmptyEditorArea() {
           return;
         }
         if (data.type !== EDITOR_TAB_MIME) {
-          dropOnEditor(data, { paneId, zone: "center", index: 0 });
+          dropOnEditor(data, { paneId, zone: "center", index: 0, x, y });
           return;
         }
         const p = parseTabPayload(data.payload);
@@ -373,7 +377,7 @@ function PaneView({ paneId }: { paneId: string }) {
     // A kind's tab tint comes from its own store (a data source's colour), which the tab
     // state knows nothing about: `tintRevision` says it moved.
     void tintRevision;
-    const names = tabs.map((t) => tabTitle(t.input, kinds));
+    const names = tabs.map((t) => editorTabViewTitle(t.id, t.input) ?? tabTitle(t.input, kinds));
     return tabs.map((t, i) => {
       const origin = t.input.kind === "file" ? origins[i] : null;
       const rawName = names[i]!;
@@ -493,8 +497,8 @@ function PaneView({ paneId }: { paneId: string }) {
         const p = parseTabPayload(raw);
         if (p) ctrl.moveTab(p.paneId, p.tabId, paneId, index + offset, pin);
       },
-      onExternalDrop: (data, index) => {
-        dropOnEditor(data, { paneId, zone: "center", index: index + offset, pinned: pin });
+      onExternalDrop: (data, index, x, y) => {
+        dropOnEditor(data, { paneId, zone: "center", index: index + offset, pinned: pin, x, y });
       },
       onDropOutside: dropOutside,
     });
@@ -516,8 +520,12 @@ function PaneView({ paneId }: { paneId: string }) {
           setDropZone(
             data.type === EDITOR_TAB_MIME || editorDropAllowsSplit(data.type, data) ? zoneAt(x, y) : "center",
           );
+        overEditorDrop(data, { paneId, zone: zoneAt(x, y), x, y });
       },
-      leave: () => setDropZone(null),
+      leave: () => {
+        setDropZone(null);
+        leaveEditorDrop();
+      },
       drop: (data, x, y) => {
         const zone = zoneAt(x, y);
         setDropZone(null);
@@ -527,7 +535,13 @@ function PaneView({ paneId }: { paneId: string }) {
         }
         if (data.type !== EDITOR_TAB_MIME) {
           const target = useTabs.getState().panes[paneId];
-          dropOnEditor(data, { paneId, zone, ...(zone === "center" ? { index: target?.tabs.length ?? 0 } : {}) });
+          dropOnEditor(data, {
+            paneId,
+            zone,
+            x,
+            y,
+            ...(zone === "center" ? { index: target?.tabs.length ?? 0 } : {}),
+          });
           return;
         }
         const p = parseTabPayload(data.payload);
@@ -842,11 +856,36 @@ function EditorTabActions({ paneId, tab }: { paneId: string; tab: Tab }) {
   const phone = useFormFactor((s) => s.formFactor === "phone");
   const touch = useFormFactor((s) => s.touch);
   const editing = useTouchEditing((s) => s.editing);
+  const text = isTextInput(tab.input);
+  const items: MenuItem[] = [];
+  if (open) {
+    if (phone && text) {
+      if (editing) {
+        const history = (action: string) => {
+          ctrl.focus();
+          void executeAction(action);
+        };
+        items.push(
+          { label: "Undo", run: () => history("edit.undo") },
+          { label: "Redo", run: () => history("edit.redo") },
+        );
+      }
+      items.push(
+        { kind: "action", action: "find.inFile" },
+        { kind: "action", action: "find.replaceInFile" },
+        { kind: "action", action: "find.inPath" },
+        { kind: "action", action: "find.replaceInPath" },
+        { kind: "separator" },
+      );
+    }
+    items.push(...ctrl.tabMenu(paneId, tab));
+  }
   return (
     <div className={styles.tabActions}>
       <ContributedToolbar slot="editor.title" />
       {LayoutActions && <LayoutActions path={tab.input.path!} tabId={tab.id} />}
-      {touch && (
+      {phone && text && !LayoutActions && <IconButton icon="search" action="find.inFile" title="Find" size="small" />}
+      {touch && (!phone || text) && (
         // A touch screen's editors open for reading (`touchReadMode`).
         <IconButton
           icon={editing ? "check" : "edit"}
@@ -889,8 +928,7 @@ function EditorTabActions({ paneId, tab }: { paneId: string; tab: Tab }) {
         anchor={moreRef}
         placement="bottom-end"
         aria-label="Tab actions"
-        // Built when shown: every tab render (each open and switch) would otherwise assemble the whole menu.
-        items={open ? ctrl.tabMenu(paneId, tab) : []}
+        items={items}
       />
     </div>
   );

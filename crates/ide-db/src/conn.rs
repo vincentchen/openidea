@@ -4,7 +4,7 @@
 //! MySQL's text protocol), so every value arrives as text and is shown as is,
 //! whatever its type.
 
-use crate::source::{DataSource, DbDriver, DbSslMode};
+use crate::source::{DataSource, DbAuth, DbDriver, DbSslMode};
 use bb8::ManageConnection;
 use bb8::Pool as Bb8Pool;
 use futures::StreamExt;
@@ -803,6 +803,9 @@ macro_rules! backend_id {
 }
 
 mod cursor;
+mod mysql_edits;
+#[cfg(test)]
+mod mysql_table_tests;
 mod pg_read_only;
 pub(crate) use cursor::{Cursors, Key as CursorKey};
 pub(crate) use pg_read_only::{leading_word, validate as validate_pg_read_only};
@@ -1232,7 +1235,12 @@ impl Pool {
                 let mut config = Config::new();
                 config.host(&source.host);
                 config.port(source.port.unwrap_or(1433));
-                if !source.user.is_empty() {
+                if source.auth == DbAuth::Windows {
+                    #[cfg(windows)]
+                    config.authentication(tiberius::AuthMethod::Integrated);
+                    #[cfg(not(windows))]
+                    return Err(IdeError::invalid("Windows credentials can only be used on Windows"));
+                } else if !source.user.is_empty() {
                     config.authentication(tiberius::AuthMethod::sql_server(
                         source.user.clone(),
                         password.unwrap_or_default().to_owned(),
@@ -1577,8 +1585,6 @@ impl Pool {
                                     break;
                                 }
                             };
-                            // MySQL counts the rows a statement matched (sqlx asks for CLIENT_FOUND_ROWS),
-                            // so a row left as it was counts and a key that matches none is 0.
                             if *expect_one && n != 1 {
                                 failed = Some(IdeError::invalid(format!(
                                     "{sql}: expected to change 1 row, changed {n}; nothing was saved"
@@ -1598,7 +1604,7 @@ impl Pool {
                 let (result, clean) = match &mut conn {
                     Held::Sqlite(c) => transaction!(c),
                     Held::Postgres(c) => transaction!(&mut ***c),
-                    Held::Mysql(c) => transaction!(&mut ***c),
+                    Held::Mysql(c) => return mysql_edits::submit(c, statements).await,
                     _ => unreachable!(),
                 };
                 if !clean {

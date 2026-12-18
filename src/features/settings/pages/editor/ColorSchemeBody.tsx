@@ -23,6 +23,7 @@ import {
   overrideDeclarations,
   effectiveScheme,
   resolvedSchemeTokens,
+  schemeLanguageAttributes,
   resolvedAttribute,
   CLEAR_COLOR,
   SCHEMES,
@@ -148,7 +149,15 @@ function previewVars(
   vars["--bg-editor"] = tokens.get("--bg-editor") ?? tokens.get("--bg-island") ?? "";
   for (const [key, value] of overrideDeclarations(o)) vars[key] = value;
   if (language) {
-    for (const [key, value] of overrideDeclarations(customs[id]?.attributes, language)) vars[key] = value;
+    if (language === "PHP") {
+      vars["--syn-variable"] = "var(--syn-php-variable)";
+      vars["--syn-function-call"] = "var(--syn-php-function-call)";
+    }
+    for (const [key, value] of overrideDeclarations(
+      schemeLanguageAttributes(id, customs, redGreen || !!themeTokens),
+      language,
+    ))
+      vars[key] = value;
     for (const [key, value] of overrideDeclarations(o, language)) vars[key] = value;
   }
   return vars as CSSProperties;
@@ -178,7 +187,11 @@ function tokenStyle(attr: AttributeDef | undefined): CSSProperties {
       })` as CSSProperties["fontWeight"],
       fontStyle: `var(${base}-italic, ${attr.defaultItalic ? "italic" : "inherit"})`,
       ...(decoration
-        ? { textDecoration: decoration, ...({ WebkitTextDecoration: decoration } as CSSProperties) }
+        ? {
+            textDecoration: decoration,
+            ...({ WebkitTextDecoration: decoration } as CSSProperties),
+            textDecorationThickness: `var(${attr.effect ?? base}-effect-thickness, auto)`,
+          }
         : null),
     };
   }
@@ -202,6 +215,7 @@ function tokenStyle(attr: AttributeDef | undefined): CSSProperties {
     textDecoration: v("-effect", effect),
     // WebKit takes a decoration with a style or colour only through the prefixed property.
     ...({ WebkitTextDecoration: v("-effect", effect) } as CSSProperties),
+    textDecorationThickness: v("-effect-thickness", "auto"),
   };
 }
 
@@ -219,6 +233,24 @@ function revealPreviewAttr(attrId: string, ids: Set<string>, reveal: (id: string
 }
 
 type Seg = [string, string?];
+
+/**
+ * Text of one preview segment. Samples sometimes keep spaces inside a coloured segment
+ * ("import ", '    """', blame suffixes); the inner span lets the hover outline hug the
+ * token itself rather than the whitespace around it.
+ */
+function SegmentText({ text }: { text: string }) {
+  const core = text.trim();
+  if (!core) return <>{text}</>;
+  const start = text.indexOf(core);
+  return (
+    <>
+      {text.slice(0, start)}
+      <span className={styles.tokenCore}>{core}</span>
+      {text.slice(start + core.length)}
+    </>
+  );
+}
 
 interface CodeSample {
   code: Seg[][];
@@ -481,17 +513,29 @@ const SAMPLES: Record<string, CodeSample> = {
       [
         ["     ", "pyDocstring"],
         ["Color#1 ", "semantic1"],
-        ["SC1.1 SC1.2 SC1.3 SC1.4 ", "semantic1"],
+        ["SC1.1 ", "semantic1"],
+        ["SC1.2 ", "semantic1"],
+        ["SC1.3 ", "semantic1"],
+        ["SC1.4 ", "semantic1"],
         ["Color#2 ", "semantic2"],
-        ["SC2.1 SC2.2 SC2.3 SC2.4 ", "semantic2"],
+        ["SC2.1 ", "semantic2"],
+        ["SC2.2 ", "semantic2"],
+        ["SC2.3 ", "semantic2"],
+        ["SC2.4 ", "semantic2"],
         ["Color#3", "semantic3"],
       ],
       [
         ["     ", "pyDocstring"],
         ["Color#3 ", "semantic3"],
-        ["SC3.1 SC3.2 SC3.3 SC3.4 ", "semantic3"],
+        ["SC3.1 ", "semantic3"],
+        ["SC3.2 ", "semantic3"],
+        ["SC3.3 ", "semantic3"],
+        ["SC3.4 ", "semantic3"],
         ["Color#4 ", "semantic4"],
-        ["SC4.1 SC4.2 SC4.3 SC4.4 ", "semantic4"],
+        ["SC4.1 ", "semantic4"],
+        ["SC4.2 ", "semantic4"],
+        ["SC4.3 ", "semantic4"],
+        ["SC4.4 ", "semantic4"],
         ["Color#5", "semantic5"],
       ],
       [['    """', "pyDocstring"]],
@@ -750,7 +794,8 @@ const SAMPLES: Record<string, CodeSample> = {
       [["// Java", "java.lineComment"]],
       [["@Override", "java.metadata"]],
       [
-        ["public class ", "java.keyword"],
+        ["public ", "java.keyword"],
+        ["class ", "java.keyword"],
         ["Greeter", "java.className"],
         ["<", "java.operator"],
         ["T", "java.typeParameter"],
@@ -768,13 +813,16 @@ const SAMPLES: Record<string, CodeSample> = {
         [";", "java.operator"],
       ],
       [
-        ["    private static ", "java.keyword"],
+        ["    private ", "java.keyword"],
+        ["static ", "java.keyword"],
         ["int", "java.keyword"],
         [" count", "java.staticField"],
         [";", "java.operator"],
       ],
       [
-        ["    private static final ", "java.keyword"],
+        ["    private ", "java.keyword"],
+        ["static ", "java.keyword"],
+        ["final ", "java.keyword"],
         ["int", "java.keyword"],
         [" MAX", "java.staticFinalField"],
         [" = ", "java.operator"],
@@ -782,7 +830,8 @@ const SAMPLES: Record<string, CodeSample> = {
         [";", "java.operator"],
       ],
       [
-        ["    private final ", "java.keyword"],
+        ["    private ", "java.keyword"],
+        ["final ", "java.keyword"],
         ["String", "java.className"],
         [" name", "java.instanceFinalField"],
         [" = ", "java.operator"],
@@ -958,9 +1007,11 @@ const SAMPLES: Record<string, CodeSample> = {
     code: [
       [["// TypeScript", "javascript.lineComment"]],
       [
-        ["export const ", "javascript.keyword"],
+        ["export ", "javascript.keyword"],
+        ["const ", "javascript.keyword"],
         ["KINDS", "javascript.exportedVariable"],
-        [" = [", "javascript.operator"],
+        [" = ", "javascript.operator"],
+        ["[", "javascript.operator"],
         ['"single', "javascript.string"],
         ["\\n", "javascript.escape"],
         ['"', "javascript.string"],
@@ -971,7 +1022,9 @@ const SAMPLES: Record<string, CodeSample> = {
         ["Pair", "javascript.typeAlias"],
         ["<", "javascript.operator"],
         ["T", "javascript.typeParameter"],
-        ["> = [", "javascript.operator"],
+        ["> ", "javascript.operator"],
+        ["= ", "javascript.operator"],
+        ["[", "javascript.operator"],
         ["T", "javascript.typeParameter"],
         [", ", "javascript.operator"],
         ["T", "javascript.typeParameter"],
@@ -986,7 +1039,8 @@ const SAMPLES: Record<string, CodeSample> = {
         [" })", "javascript.operator"],
       ],
       [
-        ["export class ", "javascript.keyword"],
+        ["export ", "javascript.keyword"],
+        ["class ", "javascript.keyword"],
         ["Quiz", "javascript.className"],
         [" implements ", "javascript.keyword"],
         ["Named", "javascript.interface"],
@@ -1004,10 +1058,13 @@ const SAMPLES: Record<string, CodeSample> = {
       [
         ["  static ", "javascript.keyword"],
         ["empty", "javascript.staticMethod"],
-        ["() { ", "javascript.operator"],
-        ["return new ", "javascript.keyword"],
+        ["() ", "javascript.operator"],
+        ["{ ", "javascript.operator"],
+        ["return ", "javascript.keyword"],
+        ["new ", "javascript.keyword"],
         ["Quiz", "javascript.className"],
-        ["(); }", "javascript.operator"],
+        ["(); ", "javascript.operator"],
+        ["}", "javascript.operator"],
       ],
       [
         ["  ", "text"],
@@ -1016,7 +1073,8 @@ const SAMPLES: Record<string, CodeSample> = {
         ["n", "javascript.parameter"],
         [": ", "javascript.operator"],
         ["number", "javascript.keyword"],
-        [") {", "javascript.operator"],
+        [") ", "javascript.operator"],
+        ["{", "javascript.operator"],
       ],
       [
         ["    const ", "javascript.keyword"],
@@ -1111,6 +1169,89 @@ const SAMPLES: Record<string, CodeSample> = {
       [["}", "kotlin.operator"]],
     ],
   },
+  Rust: {
+    code: [
+      [["// Greets the user", "rust.lineComment"]],
+      [
+        ["use ", "rust.keyword"],
+        ["std", "rust.packageReference"],
+        ["::", "rust.operator"],
+        ["fmt", "rust.packageReference"],
+        [";", "rust.operator"],
+      ],
+      [
+        ["const ", "rust.keyword"],
+        ["MAX_RETRIES", "rust.constant"],
+        [": ", "rust.operator"],
+        ["u32", "rust.predefinedType"],
+        [" = ", "rust.operator"],
+        ["3", "rust.number"],
+        [";", "rust.operator"],
+      ],
+      [["/// Says hello.", "rust.docComment"]],
+      [
+        ["#[", "rust.operator"],
+        ["derive", "rust.metadata"],
+        ["(", "rust.operator"],
+        ["Debug", "rust.metadata"],
+        [")]", "rust.operator"],
+      ],
+      [
+        ["struct ", "rust.keyword"],
+        ["Greeter", "rust.className"],
+        [" {", "rust.operator"],
+        [" name", "rust.field"],
+        [": ", "rust.operator"],
+        ["String", "rust.className"],
+        [" }", "rust.operator"],
+      ],
+      [
+        ["impl ", "rust.keyword"],
+        ["Greeter", "rust.className"],
+        [" {", "rust.operator"],
+      ],
+      [
+        ["    fn ", "rust.keyword"],
+        ["greet", "rust.functionDeclaration"],
+        ["(&", "rust.operator"],
+        ["self", "rust.self"],
+        [", ", "rust.operator"],
+        ["times", "rust.parameter"],
+        [": ", "rust.operator"],
+        ["u32", "rust.predefinedType"],
+        [") ", "rust.operator"],
+        ["{", "rust.operator"],
+      ],
+      [
+        ["        ", "text"],
+        ["println!", "rust.macro"],
+        ["(", "rust.operator"],
+        ['"Hi ', "rust.string"],
+        ["{}", "rust.formatSpecifier"],
+        ["\\n", "rust.escape"],
+        ['"', "rust.string"],
+        [", ", "rust.operator"],
+        ["self", "rust.self"],
+        [".", "rust.operator"],
+        ["name", "rust.field"],
+        [");", "rust.operator"],
+      ],
+      [
+        ["        ", "text"],
+        ["let ", "rust.keyword"],
+        ["done", "rust.identifier"],
+        [" = ", "rust.operator"],
+        ["times", "rust.parameter"],
+        [" >= ", "rust.operator"],
+        ["MAX_RETRIES", "rust.constant"],
+        [" || ", "rust.operator"],
+        ["false", "rust.literalKeyword"],
+        [";", "rust.operator"],
+      ],
+      [["    }", "rust.operator"]],
+      [["}", "rust.operator"]],
+    ],
+  },
   "C#": {
     code: [
       [["// Greets the user", "csharp.lineComment"]],
@@ -1126,11 +1267,13 @@ const SAMPLES: Record<string, CodeSample> = {
         ["]", "csharp.operator"],
       ],
       [
-        ["public class ", "csharp.keyword"],
+        ["public ", "csharp.keyword"],
+        ["class ", "csharp.keyword"],
         ["Greeter", "csharp.className"],
         ["<", "csharp.operator"],
         ["T", "csharp.typeParameter"],
-        ["> : ", "csharp.operator"],
+        ["> ", "csharp.operator"],
+        [": ", "csharp.operator"],
         ["IGreeter", "csharp.interface"],
       ],
       [["{", "csharp.operator"]],
@@ -1147,7 +1290,8 @@ const SAMPLES: Record<string, CodeSample> = {
         [";", "csharp.operator"],
       ],
       [
-        ["    private const ", "csharp.keyword"],
+        ["    private ", "csharp.keyword"],
+        ["const ", "csharp.keyword"],
         ["int", "csharp.predefinedKeyword"],
         [" ", "csharp.operator"],
         ["MaxRetries", "csharp.constant"],
@@ -1162,7 +1306,8 @@ const SAMPLES: Record<string, CodeSample> = {
         ["Name", "csharp.field"],
         [" { ", "csharp.operator"],
         ["get", "csharp.keyword"],
-        ["; }", "csharp.operator"],
+        ["; ", "csharp.operator"],
+        ["}", "csharp.operator"],
       ],
       [
         ["    public ", "csharp.keyword"],
@@ -1216,7 +1361,8 @@ const SAMPLES: Record<string, CodeSample> = {
         ["std", "cpp.packageReference"],
         ["::", "cpp.operator"],
         ["cout", "cpp.predefined"],
-        [" << msg", "cpp.operator"],
+        [" << ", "cpp.operator"],
+        ["msg", "cpp.operator"],
       ],
       [],
       [
@@ -1290,46 +1436,143 @@ const SAMPLES: Record<string, CodeSample> = {
     code: [
       [["<?php", "php.scriptTag"]],
       [
-        ["#[", "php.metadata"],
-        ["Attr", "php.metadata"],
-        ["]", "php.metadata"],
-      ],
-      [
-        ["class ", "php.keyword"],
-        ["Greeter", "php.className"],
+        ["enum ", "php.keyword"],
+        ["Status", "php.className"],
+        [": ", "php.operator"],
+        ["string", "php.predefinedType"],
         [" {", "php.brackets"],
       ],
       [
-        ["    private static ", "php.keyword"],
-        ["int", "php.className"],
+        ["    case ", "php.keyword"],
+        ["Active", "php.enumCase"],
+        [" = ", "php.operator"],
+        ["'active'", "php.string"],
+        [";", "php.separator"],
+      ],
+      [["}", "php.brackets"]],
+      [],
+      [
+        ["#[", "php.attributeBracket"],
+        ["Route", "php.metadata"],
+        ["(", "php.brackets"],
+        ["path: ", "php.namedArgument"],
+        ["'/orders'", "php.string"],
+        [")", "php.brackets"],
+        ["]", "php.attributeBracket"],
+      ],
+      [
+        ["final ", "php.keyword"],
+        ["class ", "php.keyword"],
+        ["Order", "php.className"],
+        [" {", "php.brackets"],
+      ],
+      [
+        ["    public ", "php.keyword"],
+        ["const ", "php.keyword"],
+        ["STATUS", "php.classConstant"],
+        [" = ", "php.operator"],
+        ["'new'", "php.string"],
+        [";", "php.separator"],
+      ],
+      [
+        ["    private ", "php.keyword"],
+        ["static ", "php.keyword"],
+        ["int", "php.predefinedType"],
         [" $max", "php.staticField"],
         [" = ", "php.operator"],
         ["3", "php.number"],
         [";", "php.separator"],
       ],
+      [],
       [
-        ["    public function ", "php.keyword"],
+        ["    /** ", "php.docComment"],
+        ["@param", "php.docCommentTag"],
+        [" string ", "php.docComment"],
+        ["$name", "php.docCommentTagValue"],
+        [" */", "php.docComment"],
+      ],
+      [
+        ["    public ", "php.keyword"],
+        ["function ", "php.keyword"],
+        ["__construct", "php.functionDeclaration"],
+        ["(", "php.brackets"],
+      ],
+      [
+        ["        public ", "php.keyword"],
+        ["readonly ", "php.keyword"],
+        ["string", "php.predefinedType"],
+        [" $name", "php.promotedProperty"],
+        [",", "php.separator"],
+      ],
+      [
+        ["    ) ", "php.brackets"],
+        ["{}", "php.brackets"],
+      ],
+      [],
+      [
+        ["    public ", "php.keyword"],
+        ["function ", "php.keyword"],
         ["greet", "php.functionDeclaration"],
         ["(", "php.brackets"],
-        ["string", "php.className"],
-        [" $name", "php.parameter"],
-        ["): ", "text"],
-        ["string", "php.className"],
+        ["string", "php.predefinedType"],
+        [" $label", "php.parameter"],
+        [")", "php.brackets"],
+        [": ", "php.separator"],
+        ["string", "php.predefinedType"],
         [" {", "php.brackets"],
       ],
       [
-        ["        ", "text"],
-        ["return", "php.keyword"],
-        [" ", "text"],
-        ['"hi', "php.string"],
-        ["\\n", "php.escape"],
-        ['"', "php.string"],
-        ["  ", "text"],
-        ["$name", "php.identifier"],
+        ["        $text", "php.identifier"],
+        [" = ", "php.operator"],
+        ["$label", "php.identifier"],
+        [" . ", "php.operator"],
+        ["$this", "php.this"],
+        ["->", "php.operator"],
+        ["name", "php.field"],
+        [";", "php.separator"],
+      ],
+      [
+        ["        return ", "php.keyword"],
+        ["substr", "php.functionCall"],
+        ["(", "php.brackets"],
+        ["$text", "php.identifier"],
+        [", ", "php.separator"],
+        ["0", "php.number"],
+        [", ", "php.brackets"],
+        ["(", "php.brackets"],
+        ["int", "php.cast"],
+        [") ", "php.brackets"],
+        ["self", "php.keyword"],
+        ["::", "php.operator"],
+        ["$max", "php.staticField"],
+        [")", "php.brackets"],
         [";", "php.separator"],
       ],
       [["    }", "php.brackets"]],
       [["}", "php.brackets"]],
+      [],
+      [
+        ["$order", "php.identifier"],
+        [" = ", "php.operator"],
+        ["new ", "php.keyword"],
+        ["Order", "php.className"],
+        ["(", "php.brackets"],
+        ["'Ann'", "php.string"],
+        [")", "php.brackets"],
+        [";", "php.separator"],
+      ],
+      [
+        ["echo ", "php.keyword"],
+        ["$order", "php.identifier"],
+        ["->", "php.operator"],
+        ["greet", "php.functionCall"],
+        ["(", "php.brackets"],
+        ["label", "php.namedArgument"],
+        [": ", "php.namedArgument"],
+        ["'Hello '", "php.string"],
+        [")", "php.brackets"],
+        [";", "php.separator"],
+      ],
     ],
   },
 };
@@ -1433,8 +1676,10 @@ function AttributeEditor({
                 value={(v.effect ?? inherited.effect)!}
                 options={[
                   { value: "underline", label: "Underscored" },
+                  { value: "boldUnderline", label: "Bold underscored" },
                   { value: "wave", label: "Underwaved" },
                   { value: "strikeout", label: "Strikeout" },
+                  { value: "boldDotted", label: "Dotted line" },
                 ]}
                 onChange={(e) => set({ effect: e as TextAttributesOverride["effect"] })}
                 className={styles.effectSelect}
@@ -1572,7 +1817,7 @@ function GitPreview({
   const click = (attrId: string) => revealPreviewAttr(attrId, ids, reveal);
   const blameSeg = (text: string, attrId: string, key: string) => (
     <span key={key} style={tokenStyle(A(attrId))} className={styles.clickable} onClick={() => click(attrId)}>
-      {text}
+      <SegmentText text={text} />
     </span>
   );
   return (
@@ -1596,7 +1841,7 @@ function GitPreview({
                     className={attrId ? styles.clickable : undefined}
                     onClick={attrId ? () => click(attrId) : undefined}
                   >
-                    {text}
+                    {attrId ? <SegmentText text={text} /> : text}
                   </span>
                 ))}
                 {line.blame && (
@@ -1631,7 +1876,7 @@ function GitPreview({
                     style={tokenStyle(A(root.branchAttr))}
                     onClick={() => click(root.branchAttr)}
                   >
-                    {root.branch}
+                    <SegmentText text={root.branch} />
                   </span>
                 </span>
               </span>
@@ -2091,7 +2336,7 @@ export function ColorSchemePage({
                                 : undefined
                             }
                           >
-                            {text}
+                            {attr ? <SegmentText text={text} /> : text}
                           </span>
                         );
                       })}
