@@ -281,6 +281,16 @@ export function PhpPage() {
           />
         </Row>
       </Section>
+      <Section title="Composer" stackFields>
+        <PathInput
+          k="languages.php.composerJson"
+          label="composer.json"
+          placeholder="composer.json"
+          hint="The composer.json used for the Composer install banner, Auto PHP language level, and Intelephense ext-* stubs. Empty finds composer.json automatically. Absolute, or relative to the project."
+          title="Select composer.json"
+          file
+        />
+      </Section>
       <Section title="PHPStan" stackFields>
         <PathInput
           k="languages.php.phpstanConfig"
@@ -834,6 +844,13 @@ export function TypeScriptPage() {
   const workspace = list.find((s) => s.source === "workspace");
   const options = useMemo<SelectOption[]>(() => {
     const out: SelectOption[] = [
+      {
+        value: "auto",
+        label: "Auto",
+        detail: workspace
+          ? tx`uses ${workspace.name} in trusted projects, else bundled`
+          : "uses node_modules/typescript in trusted projects, else bundled",
+      },
       { value: "bundled", label: "Bundled", detail: "the language server's own TypeScript" },
       {
         value: "workspace",
@@ -863,7 +880,7 @@ export function TypeScriptPage() {
         >
           <SdkField
             kind="typeScript"
-            value={version}
+            value={version || "auto"}
             onChange={setVersion}
             extra={options}
             exclude={workspace ? [workspace.path] : []}
