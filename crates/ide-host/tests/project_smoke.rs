@@ -52,7 +52,7 @@ fn copy_dir(from: &Path, to: &Path) {
 
 async fn open(fixture: &str) -> Opened {
     let tmp = tempfile::tempdir().unwrap();
-    let root = dunce::canonicalize(tmp.path()).unwrap().join(fixture);
+    let root = ide_core::canonicalize(tmp.path()).unwrap().join(fixture);
     let manifest_dir =
         std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")), PathBuf::from);
     copy_dir(&manifest_dir.join("../../fixtures").join(fixture), &root);
@@ -230,9 +230,21 @@ async fn kotlin_gradle() {
 async fn sync(fixture: &str, tool: ide_build::BuildTool) -> ide_build::BuildModel {
     let p = open(fixture).await;
     let progress = ops::Channel::new(|_: ide_build::SyncProgress| {});
-    let model = ops::build::build_sync(&p.host, WINDOW, tool, ide_core::RequestId(1), false, vec![], None, progress)
-        .await
-        .unwrap();
+    let model = ops::build::build_sync(
+        &p.host,
+        WINDOW,
+        tool,
+        ide_core::RequestId(1),
+        false,
+        vec![],
+        None,
+        progress,
+        false,
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     // The cached sync is what the next open shows.
     let reloaded = ops::build::build_model(&p.host, WINDOW).await.unwrap();
     assert_eq!(reloaded, model);
@@ -310,6 +322,7 @@ fn maven_launch_classpath_uses_the_runner_jdk_classifier() {
         &model,
         root,
         false,
+        false,
         None,
         &root.join("classpath-cache"),
         &ide_core::CancellationToken::new(),
@@ -360,9 +373,12 @@ async fn android_gradle_sync() {
             vec![],
             None,
             progress,
+            false,
+            false,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .expect("a Gradle sync returns the workspace model");
         assert_eq!(model.gradle[0].sync_error, None, "SDK {sdk:?}");
         ops::build::android_modules(&p.host, WINDOW).await.unwrap()
     };
@@ -391,10 +407,26 @@ async fn android_gradle_sync() {
     std::fs::write(&files[1], properties).unwrap();
     sync().await;
 
+    // The first `Test` task running `app/src/test`: the selected variant's.
+    let unit_test_task = |model: &ide_build::BuildModel| {
+        let app = model.gradle[0].projects.iter().find(|p| p.path == ":app").unwrap();
+        let tasks = app.test_tasks.as_ref().unwrap();
+        tasks
+            .iter()
+            .find(|t| t.source_folders.iter().any(|f| f == "app/src/test/kotlin"))
+            .map(|t| t.name.clone())
+            .unwrap()
+    };
+    let model = ops::build::build_model(&p.host, WINDOW).await.unwrap();
+    assert_eq!(unit_test_task(&model), "testFreeDebugUnitTest");
+
     let modules = ops::build::android_modules(&p.host, WINDOW).await.unwrap();
     let selected: Vec<_> = modules.iter().map(|m| (m.path.as_str(), m.selected.as_str())).collect();
     assert_eq!(selected, [(":app", "freeDebug"), (":core", "debug")]);
     assert_eq!(modules[0].launcher_activity.as_deref(), Some("com.example.notes.MainActivity"));
+    let source_roots = &modules[0].source_roots;
+    assert!(source_roots.iter().any(|r| r.ends_with("app/src/free/kotlin")), "{source_roots:?}");
+    assert!(!source_roots.iter().any(|r| r.contains("app/src/paid")), "{source_roots:?}");
     let status = ops::build::android_sdk_status(&p.host, WINDOW).await.unwrap();
     assert_eq!(status.missing, Vec::<String>::new(), "{status:?}");
 
@@ -415,6 +447,7 @@ async fn android_gradle_sync() {
         "languages.android.buildVariants".into(),
         r#"{":app":"paidRelease"}"#.into(),
     )
+    .await
     .unwrap();
     let roots = ops::project::project_roots(&p.host, WINDOW).unwrap().roots;
     assert_eq!(kind(&roots, "app/src/paid/kotlin"), Some(RootKind::Source));
@@ -424,6 +457,8 @@ async fn android_gradle_sync() {
     let app = ops::build::android_modules(&p.host, WINDOW).await.unwrap().remove(0);
     assert_eq!(app.assemble_task.as_deref(), Some(":app:assemblePaidRelease"));
     assert_eq!(app.application_id.as_deref(), Some("com.example.notes"));
+    let model = ops::build::build_model(&p.host, WINDOW).await.unwrap();
+    assert_eq!(unit_test_task(&model), "testPaidReleaseUnitTest");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

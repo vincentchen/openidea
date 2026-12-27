@@ -28,7 +28,7 @@ import { copyText, fileIconName } from "@/ui";
 import { editorService, type DeclarationChoice } from "@/workbench/contributions";
 import { hasMermaid, renderMermaidIn } from "@/features/viewers/markdown/mermaid";
 import { subscribeTheme, themeKey } from "@/platform/themeWatch";
-import { fileHref, pathLink, symbolRef, type PathLink, type SymbolRef } from "./conversation";
+import { fileHref, pathLink, symbolRef, webUrl, type PathLink, type SymbolRef } from "./conversation";
 import {
   fetchGithubMeta,
   getResolvedMeta,
@@ -84,6 +84,9 @@ const marked = new Marked({
 /** Rendered messages by text, least recently used first: reopening a conversation renders it again. */
 const rendered = new Map<string, string>();
 const RENDERED_MAX = 500;
+/** Cap total cached HTML characters (~4 MB UTF-16) so 500 large replies cannot pin tens of MB in WebKit. */
+const RENDERED_MAX_CHARS = 2 * 1024 * 1024;
+let renderedChars = 0;
 
 let purifier: ReturnType<typeof DOMPurify> | null = null;
 
@@ -99,9 +102,10 @@ function purify(): ReturnType<typeof DOMPurify> {
   p.addHook("uponSanitizeAttribute", (node, data) => {
     if (data.attrName === "alt" || data.attrName === "title") return;
     if (data.attrName === "href" && node.tagName === "A") {
-      // A drive letter looks like a URL scheme to DOMPurify. Keep only validated local paths.
+      // A drive letter or local `file://` URL looks like an unsafe scheme to DOMPurify.
+      // Keep only validated local paths.
       const link = fileHref(data.attrValue, "");
-      if (link && /^[a-z]:\//i.test(link.path)) data.forceKeepAttr = true;
+      if (link && (/^[a-z]:\//i.test(link.path) || /^file:\/\//i.test(data.attrValue))) data.forceKeepAttr = true;
       return;
     }
     if (namesHost(data.attrValue)) data.keepAttr = false;
@@ -159,8 +163,18 @@ export function markdownHtml(text: string): string {
   let html = rendered.get(text);
   if (html === undefined) {
     html = renderHtml(text);
-    if (rendered.size >= RENDERED_MAX) rendered.delete(rendered.keys().next().value!);
-  } else rendered.delete(text);
+    const entryChars = text.length + html.length;
+    if (entryChars > RENDERED_MAX_CHARS) return html;
+    while (rendered.size >= RENDERED_MAX || (rendered.size > 0 && renderedChars + entryChars > RENDERED_MAX_CHARS)) {
+      const oldestKey = rendered.keys().next().value!;
+      const oldestVal = rendered.get(oldestKey)!;
+      rendered.delete(oldestKey);
+      renderedChars -= oldestKey.length + oldestVal.length;
+    }
+    renderedChars += entryChars;
+  } else {
+    rendered.delete(text);
+  }
   rendered.set(text, html);
   return html;
 }
@@ -182,6 +196,7 @@ function renderHtml(text: string): string {
   if (!(root instanceof HTMLElement)) return "";
   renderMath(root);
   root.querySelectorAll("li").forEach(wrapLooseText);
+  setTextDirections(root);
   // WebKit cuts controls inside <pre> out of a text selection, even when transparent.
   root.querySelectorAll("pre").forEach((pre) => {
     if (pre.parentElement?.hasAttribute("data-mermaid")) return;
@@ -191,6 +206,35 @@ function renderHtml(text: string): string {
     block.appendChild(pre);
   });
   return takeDetachedHtml(root);
+}
+
+const UNDIRECTED = "pre, code, .katex";
+const RTL_LETTER = /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/u;
+
+/**
+ * Text blocks take the direction of their first letter outside code, so a Persian, Arabic or
+ * Hebrew paragraph, list, quote or table runs right to left. Set on each block rather than
+ * `dir="auto"`, which skips descendants that have their own `dir` (a quote's paragraphs, a
+ * list's items). Inline code follows its own text; code blocks and math stay left to right.
+ */
+function setTextDirections(root: HTMLElement) {
+  for (const el of root.querySelectorAll("p, li, ul, ol, h1, h2, h3, h4, h5, h6, blockquote, table"))
+    el.setAttribute("dir", textDirection(el));
+  for (const el of root.querySelectorAll(":not(pre) > code")) el.setAttribute("dir", "auto");
+  for (const el of root.querySelectorAll("pre, .katex")) el.setAttribute("dir", "ltr");
+}
+
+function textDirection(block: Element): "ltr" | "rtl" {
+  const walker = block.ownerDocument.createTreeWalker(block, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+    acceptNode: (node) =>
+      node instanceof Element && node.matches(UNDIRECTED) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
+  });
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (node.nodeType !== Node.TEXT_NODE) continue;
+    const letter = /\p{L}/u.exec(node.textContent ?? "")?.[0];
+    if (letter) return RTL_LETTER.test(letter) ? "rtl" : "ltr";
+  }
+  return "ltr";
 }
 
 const BLOCK = new Set(["UL", "OL", "P", "PRE", "BLOCKQUOTE", "TABLE", "HR", "DIV", "H1", "H2", "H3", "H4", "H5", "H6"]);
@@ -583,6 +627,16 @@ function paintGithubPill(anchor: HTMLAnchorElement, item: ParsedGithubItemUrl, m
 function enhance(root: HTMLElement, cwd: string, home: string | null, images: MessageImages): () => void {
   let alive = true;
   const disposeImages = loadImages(root, cwd, images);
+  root.querySelectorAll<HTMLElement>("code").forEach((code) => {
+    if (code.children.length > 0 || code.closest("pre, a, button")) return;
+    const url = webUrl(code.textContent ?? "");
+    if (!url) return;
+    const anchor = code.ownerDocument.createElement("a");
+    anchor.setAttribute("href", url);
+    anchor.classList.add(styles.urlLink!);
+    code.replaceWith(anchor);
+    anchor.append(code);
+  });
   root.querySelectorAll<HTMLAnchorElement>("a[href]").forEach((anchor) => {
     const href = anchor.getAttribute("href")!;
     const link = fileHref(href, cwd, home);
@@ -735,6 +789,9 @@ function paintBlocks(
   });
 }
 
+const noTheme = () => "";
+const noSubscription = () => () => {};
+
 export function Markdown({
   text,
   streaming = false,
@@ -770,8 +827,14 @@ export function Markdown({
   const paintedScope = useRef(`${cwd}\0${home ?? ""}\0${boardSeq}\0${projectRoot ?? ""}\0${isolation ?? ""}`);
   /** The last drawing of each mermaid block, stood in while a changed one renders. */
   const diagrams = useRef<Node[]>([]);
-  // Diagrams are drawn in the active theme's colours: a theme change redraws them.
-  const theme = useSyncExternalStore(subscribeTheme, themeKey, () => "");
+  // Only diagrams need redrawing on theme changes. Reading computed styles while
+  // mounting every reply in a long history forces repeated style recalculation.
+  const mayHaveDiagram = /mermaid/i.test(text);
+  const theme = useSyncExternalStore(
+    mayHaveDiagram ? subscribeTheme : noSubscription,
+    mayHaveDiagram ? themeKey : noTheme,
+    noTheme,
+  );
   useLayoutEffect(() => {
     images.current.onLoaded = onDiagramDrawn;
   }, [onDiagramDrawn]);
@@ -945,6 +1008,8 @@ export function Markdown({
         const a = target.closest("a");
         if (!a) return;
         e.preventDefault();
+        const sel = window.getSelection();
+        if (e.detail > 0 && sel && !sel.isCollapsed && a.contains(sel.anchorNode) && a.contains(sel.focusNode)) return;
         const href = a.getAttribute("href") ?? "";
         if (boardPost && a.dataset.postSeq) {
           boardPost.onJump(Number(a.dataset.postSeq));
@@ -959,7 +1024,7 @@ export function Markdown({
           );
           return;
         }
-        if (/^https?:/i.test(href)) void openExternalUrl(href);
+        if (/^https?:/i.test(href)) void openExternalUrl(href, { allowHandlers: true });
         else {
           const link = fileHref(href, cwd, home);
           if (link) openPathLink(link);

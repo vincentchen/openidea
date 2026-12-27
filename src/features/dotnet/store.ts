@@ -7,6 +7,7 @@ import {
   dotnetTestArgs,
   jsonOutput,
   type DotnetProject,
+  type DotnetSolution,
   type DotnetWorkspace,
 } from "@/platform/dotnet";
 import { dirname, useProject } from "@/platform/project";
@@ -23,6 +24,11 @@ export interface Package {
 }
 interface State {
   model: DotnetWorkspace;
+  /**
+   * The solutions of a scan still evaluating its projects: read from the solution files alone,
+   * for the Solution pane. Every other use waits for `model`.
+   */
+  discovered: DotnetSolution[];
   selected: string;
   framework: string;
   configuration: string;
@@ -36,6 +42,7 @@ interface State {
 }
 const initial: State = {
   model: { projects: [], solutions: [] },
+  discovered: [],
   selected: "",
   framework: "",
   configuration: "Debug",
@@ -124,12 +131,16 @@ async function contextProject(): Promise<DotnetProject | null> {
   return isDotnetProjectPath(path) ? evaluateProject(path, s.configuration, "") : null;
 }
 
+/** Clears `discovered` without a new (equal) state when it is empty already. */
+const noDiscovered = (): Partial<State> => (useDotnet.getState().discovered.length ? { discovered: [] } : {});
+
 async function task(work: (signal: AbortSignal) => Promise<Partial<State>>, afterSuccess?: () => Promise<unknown>) {
   controller?.abort();
   const current = ++generation;
   const abort = new AbortController();
   controller = abort;
-  useDotnet.setState({ busy: true, error: "" });
+  // `discovered` belongs to the scan of a running reload: any new task aborts it.
+  useDotnet.setState({ busy: true, error: "", ...noDiscovered() });
   try {
     const patch = await work(abort.signal);
     if (current === generation && !abort.signal.aborted) {
@@ -141,9 +152,20 @@ async function task(work: (signal: AbortSignal) => Promise<Partial<State>>, afte
   } finally {
     if (current === generation) {
       controller = undefined;
-      useDotnet.setState({ busy: false });
+      // A failed or cancelled scan must not leave its solutions for the next one.
+      useDotnet.setState({ busy: false, ...noDiscovered() });
     }
   }
+}
+/** Resolves when the running task ends. */
+function taskEnd() {
+  return new Promise<void>((resolve) => {
+    const off = useDotnet.subscribe((s) => {
+      if (s.busy) return;
+      off();
+      resolve();
+    });
+  });
 }
 export function cancelDotnet() {
   controller?.abort();
@@ -154,7 +176,11 @@ export function reloadDotnet() {
   if (!root) return;
   const old = useDotnet.getState();
   return task(async (signal) => {
-    const model = await dotnetWorkspace(root, signal);
+    const model = await dotnetWorkspace(root, signal, (discovered) => {
+      // A loaded model stays shown until this scan replaces it: the tree ignores `discovered` then.
+      const loaded = useDotnet.getState().model;
+      if (!signal.aborted && !loaded.projects.length && !loaded.solutions.length) useDotnet.setState({ discovered });
+    });
     let project = model.projects.find((p) => p.path === old.selected) ?? model.projects[0];
     const sameProject = project?.path === old.selected;
     const configurations = project?.configurations ?? [];
@@ -217,6 +243,7 @@ export async function buildDotnet(
 ) {
   const target = await contextTarget(arg);
   if (!target) return;
+  const root = useProject.getState().project?.root;
   const solution = isDotnetSolutionPath(target);
   const { configuration, framework } = useDotnet.getState();
   const own = !solution && selectedProject()?.path === target;
@@ -225,8 +252,13 @@ export async function buildDotnet(
     operation === "restore"
       ? [`-p:Configuration=${chosen}`]
       : ["--configuration", chosen, ...(own && framework ? ["--framework", framework] : [])];
-  const onDone = (success: boolean) => {
+  const onDone = async (success: boolean) => {
     if (!success || solution) return;
+    // A build doesn't make the store busy, so a package change can be running: `task` would abort it.
+    // Checked here, not in an async helper: a second finished build must see the task the first one starts.
+    // oxlint-disable-next-line no-await-in-loop -- another task can start before this one resumes
+    while (useDotnet.getState().busy) await taskEnd();
+    if (useProject.getState().project?.root !== root) return;
     const afterSuccess = operation === "restore" && afterRestore ? () => afterRestore(target) : undefined;
     return task(async (signal) => {
       const model = useDotnet.getState().model;

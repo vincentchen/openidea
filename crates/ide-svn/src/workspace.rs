@@ -1,7 +1,7 @@
 //! A Subversion working copy on disk and the reads every feature shares:
 //! status entries, repository paths, file content at a revision.
 
-use crate::cli::{LOCAL, REMOTE, Svn, SvnContext, args, is_absent, pegged, target};
+use crate::cli::{LOCAL, REMOTE, Svn, SvnContext, args, is_absent, not_committed, pegged, target};
 use crate::ops::escape_path;
 use crate::xml::{self, StatusEntry};
 use ide_core::error::ErrorKind;
@@ -176,7 +176,7 @@ impl WorkingCopy {
     /// Runs `svn info` and nothing that changes the working copy.
     pub fn discover(path: &Path, ctx: Arc<SvnContext>) -> IdeResult<Option<Self>> {
         let start = if path.is_file() { path.parent().unwrap_or(path) } else { path };
-        let start = dunce::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
+        let start = ide_core::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
         let Some(top) = start.ancestors().find(|d| d.join(".svn").is_dir()) else { return Ok(None) };
         let svn = Svn::new(ctx, top)?;
         // An unversioned folder inside the checkout belongs to the versioned one above it.
@@ -188,7 +188,7 @@ impl WorkingCopy {
             };
             let Some(info) = info.into_iter().next() else { continue };
             let wc_root = info.wc_root.as_deref().map(PathBuf::from).unwrap_or_else(|| top.to_path_buf());
-            let wc_root = dunce::canonicalize(&wc_root).unwrap_or(wc_root);
+            let wc_root = ide_core::canonicalize(&wc_root).unwrap_or(wc_root);
             let svn = Svn { cwd: root.to_path_buf(), ..svn };
             return Ok(Some(Self {
                 root: root.to_path_buf(),
@@ -599,6 +599,8 @@ impl WorkingCopy {
         match result {
             Ok(bytes) => Ok(Some(bytes)),
             Err(e) if is_absent(&e) => Ok(None),
+            // A folder gone from disk: it has no text either.
+            Err(e) if e.message.contains("W195007") => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -673,7 +675,7 @@ impl WorkingCopy {
                 let argv = [args(["list", "--xml", "-r", "BASE"]), vec![target(path)]].concat();
                 match self.remote(&argv, None) {
                     Ok(out) => Ok(xml::lists(&out)?.into_iter().flat_map(|(_, e)| e).find_map(|e| e.size)),
-                    Err(e) if is_absent(&e) => Ok(None),
+                    Err(e) if is_absent(&e) || not_committed(&e) => Ok(None),
                     Err(e) => Err(e),
                 }
             }
@@ -693,7 +695,13 @@ impl WorkingCopy {
         cancel: Option<&CancellationToken>,
     ) -> IdeResult<Vec<u8>> {
         match self.remote(&[args(head), args(["-r", rev]), vec![target(path)]].concat(), cancel) {
-            Err(e) if is_absent(&e) => self.remote(&[args(head), vec![pegged(path, rev)]].concat(), cancel),
+            Err(e) if is_absent(&e) || not_committed(&e) => {
+                match self.remote(&[args(head), vec![pegged(path, rev)]].concat(), cancel) {
+                    // How `proplist` says the path is not there at `rev`.
+                    Err(e) if e.message.contains("E145000") => Err(IdeError::not_found(e.message)),
+                    result => result,
+                }
+            }
             result => result,
         }
     }
@@ -852,7 +860,7 @@ mod tests {
     #[test]
     fn a_folder_that_is_a_link_is_found_above_a_path() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let root = ide_core::canonicalize(tmp.path()).unwrap();
         std::fs::create_dir_all(root.join("real")).unwrap();
         // Joined part by part: `mklink` reads a `/` in a Windows path as a switch.
         let link = root.join("new").join("link");

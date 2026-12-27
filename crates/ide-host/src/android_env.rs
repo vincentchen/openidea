@@ -4,6 +4,9 @@
 //! terminals. After a Gradle sync, a missing SDK, `platform-tools` or compile platform is reported
 //! with the `sdkmanager` command that installs it.
 
+#[cfg(unix)]
+pub(crate) mod kotlin;
+
 use crate::project::Project;
 use ide_android::SdkSource;
 use ide_core::IdeEvent;
@@ -80,6 +83,19 @@ fn effective_sdk(resolved: Option<(PathBuf, SdkSource)>, root: &Path) -> Option<
         .or(resolved)
 }
 
+/// The SDK folder whose `adb` and `emulator` the device chooser runs: the one Settings › Android
+/// shows. `None` unless it exists and the project is trusted, since the repository can name it.
+/// Reads no build script; asked for only once a sync reported Android modules.
+pub fn tools_sdk(project: &Project) -> Option<PathBuf> {
+    let trusted = project.is_trusted() && !project.light;
+    tools_sdk_in(trusted, &project.root, &project.settings.effective())
+}
+
+fn tools_sdk_in(trusted: bool, root: &Path, settings: &Settings) -> Option<PathBuf> {
+    let (dir, _) = trusted.then(|| effective_sdk(resolve(root, settings), root)).flatten()?;
+    dir.is_dir().then_some(dir)
+}
+
 /// The SDK Gradle builds with: AGP takes `sdk.dir` of `local.properties` over the environment its
 /// children get, so over the setting and the `.envrc` too.
 fn gradle_sdk(root: &Path, settings: &Settings, effective: Option<PathBuf>) -> Option<PathBuf> {
@@ -88,7 +104,7 @@ fn gradle_sdk(root: &Path, settings: &Settings, effective: Option<PathBuf>) -> O
 
 /// Whether two paths name one folder, however they are written (a link, `..`, the case on Windows).
 fn same_dir(a: &Path, b: &Path) -> bool {
-    a == b || matches!((dunce::canonicalize(a), dunce::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+    a == b || matches!((ide_core::canonicalize(a), ide_core::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// The lock of the project environment at `root`, which every window of that folder shares: held
@@ -318,6 +334,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn device_tools_come_from_the_shown_sdk_of_a_trusted_project_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, sdk) = (dir.path().join("p"), dir.path().join("sdk"));
+        std::fs::create_dir_all(root.join("android")).unwrap();
+        std::fs::create_dir_all(&sdk).unwrap();
+        std::fs::write(root.join("android/settings.gradle"), "").unwrap();
+        std::fs::write(root.join("android/local.properties"), "sdk.dir=../../sdk\n").unwrap();
+        let mut settings = Settings::default();
+        settings.languages.java.gradle.linked_projects = Some(vec!["android".into()]);
+        let found = tools_sdk_in(true, &root, &settings).expect("the linked build's local.properties");
+        assert!(same_dir(&found, &sdk));
+        assert_eq!(tools_sdk_in(false, &root, &settings), None, "a restricted project can't pick the adb that runs");
+        settings.languages.android.sdk = dir.path().join("gone").to_string_lossy().into_owned();
+        assert_eq!(tools_sdk_in(true, &root, &settings), None, "a missing SDK has no tools");
+    }
+
+    #[test]
     fn only_a_trusted_android_project_gets_an_sdk() {
         let dir = tempfile::tempdir().unwrap();
         let (root, cache, sdk) = (dir.path().join("p"), dir.path().join("cache"), dir.path().join("sdk"));
@@ -433,7 +466,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_closed_project_stores_no_sdk() {
         let dir = tempfile::tempdir().unwrap();
-        let base = dunce::canonicalize(dir.path()).unwrap();
+        let base = ide_core::canonicalize(dir.path()).unwrap();
         let (host, project, _) = opened(&base);
         let stored = || !ide_core::project_env::for_dir(&project.root).is_empty();
         assert!(stored(), "applied while it opened");
@@ -446,7 +479,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn overlapping_trust_changes_leave_the_last_ones_sdk() {
         let dir = tempfile::tempdir().unwrap();
-        let base = dunce::canonicalize(dir.path()).unwrap();
+        let base = ide_core::canonicalize(dir.path()).unwrap();
         let (host, project, _) = opened(&base);
         let trust = |on: bool| {
             project.trusted.store(on, std::sync::atomic::Ordering::Release);
@@ -471,7 +504,7 @@ mod tests {
         use ide_core::project_env;
         use ide_workspace::settings::SettingsScope::Project as Scope;
         let dir = tempfile::tempdir().unwrap();
-        let base = dunce::canonicalize(dir.path()).unwrap();
+        let base = ide_core::canonicalize(dir.path()).unwrap();
         let (host, project, _) = opened(&base);
         let root = project.root.clone();
         let worktrees = project.agents.worktrees_dir().to_path_buf();
@@ -547,7 +580,7 @@ mod tests {
     async fn the_global_sdk_reaches_android_projects_only() {
         use ide_workspace::settings::SettingsScope;
         let dir = tempfile::tempdir().unwrap();
-        let base = dunce::canonicalize(dir.path()).unwrap();
+        let base = ide_core::canonicalize(dir.path()).unwrap();
         let host = crate::Host::new(crate::HostConfig::for_test(&base));
         let (global, own) = (base.join("global-sdk"), base.join("own-sdk"));
         for (name, script, expected) in
@@ -590,7 +623,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn linking_an_android_build_applies_its_sdk_also_outside_the_project() {
         let dir = tempfile::tempdir().unwrap();
-        let base = dunce::canonicalize(dir.path()).unwrap();
+        let base = ide_core::canonicalize(dir.path()).unwrap();
         let (root, outside) = (base.join("ws"), base.join("outside"));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
@@ -617,7 +650,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_problem_is_reported_once_each_time_the_project_is_open() {
         let dir = tempfile::tempdir().unwrap();
-        let base = dunce::canonicalize(dir.path()).unwrap();
+        let base = ide_core::canonicalize(dir.path()).unwrap();
         let (host, project, titles) = opened(&base);
         let count = || titles.lock().unwrap().iter().filter(|t| *t == "Android SDK components missing").count();
         let cache = serde_json::json!({ "hash": "", "at_ms": 1.0, "error": null, "tasks": [], "projects": [

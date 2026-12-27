@@ -271,7 +271,8 @@ test("a narrow diff keeps navigation, settings and the difference count visible"
     });
   });
   expect(clipped).toEqual([]);
-  await toolbar.getByRole("button", { name: "Settings", exact: true }).click();
+  await toolbar.getByRole("button", { name: "Diff Options", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Viewer", exact: true }).click();
   await page.getByRole("menuitemcheckbox", { name: "Unified Viewer", exact: true }).click();
   await expect(toolbar.locator("..").locator(".cm-editor")).toHaveCount(1);
   await toolbar.getByRole("button", { name: "Next Difference", exact: true }).click();
@@ -361,7 +362,7 @@ test("a medium-width diff keeps its full status beside the viewer tools", async 
 
   const toolbar = page.getByRole("toolbar", { name: "Diff", exact: true });
   const status = toolbar.getByText("Contents differ only in line separators", { exact: true });
-  const settings = toolbar.getByRole("button", { name: "Settings", exact: true });
+  const settings = toolbar.getByRole("button", { name: "Diff Options", exact: true });
   await expect(status).toBeVisible();
   expect((await toolbar.boundingBox())!.width).toBeGreaterThan(380);
   await expect.poll(() => status.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThan(2);
@@ -373,6 +374,7 @@ test("a medium-width diff keeps its full status beside the viewer tools", async 
   await expect(toolbar.getByRole("button", { name: "Compare Next File", exact: true })).toBeVisible();
   await expect(toolbar.getByRole("button", { name: "Unified Viewer", exact: true })).toBeHidden();
   await settings.click();
+  await page.getByRole("menuitem", { name: "Viewer", exact: true }).click();
   await page.getByRole("menuitemcheckbox", { name: "Unified Viewer", exact: true }).click();
   await expect(toolbar.locator("..").locator(".cm-editor")).toHaveCount(1);
 });
@@ -427,11 +429,17 @@ test("maximizes a diff preview tab and restores its previous layout", async ({ w
   const project = page.getByRole("tree", { name: "Project", exact: true });
   await expect(project).toBeVisible();
   const before = (await viewer.boundingBox())!;
-  await toolbar.getByRole("button", { name: "Maximize Editor", exact: true }).click();
+  await page.evaluate(async () => {
+    const path = "/src/workbench/toolwindows/store.ts";
+    (await import(path)).hideAllToolWindows();
+  });
   await expect(project).toBeHidden();
   await expect.poll(async () => (await viewer.boundingBox())!.width).toBeGreaterThan(before.width + 100);
   await expect(toolbar).toContainText("1 difference");
-  await toolbar.getByRole("button", { name: "Restore Size", exact: true }).click();
+  await page.evaluate(async () => {
+    const path = "/src/workbench/toolwindows/store.ts";
+    (await import(path)).hideAllToolWindows();
+  });
   await expect(project).toBeVisible();
   await expect.poll(async () => Math.abs((await viewer.boundingBox())!.width - before.width)).toBeLessThan(2);
   await expect(toolbar).toContainText("1 difference");
@@ -489,7 +497,10 @@ test("skips binary and unchanged siblings and restores after changing preview fi
   await page.keyboard.press("Shift+F7");
   await page.keyboard.press("Shift+F7");
   await expect(selected).toContainText("a.ts");
-  await toolbar.getByRole("button", { name: "Restore Size", exact: true }).click();
+  await page.evaluate(async () => {
+    const path = "/src/workbench/toolwindows/store.ts";
+    (await import(path)).hideAllToolWindows();
+  });
   const maximized = await page.evaluate(async () => {
     const layoutPath = "/src/workbench/toolwindows/store.ts";
     return (await import(layoutPath)).useToolWindowLayout.getState().maximized;
@@ -763,4 +774,25 @@ test("Find Usages and Show Usages work on a declaration in the working-copy pane
   await expect(popup.getByRole("option", { name: /^settings\.gradle\.kts/ })).toBeVisible();
   await expect(diffTab).toBeVisible();
   await expect.poll(async () => (await requests()).length).toBe(2);
+});
+
+test("Escape twice closes two diff tabs without refocusing by hand", async ({ workbench: page }) => {
+  await page.evaluate(async () => {
+    const inputPath = "/src/features/vcs/diffInput.ts";
+    const { openDiff } = await import(inputPath);
+    for (const name of ["a.ts", "b.ts"]) {
+      await openDiff({
+        path: `/dev/acme-api/${name}`,
+        left: { type: "text", text: "before", label: "HEAD" },
+        right: { type: "text", text: "after", label: "Working tree" },
+      });
+    }
+  });
+  const tabs = page.getByRole("tablist", { name: "Editor tabs" }).getByRole("tab");
+  await expect(tabs).toHaveCount(2);
+  await expect(page.locator("[data-editor-focus] .cm-content:focus")).toHaveCount(1);
+  await page.keyboard.press("Escape");
+  await expect(tabs).toHaveCount(1);
+  await page.keyboard.press("Escape");
+  await expect(tabs).toHaveCount(0);
 });

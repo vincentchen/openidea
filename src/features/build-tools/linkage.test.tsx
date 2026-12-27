@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { _emitEditorEvent } from "@/editor/api";
 import { executeAction, registerAction, allActions, isActionEnabled } from "@/platform/actions";
 import { setContext } from "@/platform/context";
-import type { BuildModel, GradleModel, ProjectInfo, RunConfig } from "@/platform/ipc";
+import type { BuildModel, GradleModel, ProjectInfo, RunConfig, SyncProgress } from "@/platform/ipc";
+import type { Channel } from "@tauri-apps/api/core";
 import { emitLocalIdeEvent } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
 import { usePlatform } from "@/platform/platformInfo";
@@ -10,7 +12,15 @@ import { GradleView, MavenView } from "./BuildToolView";
 import { activate } from "./index";
 import { expandableKeys, gradleChildren, gradleRoots, gradleProjectKey } from "./model";
 import { executeBuildLine } from "./runAnything";
-import { classifyPickedPoms, mavenPomForImport, suggestsLoadingPom, useBuild } from "./store";
+import {
+  classifyPickedPoms,
+  loadModel,
+  mavenPomForImport,
+  noteExternalBuildChange,
+  suggestsLoadingPom,
+  syncTool,
+  useBuild,
+} from "./store";
 import { menuGroupItems, prepareMenuGroups, useEditorBanners } from "@/workbench/contributions";
 
 const mocks = vi.hoisted(() => ({
@@ -140,6 +150,104 @@ it.each(["files.exclude", "files.ignoredNames", "files"])("refreshes Maven disco
   }
 });
 
+it.each(["/p/build.gradle.kts", "/p/gradle/libs.versions.toml", "/p/build.sbt"])(
+  "reads the build model after saving %s without a watcher event",
+  async (path) => {
+    mocks.model.mockClear().mockResolvedValue(model);
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        _emitEditorEvent({ type: "docSaved", doc: 1, path });
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      expect(mocks.model).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
+
+it.each([false, true])("offers a Maven reload after a POM save (watcher event: %s)", async (watched) => {
+  const path = "/p/a/pom.xml";
+  const { useBanner } = useEditorBanners.getState().banners.get("buildTools.loadChanges")!;
+  const { result } = renderHook(() => useBanner(path));
+  expect(result.current).toBeNull();
+  mocks.model.mockClear().mockResolvedValue({ ...model, maven: { ...model.maven!, stale: true } });
+  vi.useFakeTimers();
+  try {
+    await act(async () => {
+      _emitEditorEvent({ type: "docSaved", doc: 1, path });
+      if (watched) emitLocalIdeEvent({ type: "fsChanged", created: [], modified: [path], removed: [] });
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(mocks.model).toHaveBeenCalledTimes(1);
+    expect(result.current?.actions?.[0]?.label).toBe("Load Maven Changes");
+    expect(mocks.sync).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+/** The model with project a read from `pom`, a file with another name than `pom.xml`. */
+const alternateModel = (pom: string, stale: boolean): BuildModel => ({
+  ...model,
+  maven: { ...model.maven!, stale, projects: [{ ...model.maven!.projects[0]!, pom }] },
+});
+
+// `<module>a/build-a.xml</module>` can name any file, so only the model knows that one.
+it.each([
+  ["a/pom-xc.xml", false],
+  ["a/pom-xc.xml", true],
+  ["a/build-a.xml", false],
+  ["a/build-a.xml", true],
+])("offers a Maven reload after saving the alternate POM %s (watcher event: %s)", async (pom, watched) => {
+  mocks.model.mockResolvedValue(alternateModel(pom, false));
+  await act(() => loadModel());
+  const path = `/p/${pom}`;
+  const { useBanner } = useEditorBanners.getState().banners.get("buildTools.loadChanges")!;
+  const { result } = renderHook(() => useBanner(path));
+  expect(result.current).toBeNull();
+  mocks.model.mockClear().mockResolvedValue(alternateModel(pom, true));
+  vi.useFakeTimers();
+  try {
+    await act(async () => {
+      _emitEditorEvent({ type: "docSaved", doc: 1, path });
+      if (watched) emitLocalIdeEvent({ type: "fsChanged", created: [], modified: [path], removed: [] });
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(mocks.model).toHaveBeenCalledTimes(1);
+    expect(result.current?.actions?.[0]?.label).toBe("Load Maven Changes");
+    expect(mocks.sync).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each([
+  ["modified", "/p/a/build-a.xml", 1],
+  ["removed", "/p/a/build-a.xml", 1],
+  // Back after a branch switch: the model no longer lists it, only its name tells.
+  ["created", "/p/b/pom-xc.xml", 1],
+  ["modified", "/p/a/logback.xml", 0],
+  ["modified", "/p/a/mypom-xc.xml", 0],
+] as const)("reloads Maven after an outside change of an alternate POM: %s %s", async (kind, path, reloads) => {
+  mocks.model.mockResolvedValue(alternateModel("a/build-a.xml", false));
+  await act(() => loadModel());
+  mocks.model.mockClear().mockResolvedValue(alternateModel("a/build-a.xml", true));
+  if (reloads) mocks.sync.mockResolvedValueOnce(model);
+  vi.useFakeTimers();
+  try {
+    await act(async () => {
+      emitLocalIdeEvent({ type: "fsChanged", created: [], modified: [], removed: [], [kind]: [path] });
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(mocks.model).toHaveBeenCalledTimes(reloads);
+    expect(mocks.sync).toHaveBeenCalledTimes(reloads);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("re-reads the build model when an applied Groovy or Kotlin script changes", async () => {
   vi.useFakeTimers();
   try {
@@ -152,6 +260,51 @@ it("re-reads the build model when an applied Groovy or Kotlin script changes", a
       });
       expect(mocks.model).toHaveBeenCalledTimes(calls + 1);
     }
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each([
+  ["/p/a/.mvn/maven.config", false],
+  ["/p/a/.mvn/jvm.config", true],
+] as const)("offers a Maven reload after saving %s (watcher event: %s)", async (path, watched) => {
+  const { useBanner } = useEditorBanners.getState().banners.get("buildTools.loadChanges")!;
+  const { result } = renderHook(() => useBanner("/p/a/pom.xml"));
+  expect(result.current).toBeNull();
+  mocks.model.mockClear().mockResolvedValue({ ...model, maven: { ...model.maven!, stale: true } });
+  vi.useFakeTimers();
+  try {
+    await act(async () => {
+      _emitEditorEvent({ type: "docSaved", doc: 1, path });
+      if (watched) emitLocalIdeEvent({ type: "fsChanged", created: [], modified: [path], removed: [] });
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(mocks.model).toHaveBeenCalledTimes(1);
+    expect(result.current?.actions?.[0]?.label).toBe("Load Maven Changes");
+    expect(mocks.sync).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each([
+  ["created", "/p/.mvn/maven.config", 1],
+  ["modified", "C:\\p\\a\\.mvn\\jvm.config", 1],
+  ["removed", "/p/a/.mvn/extensions.xml", 1],
+  ["modified", "/p/a/extensions.xml", 0],
+  ["modified", "/p/a/.mvn/other.config", 0],
+] as const)("checks for external Maven option changes: %s %s", async (kind, path, reloads) => {
+  mocks.model.mockClear().mockResolvedValue({ ...model, maven: { ...model.maven!, stale: true } });
+  if (reloads) mocks.sync.mockResolvedValueOnce(model);
+  vi.useFakeTimers();
+  try {
+    await act(async () => {
+      emitLocalIdeEvent({ type: "fsChanged", created: [], modified: [], removed: [], [kind]: [path] });
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(mocks.model).toHaveBeenCalledTimes(reloads);
+    expect(mocks.sync).toHaveBeenCalledTimes(reloads);
   } finally {
     vi.useRealTimers();
   }
@@ -556,6 +709,14 @@ it("classifies inside, sibling and lexical paths without a filesystem walk", () 
   }
 });
 
+it("links a manually picked alternate POM beside pom.xml", async () => {
+  mocks.open.mockResolvedValue(["/p/pom-xc.xml"]);
+  await act(async () => {
+    await executeAction("maven.addProjects");
+  });
+  expect(mocks.set).toHaveBeenCalledWith("project", "languages.java.maven.linkedProjects", '["pom-xc.xml"]');
+});
+
 it("links picked POMs that no reactor lists as independent top-level projects", async () => {
   mocks.get.mockResolvedValue({
     languages: { java: { maven: { unlinkedProjects: ["b/pom.xml"], linkedProjects: ["tools/pom.xml"] } } },
@@ -684,9 +845,11 @@ it("runs duplicate task paths with the selected build's wrapper, cwd and offline
     },
   });
   render(<GradleView />);
+  // The root of each build also lists the aggregated tasks of the whole build (IDEA semantics),
+  // so `test` appears twice per build: once at the root, once under :app.
   const tasks = screen.getAllByText("test");
-  expect(tasks).toHaveLength(2);
-  await act(async () => fireEvent.doubleClick(tasks[1]!));
+  expect(tasks).toHaveLength(4);
+  await act(async () => fireEvent.doubleClick(tasks[3]!));
   expect(executeBuildLine("gradle", "test")).toBe(true);
   off();
   expect(started).toHaveLength(2);
@@ -719,13 +882,78 @@ it("drops a late link result after the user changes projects", async () => {
   expect(useBuild.getState().model).toBeNull();
 });
 
+it("keeps a Gradle link picked right after a Maven reload that saw an outside change", async () => {
+  const stale: BuildModel = { ...model, maven: { ...model.maven!, stale: true } };
+  let finish!: (m: BuildModel) => void;
+  mocks.sync.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+  const reload = syncTool("maven");
+  mocks.model.mockResolvedValue(stale);
+  noteExternalBuildChange();
+  await act(async () => loadModel());
+  mocks.link.mockResolvedValue({ ...stale, gradle: [gradleBuild("first")] });
+  let pick!: (paths: string[]) => void;
+  mocks.open.mockReturnValue(new Promise((resolve) => (pick = resolve)));
+  const linking = executeAction("gradle.linkProjects");
+  await act(async () => {
+    finish(stale);
+    await reload;
+  });
+  await act(async () => {
+    pick(["/p/first/settings.gradle"]);
+    await linking;
+  });
+  expect(mocks.link).toHaveBeenCalledWith(["/p/first/settings.gradle"]);
+});
+
+// With attached projects the model lists staleRoots, so the follow-up runs as after an automatic reload.
+it.each(["by hand", "automatically"] as const)(
+  "keeps a Gradle link picked right after a Maven reload started %s with attached projects",
+  async (how) => {
+    const attached = (stale: boolean): BuildModel => ({
+      ...model,
+      maven: { ...model.maven!, stale, staleRoots: stale ? ["/p"] : [], changedRoots: stale ? ["/p"] : [] },
+    });
+    mocks.model.mockResolvedValue(attached(false));
+    await act(async () => loadModel());
+    let finish!: (m: BuildModel) => void;
+    mocks.sync.mockReturnValueOnce(new Promise((resolve) => (finish = resolve))).mockReturnValue(new Promise(() => {}));
+    mocks.model.mockResolvedValue(attached(true));
+    noteExternalBuildChange();
+    if (how === "by hand") void syncTool("maven");
+    await act(async () => loadModel());
+    noteExternalBuildChange();
+    await act(async () => loadModel());
+    mocks.link.mockResolvedValue({ ...attached(true), gradle: [gradleBuild("first")] });
+    let pick!: (paths: string[]) => void;
+    mocks.open.mockReturnValue(new Promise((resolve) => (pick = resolve)));
+    const linking = executeAction("gradle.linkProjects");
+    await act(async () => finish(attached(true)));
+    await act(async () => {
+      pick(["/p/first/settings.gradle"]);
+      await linking;
+    });
+    // The reload and its follow-up.
+    expect(mocks.sync).toHaveBeenCalledTimes(2);
+    expect(mocks.link).toHaveBeenCalledWith(["/p/first/settings.gradle"]);
+  },
+);
+
 it("routes Reload to the chosen independent build", async () => {
   const model: BuildModel = { maven: null, gradle: [gradleBuild("first"), gradleBuild("second")] };
   mocks.sync.mockResolvedValue(model);
   act(() => useBuild.setState({ model }));
   await executeAction("gradle.reload", { buildDir: "second" });
   await vi.waitFor(() =>
-    expect(mocks.sync).toHaveBeenCalledWith("gradle", expect.any(Number), false, [], "second", expect.anything()),
+    expect(mocks.sync).toHaveBeenCalledWith(
+      "gradle",
+      expect.any(Number),
+      false,
+      [],
+      "second",
+      expect.anything(),
+      false,
+      false,
+    ),
   );
 });
 
@@ -856,7 +1084,16 @@ it("offers builds found only in subfolders instead of syncing them on open", asy
   ]);
   offers[0]!.actions[0]!.run();
   await vi.waitFor(() =>
-    expect(mocks.sync).toHaveBeenCalledWith("maven", expect.any(Number), false, [], null, expect.anything()),
+    expect(mocks.sync).toHaveBeenCalledWith(
+      "maven",
+      expect.any(Number),
+      false,
+      [],
+      null,
+      expect.anything(),
+      false,
+      false,
+    ),
   );
 });
 
@@ -881,6 +1118,15 @@ it("syncs builds at the project root and builds the user linked without asking",
   ]);
   expect(mocks.notify).not.toHaveBeenCalledWith(expect.objectContaining({ title: expect.stringMatching(/found$/) }));
   act(() => useProject.setState({ settings: null }));
+});
+
+it("syncs a nested Gradle build linked in IntelliJ IDEA without asking", async () => {
+  const root = unsynced({ maven: null, gradle: [{ ...gradleBuild("mc/1.7.10"), linkedInIdea: true }] });
+  mocks.sync.mockResolvedValue(root);
+  act(() => useBuild.setState({ root: "/idea", model: root }));
+  await vi.waitFor(() => expect(mocks.sync).toHaveBeenCalledTimes(1));
+  expect(mocks.sync.mock.calls.map((c) => [c[0], c[4]])).toEqual([["gradle", "mc/1.7.10"]]);
+  expect(mocks.notify).not.toHaveBeenCalledWith(expect.objectContaining({ key: "build-found-gradle" }));
 });
 
 async function folderActions(...paths: string[]) {
@@ -1012,4 +1258,90 @@ it("checks the same linked POM when opening the file menu through an alias", asy
   mocks.canonical.mockResolvedValueOnce("/p/a/pom.xml");
   await prepareMenuGroups("projectView", ctx);
   expect(mavenItems(ctx)).toEqual([]);
+});
+
+it("leads a failed sync's banner with the root cause and offers the Gradle JVM when the build needs a newer one", async () => {
+  const syncError =
+    "Gradle runs on Java 17, but this build needs JDK 25 or newer.\n" +
+    "Dependency requires at least JVM runtime version 25. This build uses a Java 17 JVM.\n\n" +
+    "A problem occurred configuring root project 'mod'.\n> Could not resolve all artifacts for configuration 'classpath'.";
+  act(() => useBuild.setState({ model: { maven: null, gradle: [{ ...gradleBuild("mod"), syncError }] } }));
+  const opened: unknown[] = [];
+  const off = registerAction({
+    id: "file.settings",
+    title: "Settings",
+    hidden: true,
+    run: ({ arg }) => void opened.push(arg),
+  });
+  render(<GradleView />);
+  expect(screen.getByText("Gradle runs on Java 17, but this build needs JDK 25 or newer.")).toBeTruthy();
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Choose Gradle JVM" })));
+  expect(opened).toEqual(["build.gradle"]);
+  off();
+});
+
+it("feeds each build's sync to the Build tool window's Sync tab and offers it when the sync fails", async () => {
+  const { useBuildSync } = await import("@/platform/buildSync");
+  const cause = "Dependency requires at least JVM runtime version 25. This build uses a Java 17 JVM.";
+  const failed: BuildModel = {
+    maven: null,
+    gradle: [gradleBuild("first"), { ...gradleBuild("second"), syncError: cause }],
+  };
+  mocks.sync.mockImplementation(
+    async (
+      _tool: unknown,
+      _request: unknown,
+      _offline: unknown,
+      _profiles: unknown,
+      _dir: unknown,
+      channel: Channel<SyncProgress>,
+    ) => {
+      const send = (p: Partial<SyncProgress>) =>
+        (channel.onmessage as (p: SyncProgress) => void)({
+          message: "",
+          fraction: null,
+          line: null,
+          build: null,
+          event: null,
+          ...p,
+        });
+      send({ build: "first", event: { kind: "started", name: "first", startedAtMs: 1 } });
+      send({ build: "first", event: { kind: "finished", durationMs: 10, outcome: { status: "succeeded" } } });
+      send({ build: "second", event: { kind: "started", name: "second", startedAtMs: 2 } });
+      send({ build: "second", line: "FAILURE: Build failed with an exception." });
+      const failure = { cause, detail: cause, hint: null };
+      send({
+        build: "second",
+        event: { kind: "finished", durationMs: 20, outcome: { status: "failed", failures: [failure] } },
+      });
+      return failed;
+    },
+  );
+  act(() => useBuild.setState({ model: { maven: null, gradle: [gradleBuild("first"), gradleBuild("second")] } }));
+  await act(async () => syncTool("gradle"));
+  const run = useBuildSync.getState().run!;
+  expect(run.status).toBe("failed");
+  expect(run.builds.map((b) => [b.dir, b.status])).toEqual([
+    ["first", "success"],
+    ["second", "failed"],
+  ]);
+  expect(run.builds[1]!.failures[0]!.cause).toBe(cause);
+  const shown: unknown[] = [];
+  const off = registerAction({
+    id: "build.showSync",
+    title: "Show Sync in Build",
+    hidden: true,
+    run: () => void shown.push(1),
+  });
+  const notification = mocks.notify.mock.calls.at(-1)![0] as {
+    title: string;
+    actions: { label: string; run: () => void }[];
+  };
+  expect(notification.title).toBe("Gradle sync failed");
+  notification.actions.find((a) => a.label === "Show in Build")!.run();
+  render(<GradleView />);
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Show in Build" })));
+  expect(shown).toHaveLength(2);
+  off();
+  act(() => useBuildSync.setState({ run: null }));
 });

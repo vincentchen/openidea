@@ -49,10 +49,14 @@ export const SERVICES_VIEW_FOCUS = "servicesViewFocus";
 
 /** Reports one provider's roots into the tree store (hooks can't run in a loop over providers). */
 function ProviderRoots({ provider }: { provider: ServiceProviderContribution }) {
+  const shown = usePaneShown();
   const roots = provider.useRoots();
   useEffect(() => setProviderRoots(provider.id, roots), [provider.id, roots]);
   useEffect(() => () => clearProviderRoots(provider.id), [provider.id]);
-  useEffect(() => provider.watch?.(), [provider]);
+  useEffect(() => {
+    if (!shown) return;
+    return provider.watch?.();
+  }, [provider, shown]);
   return null;
 }
 
@@ -276,6 +280,7 @@ export function ServicesTreeView() {
               <Tree<ServiceTreeItem>
                 key={location}
                 focusContext={SERVICES_VIEW_FOCUS}
+                jumpToSourceAction={owner?.id === "docker" ? "docker.jumpToSource" : undefined}
                 reorder={reorder}
                 roots={roots}
                 getKey={(n) => n.key}

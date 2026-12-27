@@ -1,9 +1,10 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChangeSet, EditorState, StateEffect } from "@codemirror/state";
 import { showTooltip, type Tooltip } from "@codemirror/view";
 import { foldedRanges, indentUnit, language as languageFacet } from "@codemirror/language";
 import {
   HEAVY_LIMIT,
+  markLibraryFile,
   onEditorEvent,
   registerSaveParticipant,
   remoteChange,
@@ -11,10 +12,19 @@ import {
   shownAgain,
 } from "@/editor/api";
 import type { DocId } from "@/platform/ipc";
+import { useProject } from "@/platform/project";
+import { useProjectRoots } from "@/platform/projectRoots";
 import { createMemoryBackend, type DocDirtyEvent, type MemoryBackend } from "../backend";
-import { _resetLanguages } from "../cm/languages";
+import { _resetLanguages, findLanguageDescription } from "../cm/languages";
 import { heavyExtension } from "../cm/setup";
-import { DocModel, DocumentManager, ModifiedRanges, saveCleanupChanges, useDocMeta } from "./document";
+import {
+  DocModel,
+  DocumentManager,
+  HIGHLIGHTS_RETRY_DELAY,
+  ModifiedRanges,
+  saveCleanupChanges,
+  useDocMeta,
+} from "./document";
 import { EditorSlot, type SlotHost } from "./slot";
 import { formatOptionsOf } from "@/editor/lsp/format";
 import { convertIndentsToSpacesSpec, convertIndentsToTabsSpec } from "../cm/lines";
@@ -65,6 +75,57 @@ function setup(files: Record<string, string>, settings = {}) {
 }
 
 afterEach(() => useDocMeta.setState({}, true));
+
+describe("plugin syntax provider retry (#11157)", () => {
+  it("re-asks the backend when a plugin language's provider answered empty, and stops once it answers", async () => {
+    vi.useFakeTimers();
+    try {
+      const { backend, manager } = setup({});
+      const open = backend.open.bind(backend);
+      vi.spyOn(backend, "open").mockImplementation(async (file) => ({ ...(await open(file)), language: "starlark" }));
+      const highlights = vi
+        .spyOn(backend, "highlights")
+        .mockResolvedValueOnce({ kinds: [], data: [] })
+        .mockResolvedValue({ kinds: ["function"], data: [0, 5, 0] });
+      try {
+        const model = await manager.acquire("/p/BUILD.bazel");
+        expect(model.desc).toBeNull();
+        await vi.advanceTimersByTimeAsync(1500);
+        expect(highlights).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(HIGHLIGHTS_RETRY_DELAY);
+        expect(highlights).toHaveBeenCalledTimes(2);
+        // The provider answered: no further re-asks.
+        await vi.advanceTimersByTimeAsync(HIGHLIGHTS_RETRY_DELAY * 3);
+        expect(highlights).toHaveBeenCalledTimes(2);
+      } finally {
+        manager.stop();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("gives up after a bounded number of re-asks when the provider never answers", async () => {
+    vi.useFakeTimers();
+    try {
+      const { backend, manager } = setup({});
+      const open = backend.open.bind(backend);
+      vi.spyOn(backend, "open").mockImplementation(async (file) => ({ ...(await open(file)), language: "starlark" }));
+      const highlights = vi.spyOn(backend, "highlights").mockResolvedValue({ kinds: [], data: [] });
+      try {
+        await manager.acquire("/p/BUILD.bazel");
+        await vi.advanceTimersByTimeAsync(1500);
+        expect(highlights).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(HIGHLIGHTS_RETRY_DELAY * 10);
+        expect(highlights).toHaveBeenCalledTimes(6);
+      } finally {
+        manager.stop();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
 
 describe("DocumentManager + slots", () => {
   it("keeps a mounted editor and its offline typing when a host assigns a new document id", async () => {
@@ -173,6 +234,50 @@ describe("DocumentManager + slots", () => {
     await frame();
     expect(model.language).not.toBeNull();
     expect(model.getMeta().language).toBe("kotlin");
+    await vi.waitFor(() => expect(highlights).toHaveBeenCalledWith(model.doc));
+    manager.stop();
+  });
+
+  it("skips YAML parsing and background requests for large Unity scenes", async () => {
+    const path = "/p/Assets/Large.unity";
+    const { backend, manager, frame } = setup({ [path]: "%YAML 1.1\n--- !u!1 &1\nGameObject:\n" });
+    const open = backend.open.bind(backend);
+    vi.spyOn(backend, "open").mockImplementation(async (file) => ({
+      ...(await open(file)),
+      language: "unity-yaml",
+      uiMode: "YAML",
+      large: true,
+    }));
+    const highlights = vi.spyOn(backend, "highlights");
+    const outline = vi.spyOn(backend, "outline");
+    try {
+      const model = await manager.acquire(path);
+      await model.loadLanguage();
+      model.scheduleRefresh(0);
+      await frame();
+      expect(model.language).toBeNull();
+      expect(highlights).not.toHaveBeenCalled();
+      expect(outline).not.toHaveBeenCalled();
+    } finally {
+      manager.stop();
+    }
+  });
+
+  it("requests Unity YAML highlights while retaining its CodeMirror YAML language", async () => {
+    const path = "/p/Assets/Level.unity";
+    const { backend, manager, frame } = setup({ [path]: "%YAML 1.1\n--- !u!1 &1\nGameObject:\n  m_Name: Player\n" });
+    const open = backend.open.bind(backend);
+    vi.spyOn(backend, "open").mockImplementation(async (file) => ({
+      ...(await open(file)),
+      language: "unity-yaml",
+      uiMode: "YAML",
+    }));
+    const highlights = vi.spyOn(backend, "highlights").mockResolvedValue({ kinds: ["keyword"], data: [0, 5, 0] });
+    const model = await manager.acquire(path);
+    await frame();
+    expect(model.language).not.toBeNull();
+    expect(model.getMeta().language).toBe("unity-yaml");
+    expect(model.getMeta().uiMode).toBe("YAML");
     await vi.waitFor(() => expect(highlights).toHaveBeenCalledWith(model.doc));
     manager.stop();
   });
@@ -492,7 +597,7 @@ describe("DocumentManager + slots", () => {
         const dirty = state[path]?.dirty;
         if (dirty !== undefined && dirty !== previous[path]?.dirty) transitions.push(dirty);
       });
-      let pending: Promise<void> | undefined;
+      let pending: Promise<string | undefined> | undefined;
       try {
         slot.dispatchLocal({ changes: { from: 4, insert: " saved" } });
         await model.sync.whenIdle();
@@ -584,7 +689,7 @@ describe("DocumentManager + slots", () => {
       await write.promise;
       await originalSave(doc);
     });
-    let pending: Promise<void> | undefined;
+    let pending: Promise<string | undefined> | undefined;
     try {
       slot.dispatchLocal({ changes: { from: 4, insert: " first" } });
       await model.sync.whenIdle();
@@ -821,6 +926,213 @@ describe("DocumentManager + slots", () => {
     }
   });
 
+  describe("a library source whose module is linked to the project", () => {
+    const path = "/linked/src/Foo.java";
+    const link = (linkedModules: string[], librariesListed = true) =>
+      useProjectRoots.setState({
+        root: "/p",
+        librariesListed,
+        linkedModules,
+        detected: linkedModules.map((m) => ({ path: m.slice(1), kind: "source", detectedFrom: `${m}/pom.xml` })),
+      });
+    beforeEach(() => {
+      useProject.setState({ project: { root: "/p" } as never });
+      link([]);
+      markLibraryFile(path);
+    });
+    afterEach(() => {
+      link(["/linked"]);
+      useProjectRoots.setState({ root: null, librariesListed: false, linkedModules: [], detected: [] });
+      useProject.setState({ project: null });
+    });
+
+    it("becomes editable, and stays so with its edits when the module is unlinked", async () => {
+      const { manager } = setup({ [path]: "class Foo {}", "/p/Other.java": "class Other {}" });
+      const model = await manager.acquire(path);
+      const slot = new EditorSlot(model, "t1", host);
+      const other = new EditorSlot(await manager.acquire("/p/Other.java"), "t2", host);
+      const untouched = other.currentState();
+      expect(slot.currentState().readOnly).toBe(true);
+      link(["/linked"]);
+      expect(model.getMeta()).toMatchObject({ readOnly: false, banner: null });
+      expect(slot.currentState().readOnly).toBe(false);
+      // A request under way in another document goes on: its editor isn't configured anew.
+      expect(other.currentState()).toBe(untouched);
+      link([]);
+      model.setMeta({ dirty: true });
+      await model.save("explicit");
+      expect(model.getMeta()).toMatchObject({ dirty: false, readOnly: false });
+      slot.dispose();
+      other.dispose();
+    });
+
+    it("stays read-only when the file itself is", async () => {
+      const { backend, manager } = setup({ [path]: "class Foo {}" });
+      let handler: Parameters<NonNullable<typeof backend.onReadOnly>>[0] = () => {};
+      backend.onReadOnly = (h) => {
+        handler = h;
+        return () => {};
+      };
+      manager.stop();
+      manager.start();
+      const model = await manager.acquire(path);
+      handler({ doc: model.doc, readOnly: true });
+      link(["/linked"]);
+      expect(model.getMeta()).toMatchObject({ readOnly: true, banner: "readOnly" });
+      handler({ doc: model.doc, readOnly: false });
+      expect(model.getMeta()).toMatchObject({ readOnly: false, banner: null });
+    });
+
+    it("keeps what Make File Read-only / Writable set", async () => {
+      const { manager } = setup({ [path]: "class Foo {}" });
+      const model = await manager.acquire(path);
+      model.setReadOnly(false);
+      model.setReadOnly(true);
+      link(["/linked"]);
+      expect(model.getMeta()).toMatchObject({ readOnly: true, banner: "readOnly" });
+    });
+
+    it("is read-only again once its folder is listed as a library, but not over unsaved edits", async () => {
+      const { manager } = setup({ [path]: "class Foo {}" });
+      const model = await manager.acquire(path);
+      link(["/linked"]);
+      model.setMeta({ dirty: true });
+      const dispose = setLibraryRoots("test", ["/linked/src"]);
+      try {
+        expect(model.getMeta().readOnly).toBe(false);
+        await model.save("explicit");
+        // Nothing is left to save: it is read-only at once.
+        expect(model.getMeta()).toMatchObject({ dirty: false, readOnly: true, banner: null });
+      } finally {
+        dispose();
+      }
+      expect(model.getMeta().readOnly).toBe(false);
+    });
+
+    it("stays writable after the save when the user made it so meanwhile", async () => {
+      const { manager } = setup({ [path]: "class Foo {}" });
+      link(["/linked"]);
+      const model = await manager.acquire(path);
+      model.setMeta({ dirty: true });
+      const dispose = setLibraryRoots("test", ["/linked/src"]);
+      model.setReadOnly(true);
+      model.setReadOnly(false);
+      await model.save("explicit");
+      expect(model.getMeta()).toMatchObject({ dirty: false, readOnly: false });
+      dispose();
+    });
+
+    it("waits for both lists before it releases the file", async () => {
+      const { manager } = setup({ [path]: "class Foo {}" });
+      const model = await manager.acquire(path);
+      useProjectRoots.setState({ librariesListed: false });
+      link(["/linked"], false);
+      expect(model.getMeta().readOnly).toBe(true);
+      useProjectRoots.setState({ librariesListed: true });
+      expect(model.getMeta().readOnly).toBe(false);
+    });
+
+    it("is read-only when a navigation opens it after its module was unlinked and its edits saved", async () => {
+      const { manager } = setup({ [path]: "class Foo {}" });
+      link(["/linked"]);
+      const model = await manager.acquire(path);
+      model.setMeta({ dirty: true });
+      link([]);
+      // Kept without a tab for its unsaved edits, then opened again.
+      markLibraryFile(path);
+      expect(await manager.acquire(path)).toBe(model);
+      expect(model.getMeta().readOnly).toBe(false);
+      await model.save("explicit");
+      expect(model.getMeta()).toMatchObject({ dirty: false, readOnly: true });
+    });
+
+    it.each([
+      ["outside the modules", []],
+      ["in a module", ["/linked"]],
+    ])("leaves a library file %s writable that was made so", async (_, modules) => {
+      const dispose = setLibraryRoots("test", ["/linked/src"]);
+      const { manager } = setup({ [path]: "class Foo {}" });
+      link(modules);
+      const model = await manager.acquire(path);
+      expect(model.getMeta().readOnly).toBe(true);
+      model.setReadOnly(false);
+      link([...modules]);
+      expect(model.getMeta().readOnly).toBe(false);
+      model.setMeta({ dirty: true });
+      expect(await manager.acquire(path)).toBe(model);
+      await model.save("explicit");
+      expect(await manager.acquire(path)).toBe(model);
+      expect(model.getMeta()).toMatchObject({ dirty: false, readOnly: false });
+      dispose();
+    });
+
+    it("leaves a file opened by hand editable when a navigation opens it too", async () => {
+      const file = "/elsewhere/Direct.java";
+      const { manager } = setup({ [file]: "" });
+      const model = await manager.acquire(file);
+      markLibraryFile(file);
+      expect(await manager.acquire(file)).toBe(model);
+      expect(model.getMeta().readOnly).toBe(false);
+    });
+
+    it("leaves the files in the project folder and of an unlinked module as they are", async () => {
+      const files = ["/p/lib/Own.java", "/linked/src/Direct.java"];
+      const { manager } = setup(Object.fromEntries(files.map((f) => [f, ""])));
+      link(["/linked"]);
+      const models = await Promise.all(files.map((f) => manager.acquire(f)));
+      link([]);
+      const dispose = setLibraryRoots("test", ["/p/lib", "/linked/src"]);
+      expect(models.map((m) => m.getMeta().readOnly)).toEqual([false, false]);
+      dispose();
+    });
+
+    it("configures the editors of a file opened before the module arrived for the project", async () => {
+      const file = "/linked/src/Direct.java";
+      const { manager } = setup({ [file]: "class Direct {}" });
+      const slot = new EditorSlot(await manager.acquire(file), "t1", host);
+      const sync = vi.spyOn(slot, "syncContributions");
+      link(["/linked"]);
+      expect(sync).toHaveBeenCalledExactlyOnceWith(true);
+      link(["/linked"]);
+      expect(sync).toHaveBeenCalledOnce();
+      slot.dispose();
+    });
+
+    it("keeps a read-only change that arrives while the document opens", async () => {
+      const { backend, manager } = setup({ [path]: "class Foo {}" });
+      let handler: Parameters<NonNullable<typeof backend.onReadOnly>>[0] = () => {};
+      backend.onReadOnly = (h) => {
+        handler = h;
+        return () => {};
+      };
+      manager.stop();
+      manager.start();
+      const open = vi.spyOn(backend, "open");
+      const load = vi.spyOn(DocModel.prototype, "loadLanguage").mockImplementation(async () => {
+        const info = await open.mock.results[0]!.value;
+        handler({ doc: info.id, readOnly: true });
+        link(["/linked"]);
+      });
+      try {
+        expect((await manager.acquire(path)).getMeta()).toMatchObject({ readOnly: true, banner: "readOnly" });
+      } finally {
+        load.mockRestore();
+        manager.stop();
+      }
+    });
+
+    it("opens editable when the module arrives while the document opens", async () => {
+      const { manager } = setup({ [path]: "class Foo {}" });
+      const load = vi.spyOn(DocModel.prototype, "loadLanguage").mockImplementation(async () => link(["/linked"]));
+      try {
+        expect((await manager.acquire(path)).getMeta()).toMatchObject({ readOnly: false, banner: null });
+        expect(load).toHaveBeenCalledOnce();
+      } finally {
+        load.mockRestore();
+      }
+    });
+  });
+
   it.each(["ts", "mts", "cts"])("loads Angular inline templates for .%s documents", async (ext) => {
     const path = `/p/src/app.${ext}`;
     const { manager } = setup({
@@ -851,6 +1163,28 @@ describe("DocumentManager + slots", () => {
       expect(manager.byPath.has("/p/b.txt")).toBe(false);
       await manager.saveAll("explicit");
       expect(backend.files.get("/p/a.txt")).toBe("changed a\n");
+    } finally {
+      manager.stop();
+    }
+  });
+
+  it("reports the paths its save wrote, and nothing for a file it did not write", async () => {
+    const { backend, manager } = setup({ "/p/a.txt": "a\n", "/p/b.txt": "b\n" }, { files: { autoSave: false } });
+    try {
+      const a = await manager.acquire("/p/a.txt");
+      const slot = new EditorSlot(a, "t1", host);
+      backend.patch(a.doc, [{ from: 0, to: 0, insert: "changed " }]);
+      slot.dispose();
+      await manager.acquire("/p/b.txt");
+      await new Promise((r) => setTimeout(r, 0));
+      const written = new Set<string>();
+      await manager.saveAll("explicit", false, undefined, written);
+      expect(backend.files.get("/p/a.txt")).toBe("changed a\n");
+      expect(written).toEqual(new Set(["/p/a.txt"]));
+      // A save that writes nothing reports nothing.
+      written.clear();
+      await manager.saveAll("explicit", false, undefined, written);
+      expect(written.size).toBe(0);
     } finally {
       manager.stop();
     }
@@ -1358,6 +1692,162 @@ describe("DocumentManager.acquire", () => {
       expect(model.sync.serverVersion).toBe(2);
       expect(model.getMeta().dirty).toBe(false);
     } finally {
+      manager.releaseProjectDocuments();
+      manager.stop();
+    }
+  });
+});
+
+describe("dynamic large-file transitions", () => {
+  it("disables language, heavy decorations and contributions when a paste crosses maxCodeInsightFileSizeMb and restores on shrink", async () => {
+    const path = "/p/console.sql";
+    const { backend, manager, frame } = setup({ [path]: "SELECT 1;" }, { editor: { maxCodeInsightFileSizeMb: 1 } });
+    const folding = vi.spyOn(backend, "folding");
+    const slot = new EditorSlot(await manager.acquire(path), "t1", host);
+    const model = slot.model;
+    const view = slot.mount(document.body);
+    try {
+      await model.loadLanguage();
+      await frame();
+      expect(model.ctx().large).toBeUndefined();
+      expect(model.getMeta().banner).toBeNull();
+      expect(model.language).not.toBeNull();
+      expect(view.state.facet(languageFacet)).not.toBeNull();
+      folding.mockClear();
+
+      const big = "x".repeat(1024 * 1024 + 64);
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: big },
+        userEvent: "input.paste",
+      });
+      await frame();
+      expect(model.ctx().large).toBe(true);
+      expect(model.getMeta().banner).toBe("codeInsightDisabled");
+      expect(model.language).toBeNull();
+      expect(view.state.facet(languageFacet)).toBeNull();
+      expect(folding).not.toHaveBeenCalled();
+
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: "SELECT 2;" },
+        userEvent: "undo",
+      });
+      await model.loadLanguage();
+      await frame();
+      expect(model.ctx().large).toBeUndefined();
+      expect(model.getMeta().banner).toBeNull();
+      expect(model.language).not.toBeNull();
+      expect(view.state.facet(languageFacet)).not.toBeNull();
+    } finally {
+      slot.dispose();
+      manager.releaseProjectDocuments();
+      manager.stop();
+    }
+  });
+
+  it("enforces maxCodeInsightFileSizeMb on open without info.large and restores on shrink", async () => {
+    const path = "/p/persisted-console.sql";
+    const big = "x".repeat(1024 * 1024 + 64);
+    const { backend, manager, frame } = setup({ [path]: big }, { editor: { maxCodeInsightFileSizeMb: 1 } });
+    const folding = vi.spyOn(backend, "folding");
+    const slot = new EditorSlot(await manager.acquire(path), "t1", host);
+    const model = slot.model;
+    const view = slot.mount(document.body);
+    try {
+      await model.loadLanguage();
+      await frame();
+      expect(model.ctx().large).toBe(true);
+      expect(model.getMeta().banner).toBe("codeInsightDisabled");
+      expect(model.language).toBeNull();
+      expect(view.state.facet(languageFacet)).toBeNull();
+      expect(folding).not.toHaveBeenCalled();
+
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: "SELECT 1;" },
+        userEvent: "delete",
+      });
+      await model.loadLanguage();
+      await frame();
+      expect(model.ctx().large).toBeUndefined();
+      expect(model.getMeta().banner).toBeNull();
+      expect(model.language).not.toBeNull();
+      expect(view.state.facet(languageFacet)).not.toBeNull();
+    } finally {
+      slot.dispose();
+      manager.releaseProjectDocuments();
+      manager.stop();
+    }
+  });
+
+  it("ignores a late loadLanguage completion once the buffer turns large", async () => {
+    const path = "/p/delayed.erl";
+    const desc = findLanguageDescription("Erlang", path)!;
+    expect(desc).not.toBeNull();
+    const pending = deferred();
+    const origLoad = desc.load.bind(desc);
+    const loadSpy = vi.spyOn(desc, "load").mockImplementation(async () => {
+      await pending.promise;
+      return origLoad();
+    });
+    const { backend, manager, frame } = setup(
+      { [path]: "main(_) -> ok." },
+      { editor: { maxCodeInsightFileSizeMb: 1 } },
+    );
+    const open = backend.open.bind(backend);
+    vi.spyOn(backend, "open").mockImplementation(async (file) => ({ ...(await open(file)), uiMode: "Erlang" }));
+    vi.spyOn(DocModel.prototype, "loadLanguage").mockResolvedValueOnce();
+    const slot = new EditorSlot(await manager.acquire(path), "t1", host);
+    const model = slot.model;
+    const view = slot.mount(document.body);
+    try {
+      expect(model.desc).toBe(desc);
+      expect(model.language).toBeNull();
+      const loading = model.loadLanguage();
+      const big = "x".repeat(1024 * 1024 + 64);
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: big },
+        userEvent: "input.paste",
+      });
+      pending.resolve();
+      await loading;
+      await frame();
+      expect(model.ctx().large).toBe(true);
+      expect(model.language).toBeNull();
+      expect(view.state.facet(languageFacet)).toBeNull();
+    } finally {
+      pending.resolve();
+      loadSpy.mockRestore();
+      slot.dispose();
+      manager.releaseProjectDocuments();
+      manager.stop();
+    }
+  });
+
+  it("reconciles resume against an offline shrink instead of reinstating the large banner", async () => {
+    const path = "/p/offline-shrink.sql";
+    const big = "x".repeat(1024 * 1024 + 64);
+    const { backend, manager, frame } = setup({ [path]: big }, { editor: { maxCodeInsightFileSizeMb: 1 } });
+    const open = backend.open.bind(backend);
+    vi.spyOn(backend, "open").mockImplementation(async (file) => ({ ...(await open(file)), large: true }));
+    const slot = new EditorSlot(await manager.acquire(path), "t1", host);
+    const model = slot.model;
+    try {
+      expect(model.ctx().large).toBe(true);
+      expect(model.getMeta().banner).toBe("codeInsightDisabled");
+      model.sync.pause();
+      slot.dispatchLocal({ changes: { from: 0, to: slot.currentState().doc.length, insert: "SELECT 1;" } });
+      await frame();
+      expect(model.ctx().large).toBeUndefined();
+      expect(model.getMeta().banner).toBeNull();
+
+      await backend.close(model.doc);
+      await manager.resumeDocuments(new AbortController().signal);
+      await frame();
+      expect(slot.currentState().doc.toString()).toBe("SELECT 1;");
+      expect(model.ctx().large).toBeUndefined();
+      expect(model.getMeta().banner).toBeNull();
+      expect(model.language).not.toBeNull();
+    } finally {
+      slot.dispose();
       manager.releaseProjectDocuments();
       manager.stop();
     }

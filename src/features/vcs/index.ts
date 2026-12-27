@@ -15,6 +15,7 @@ import { useTodoSettings } from "@/platform/todo";
 import { editorsFor, registerEditorContribution } from "@/editor/api";
 import {
   notifications,
+  onMergeResolved,
   provideChangesViewSelection,
   registerEditorKind,
   registerMenuGroup,
@@ -36,6 +37,7 @@ import {
   comparisonPaneIds,
   type BranchComparisonData,
 } from "./CompareBranches";
+import { registerPerforce } from "./perforce";
 import {
   controlLabel,
   controlOperation,
@@ -54,7 +56,7 @@ import {
   useBranchesPopup,
 } from "./BranchWidget";
 import { SyncCommitsPopupHost } from "./SyncCommitsPopup";
-import { clearUnstashConflictNotices, showConflictsDialog } from "./conflictsUi";
+import { clearUnstashConflictNotices, mergeResolved, showConflictsDialog } from "./conflictsUi";
 import { registerCompareActions } from "./compare";
 import { activateDiffViewer } from "./diffViewer";
 import { installDiffEditorHost } from "./DiffWindow";
@@ -62,11 +64,12 @@ import { VcsDialogHost } from "./dialogs";
 import { installCloneFinishedEvents, installCloneHandoff } from "./clone";
 import { changeMarkers, hasLinkedHistory } from "./gutter";
 import { installHunkPopup } from "./HunkPopup";
-import { LOCAL_HISTORY_KIND } from "./localHistoryKind";
+import { LOCAL_HISTORY_KIND, LOCAL_SELECTION_HISTORY_KIND } from "./localHistoryKind";
 import { DIRECTORY_COMPARE_KIND, directoryCompareTitle, type DirectoryCompareData } from "./directoryCompareKind";
 import { SELECTION_HISTORY_KIND, type SelectionHistoryData } from "./selectionHistoryKind";
 import { registerLocalHistoryActions } from "./localHistoryActions";
 import { MERGE_KIND, type MergeData } from "./mergeKind";
+import { installMergeTabSync } from "./mergeSync";
 import { registerMergeActions } from "./mergeActions";
 import { baseName, stripSlash } from "./model";
 import { installCommitChecks } from "./commitChecks";
@@ -79,6 +82,7 @@ import { registerWorktreeIncludeEditor } from "./worktreeInclude";
 import { activate as activateConflictMarkers } from "./conflictMarkers";
 import { MergeRebaseWidget } from "./MergeRebaseWidget";
 import { installFileConfirmations } from "./confirmations";
+import { installIgnoredAdditions } from "./ignoredAdditions";
 import { installIncomingCheck } from "./incoming";
 import { closeLogTab, installGitLog, selectGitTab, useGitLog } from "./logStore";
 import { installSvnToolWindow } from "./svnWorkingCopies";
@@ -348,6 +352,8 @@ export function installUnavailableReposNotice(): () => void {
             label: tx("Retry"),
             run: () => {
               void refreshNow();
+              // Drops worktrees Git removed; the backend's VcsChanged refreshes again when it does.
+              void call(commands.vcsRefreshRoots()).catch(() => undefined);
               void executeAction("project.refresh");
             },
           },
@@ -416,7 +422,9 @@ export function activate(): () => void {
     installSubmoduleNotice(),
     installUnavailableReposNotice(),
     clearUnstashConflictNotices,
+    onMergeResolved((path) => void mergeResolved(path)),
     installOperationNoticeExpiry(() => resolvedNoticeRepo),
+    installMergeTabSync(),
     installRootSync(),
     installGitLog(),
     installSvnToolWindow(),
@@ -445,6 +453,7 @@ export function activate(): () => void {
         .map(stripSlash);
     }),
     installFileConfirmations(),
+    installIgnoredAdditions(),
     installDiffEditorHost(),
     auxiliaryWindow() === null ? installInclusionSync(null) : () => {},
     // Settings › Git › Sign-off commit: the default of Commit Options › Sign-off Commit.
@@ -453,6 +462,7 @@ export function activate(): () => void {
       (signOff) => useCommit.setState({ signOff }),
     ),
     registerVcsActions(),
+    registerPerforce(),
     activateSettingsPages(),
     registerLocalHistoryActions(),
     installChangelists(),
@@ -495,7 +505,7 @@ export function activate(): () => void {
       kind: "git-merge-diff",
       standalone: true,
       reusesPreviewTab: true,
-      component: lazyComponent(() => import("./GitMergeDiff").then((m) => m.GitMergeDiff)),
+      component: lazyComponent(() => import("./GitMergeDiff").then((m) => m.GitMergeDiffTab)),
       title: (input) => (input.data as { path: string }).path,
       icon: () => "diff",
       restorable: true,
@@ -520,6 +530,15 @@ export function activate(): () => void {
       kind: LOCAL_HISTORY_KIND,
       component: lazyComponent(() => import("./LocalHistory").then((m) => m.LocalHistoryEditor)),
       title: (input) => `Local History: ${baseName((input.data as { path: string }).path)}`,
+      icon: () => "clock",
+    }),
+    registerEditorKind({
+      kind: LOCAL_SELECTION_HISTORY_KIND,
+      component: lazyComponent(() => import("./LocalSelectionHistory").then((m) => m.LocalSelectionHistoryEditor)),
+      title: (input) => {
+        const { path, lines } = input.data as SelectionHistoryData;
+        return `Local History: ${baseName(path)}:${lines[0] + 1}-${lines[1] + 1}`;
+      },
       icon: () => "clock",
     }),
     registerEditorKind({

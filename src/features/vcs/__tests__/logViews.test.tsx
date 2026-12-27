@@ -16,6 +16,7 @@ vi.mock("@/platform/ipc", async (original) => {
   };
 });
 
+import { logTabLabel } from "../gitTabs";
 import { LogScope } from "../LogScope";
 import { DEFAULT_LOG_OPTIONS, useLogOptions } from "../logOptions";
 import {
@@ -67,6 +68,32 @@ function Probe({ name }: { name: string }) {
 }
 
 describe("independent log views", () => {
+  it("shows only affected changes in new history tabs and keeps the choice when reused", () => {
+    const file = openLogTab("history", "/repo/src/a.ts");
+    expect(useLogOptions.getState().showOnlyAffected).toBe(true);
+    updateLogOptions({ showOnlyAffected: false });
+
+    openLogTab("history", "/repo/src");
+    expect(useLogOptions.getState().showOnlyAffected).toBe(true);
+    selectGitTab("log");
+    expect(useLogOptions.getState().showOnlyAffected).toBe(false);
+
+    expect(openLogTab("history", "/repo/src/a.ts")).toBe(file);
+    expect(useLogOptions.getState().showOnlyAffected).toBe(false);
+  });
+
+  it("turns a history tab into a log of its repository when its path is cleared", () => {
+    const id = openLogTab("history", "/repo/src");
+    const label = () => logTabLabel(useGitLog.getState().logTabs.find((tab) => tab.id === id)!);
+    setLogFilters({ path: null, paths: ["/repo/src/a.ts"] });
+    expect(label()).toBe("History: src");
+    setLogFilters({ path: null, paths: [] });
+    expect(label()).toBe("Log: repo");
+    expect(useGitLog.getState().tab).toBe(id);
+    // The folder's history opens again in a tab of its own.
+    expect(openLogTab("history", "/repo/src")).not.toBe(id);
+  });
+
   it("keeps both scopes visible and activates the target before applying an edit", async () => {
     setLogFilters({ text: "main" });
     const other = openLogTab("log", "Other");

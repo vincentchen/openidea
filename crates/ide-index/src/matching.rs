@@ -10,7 +10,7 @@
 //! thread-local matcher and one UTF-32 buffer per scan rather than per candidate.
 
 use crate::data::{DirRow, FileEntry, FileRow, IndexData, SymTable, char_mask};
-use crate::{FileMatch, SymbolFilter, SymbolMatch};
+use crate::{ClassDecl, FileMatch, SymbolFilter, SymbolMatch};
 use ide_core::SymbolKind;
 use nucleo_matcher::{Config, Matcher, Utf32Str, Utf32String};
 use rayon::prelude::*;
@@ -25,6 +25,13 @@ const EXACT: u32 = 4000;
 const EXACT_STEM: u32 = 3000;
 const PREFIX: u32 = 600;
 const CASE_EXACT: u32 = 200;
+/// An abbreviation, plus [`ABBREVIATION_HUMP`] per hump up to 4, less [`ABBREVIATION_SKIP`] per
+/// skipped word up to 5: below [`PREFIX`].
+const ABBREVIATION: u32 = 300;
+const ABBREVIATION_HUMP: u32 = 60;
+const ABBREVIATION_SKIP: u32 = 10;
+/// Table size past which a name isn't checked (a 255-letter query against a 255-letter name).
+const ABBREVIATION_CELLS: usize = 1 << 16;
 const HUMP: u32 = 12;
 const FIRST_AT_START: u32 = 40;
 const RECENT_MAX: u32 = 900;
@@ -34,6 +41,9 @@ thread_local! {
     static MATCHER: RefCell<Matcher> = RefCell::new(Matcher::new(Config::DEFAULT.match_paths()));
     /// An ASCII candidate with `_` read as `-`, for a folding [`Needle`].
     static FOLDED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    /// Scratch table for [`abbreviation`].
+    static ABBREVIATIONS: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
+    static ABBREVIATION_PATH: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
 }
 
 fn with_matcher<R>(f: impl FnOnce(&mut Matcher) -> R) -> R {
@@ -111,6 +121,17 @@ impl Needle {
         })
     }
 
+    /// [`Self::indices`] in a name: an abbreviation highlights the split that earned its
+    /// [`Self::name_boost`].
+    fn name_indices(&self, m: &mut Matcher, hay: &str, buf: &mut Vec<char>, out: &mut Vec<u32>) -> Option<u32> {
+        let s = self.indices(m, hay, buf, out)?;
+        let (q, n) = (self.lower.as_bytes(), hay.as_bytes());
+        if n.len() < q.len() || !n[..q.len()].eq_ignore_ascii_case(q) {
+            abbreviation(n, self.original.as_bytes(), self.fold, Some(out));
+        }
+        Some(s)
+    }
+
     fn indices(&self, m: &mut Matcher, hay: &str, buf: &mut Vec<char>, out: &mut Vec<u32>) -> Option<u32> {
         out.clear();
         let s = m.fuzzy_indices(self.hay(hay, buf), self.utf32.slice(..), out).map(u32::from);
@@ -135,8 +156,107 @@ impl Needle {
         if b > 0 && name.as_bytes().starts_with(self.original.as_bytes()) {
             b += CASE_EXACT;
         }
+        if b == 0 {
+            b = ABBREVIATION_PATH.with_borrow_mut(|path| {
+                let humps = abbreviation(n, self.original.as_bytes(), self.fold, Some(path));
+                if humps == 0 {
+                    return 0;
+                }
+                // Words the split skips, as IDEA's matcher counts them.
+                let mut at = path.iter().peekable();
+                let skipped = (0..=path[path.len() - 1] as usize)
+                    .filter(|&j| at.next_if_eq(&&(j as u32)).is_none() && is_abbrev_start(n, j))
+                    .count() as u32;
+                ABBREVIATION + ABBREVIATION_HUMP * humps.min(4) - ABBREVIATION_SKIP * skipped.min(5)
+            });
+        }
         b
     }
+}
+
+/// A word of `s` starts at `j` for an abbreviation (IDEA's `NameUtil.isWordStart`): the start,
+/// a capital after a non-capital or before a lower-case letter (`HTTP|Server`), the first digit
+/// of a run, a lower-case letter after a separator.
+fn is_abbrev_start(s: &[u8], j: usize) -> bool {
+    if j == 0 {
+        return true;
+    }
+    let (p, c) = (s[j - 1], s[j]);
+    if c.is_ascii_uppercase() {
+        !p.is_ascii_uppercase() || s.get(j + 1).is_some_and(u8::is_ascii_lowercase)
+    } else if c.is_ascii_digit() {
+        !p.is_ascii_digit()
+    } else {
+        c.is_ascii_lowercase() && !p.is_ascii_alphanumeric()
+    }
+}
+
+/// IDEA's CamelHump abbreviation: the query splits into pieces that each begin a word of
+/// `name` ([`is_abbrev_start`]), in order, the first at the name's start; an upper-case query
+/// letter continues a piece only over a capital, so `SBA` abbreviates `SpringBootApplication`
+/// but not `setBanner`. Returns the most humps a split has: the query's first letter and its
+/// upper-case letters that start a word (IDEA's matcher ranks `AbstractApplicationContext` above
+/// `ASM_IF_ACMPEQ` for `AAC`), or 0 when it doesn't abbreviate `name`. With `fold`, `-` and `_` match
+/// each other, as for a folding [`Needle`]. ASCII only, as
+/// [`Needle::name_boost`] is; O(query × name).
+fn abbreviation(name: &[u8], q: &[u8], fold: bool, path: Option<&mut Vec<u32>>) -> u32 {
+    let (n, m) = (name.len(), q.len());
+    let eq = |a: u8, b: u8| a.eq_ignore_ascii_case(&b) || fold && matches!((a, b), (b'-' | b'_', b'-' | b'_'));
+    if m < 2
+        || n <= m
+        || (m + 1) * (n + 1) > ABBREVIATION_CELLS
+        || !name.is_ascii()
+        || !q.is_ascii()
+        || !eq(q[0], name[0])
+    {
+        return 0;
+    }
+    let w = n + 1;
+    // With `q[k]` at `j`: (the humps of `q[k..]` + 1 when it continues a piece, the same when it
+    // starts one), 0 when it can't.
+    let step = |t: &[(u32, u32)], k: usize, j: usize| {
+        let after = t[(k + 1) * w + j + 1].0;
+        if after == 0 || !eq(q[k], name[j]) {
+            return (0, 0);
+        }
+        let upper = q[k].is_ascii_uppercase();
+        let cont = if !upper || name[j].is_ascii_uppercase() { after } else { 0 };
+        (cont, if is_abbrev_start(name, j) { after + u32::from(upper) } else { 0 })
+    };
+    ABBREVIATIONS.with_borrow_mut(|t| {
+        // `t[k * w + j]`: (1 + the most humps of `q[k..]` with `q[k - 1]` at `j - 1`, the same with
+        // `q[k]` starting a piece at or after `j`); 0 when it can't match.
+        // Every other cell is written before it is read.
+        if t.len() < (m + 1) * w {
+            t.resize((m + 1) * w, (0, 0));
+        }
+        t[m * w..(m + 1) * w].fill((1, 1));
+        for k in (1..m).rev() {
+            t[k * w + n] = (0, 0);
+            for j in (0..n).rev() {
+                let (cont, here) = step(t, k, j);
+                let start = here.max(t[k * w + j + 1].1);
+                t[k * w + j] = (cont.max(start), start);
+            }
+        }
+        let humps = t[w + 1].0;
+        if let Some(out) = path.filter(|_| humps > 0) {
+            out.clear();
+            out.push(0);
+            let mut j = 1;
+            for k in 1..m {
+                let best = t[k * w + j].0;
+                if step(t, k, j).0 != best {
+                    while step(t, k, j).1 != best {
+                        j += 1;
+                    }
+                }
+                out.push(j as u32);
+                j += 1;
+            }
+        }
+        humps
+    })
 }
 
 /// Nucleo positions in `hay` as the UTF-16 units the UI slices by (every IPC offset is UTF-16),
@@ -348,7 +468,7 @@ pub(crate) fn find_files(
             .take(limit)
             .enumerate()
             .map(|(i, e)| FileMatch {
-                path: e.path.clone().into(),
+                path: e.path.to_path_buf().into(),
                 rel_path: e.rel.to_string(),
                 score: (RECENT_MAX - i as u32).max(1),
                 indices: Vec::new(),
@@ -408,7 +528,7 @@ pub(crate) fn find_files(
     out.truncate(limit);
     out.into_iter()
         .map(|(score, e, indices)| FileMatch {
-            path: e.path.clone().into(),
+            path: e.path.to_path_buf().into(),
             rel_path: e.rel.to_string(),
             score,
             indices,
@@ -481,7 +601,7 @@ pub(crate) fn find_dirs(data: &IndexData, query: &str, root: Option<&Path>, limi
                 let (bonus, indices) = match name_at {
                     Some(at) => {
                         let name = &trimmed[trimmed.rfind('/').map_or(0, |i| i + 1)..];
-                        needle.indices(m, name, &mut buf, &mut idx);
+                        needle.name_indices(m, name, &mut buf, &mut idx);
                         (hump_bonus(name, &idx), utf16_indices(name, &idx, at))
                     }
                     None => {
@@ -563,7 +683,7 @@ fn file_indices(
     };
     match q {
         FileQuery::Name(n) => {
-            if n.indices(m, e.name(), buf, &mut idx).is_some() {
+            if n.name_indices(m, e.name(), buf, &mut idx).is_some() {
                 add(e.name(), &idx, true);
             } else {
                 n.indices(m, &e.rel, buf, &mut idx)?;
@@ -574,7 +694,7 @@ fn file_indices(
             dir.indices(m, e.dir(), buf, &mut idx)?;
             add(e.dir(), &idx, false);
             if !name.is_empty() {
-                name.indices(m, e.name(), buf, &mut idx)?;
+                name.name_indices(m, e.name(), buf, &mut idx)?;
                 add(e.name(), &idx, true);
             }
         }
@@ -687,7 +807,7 @@ pub(crate) fn find_symbols_until(
                 let e = file(data, c.slot);
                 let mut idx = Vec::new();
                 if !name.is_empty() {
-                    name.indices(m, symbol, &mut buf, &mut idx)?;
+                    name.name_indices(m, symbol, &mut buf, &mut idx)?;
                 }
                 let bonus = hump_bonus(symbol, &idx) + recents.bonus(&e.path) / 4;
                 Some((c.score + bonus, c, idx))
@@ -706,7 +826,7 @@ pub(crate) fn find_symbols_until(
                 name: syms.name(c.sym).to_string(),
                 kind: syms.kind(c.sym),
                 container: syms.container(c.sym).map(str::to_owned),
-                path: e.path.clone().into(),
+                path: e.path.to_path_buf().into(),
                 rel_path: e.rel.to_string(),
                 range: syms.range(c.sym),
                 definition: syms.definition(c.sym),
@@ -717,6 +837,69 @@ pub(crate) fn find_symbols_until(
         })
         .collect();
     (!stopped()).then_some(results)
+}
+
+/// Every class declaration with the base names written in its source.
+pub(crate) fn class_decls(data: &IndexData) -> Vec<ClassDecl> {
+    let classes: usize = data
+        .files
+        .iter()
+        .flatten()
+        .map(|e| (e.sym_start..e.sym_start + e.sym_len).filter(|&i| data.syms.kind(i) == SymbolKind::Class).count())
+        .sum();
+    let mut out = Vec::with_capacity(classes);
+    for entry in data.files.iter().flatten() {
+        for i in entry.sym_start..entry.sym_start + entry.sym_len {
+            if data.syms.kind(i) != SymbolKind::Class {
+                continue;
+            }
+            out.push(ClassDecl {
+                path: entry.path.to_path_buf(),
+                name: data.syms.name(i).to_owned(),
+                range: data.syms.range(i),
+                bases: data.syms.bases(i).split('\0').filter(|b| !b.is_empty()).map(str::to_owned).collect(),
+            });
+        }
+    }
+    out
+}
+
+/// Normalized byte prefix of `root` for fast Unix prefix matching without re-parsing
+/// `Path::components()` on every indexed file.
+#[cfg(unix)]
+fn root_prefix(root: &Path) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt;
+    let clean: PathBuf = root.components().collect();
+    let bytes = clean.as_os_str().as_bytes();
+    (!bytes.is_empty()).then(|| bytes.to_vec())
+}
+
+#[cfg(not(unix))]
+fn root_prefix(_root: &Path) -> Option<Vec<u8>> {
+    None
+}
+
+#[inline]
+fn path_starts_with(path: &Path, root: &Path, prefix: Option<&[u8]>) -> bool {
+    #[cfg(unix)]
+    if let Some(prefix) = prefix {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.starts_with(prefix) {
+            return bytes.len() == prefix.len() || prefix == b"/" || bytes[prefix.len()] == b'/';
+        }
+        // Only fall back to `Path::starts_with` if `path` itself has unnormalized segments.
+        if !bytes.windows(2).any(|w| w == b"//" || w == b"/.") {
+            return false;
+        }
+    }
+    let _ = prefix;
+    path.starts_with(root)
+}
+
+#[inline]
+fn exact_sym_hash(mask: u64, len: u32) -> u64 {
+    mask.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (len as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
 }
 
 /// Symbols named exactly `name` (and of `kind`, when given), by path then position.
@@ -734,34 +917,65 @@ pub(crate) fn symbols_named_within(
     roots: &[PathBuf],
     limit: usize,
 ) -> Vec<SymbolMatch> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let mask = char_mask(name);
-    let within = |e: &FileEntry| roots.is_empty() || roots.iter().any(|root| e.path.starts_with(root));
+    let name_len = name.len() as u32;
+    let prefixes: Vec<Option<Vec<u8>>> = roots.iter().map(|r| root_prefix(r)).collect();
     let syms = &data.syms;
-    let mut out: Vec<SymbolMatch> = data
-        .files
-        .iter()
-        .flatten()
-        .filter(|e| within(e))
-        .flat_map(|e| {
-            (e.sym_start..e.sym_start + e.sym_len)
-                .filter(|&i| syms.mask(i) == mask && syms.name(i) == name && kind.is_none_or(|k| syms.kind(i) == k))
-                .map(move |i| SymbolMatch {
-                    name: syms.name(i).to_string(),
-                    kind: syms.kind(i),
-                    container: syms.container(i).map(str::to_owned),
-                    path: e.path.clone().into(),
-                    rel_path: e.rel.to_string(),
-                    range: syms.range(i),
-                    definition: syms.definition(i),
-                    flavor: syms.flavor(i),
-                    score: 0,
-                    indices: Vec::new(),
-                })
+    let mut hits: Vec<(u32, u32)> = data
+        .hot
+        .rows
+        .par_iter()
+        .enumerate()
+        .with_min_len(256)
+        .fold(Vec::new, |mut acc, (slot, row)| {
+            if !row.live || row.sym_len == 0 || (mask & row.sym_mask) != mask {
+                return acc;
+            }
+            let e = file(data, slot as u32);
+            if !roots.is_empty()
+                && !roots.iter().zip(&prefixes).any(|(root, p)| path_starts_with(&e.path, root, p.as_deref()))
+            {
+                return acc;
+            }
+            for (k, head) in syms.heads(row.sym_start, row.sym_len).iter().enumerate() {
+                if head.name.len != name_len || head.mask != mask {
+                    continue;
+                }
+                let at = row.sym_start + k as u32;
+                if kind.is_none_or(|want| syms.kind(at) == want) && syms.name(at) == name {
+                    acc.push((slot as u32, at));
+                }
+            }
+            acc
         })
-        .collect();
-    out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path).then_with(|| a.range.cmp(&b.range)));
-    out.truncate(limit);
-    out
+        .reduce(Vec::new, |mut a, b| {
+            a.extend(b);
+            a
+        });
+    hits.sort_by(|&(sa, ia), &(sb, ib)| {
+        data.hot.rel(sa).cmp(data.hot.rel(sb)).then_with(|| syms.range(ia).cmp(&syms.range(ib)))
+    });
+    hits.truncate(limit);
+    hits.into_iter()
+        .map(|(slot, i)| {
+            let e = file(data, slot);
+            SymbolMatch {
+                name: syms.name(i).to_string(),
+                kind: syms.kind(i),
+                container: syms.container(i).map(str::to_owned),
+                path: e.path.to_path_buf().into(),
+                rel_path: e.rel.to_string(),
+                range: syms.range(i),
+                definition: syms.definition(i),
+                flavor: syms.flavor(i),
+                score: 0,
+                indices: Vec::new(),
+            }
+        })
+        .collect()
 }
 
 /// Symbols of `kind` whose name starts with `prefix` (CSS custom properties: `--`), by path
@@ -779,7 +993,7 @@ pub(crate) fn symbols_prefixed(data: &IndexData, prefix: &str, kind: SymbolKind,
                     name: syms.name(i).to_string(),
                     kind,
                     container: syms.container(i).map(str::to_owned),
-                    path: e.path.clone().into(),
+                    path: e.path.to_path_buf().into(),
                     rel_path: e.rel.to_string(),
                     range: syms.range(i),
                     definition: syms.definition(i),
@@ -795,39 +1009,99 @@ pub(crate) fn symbols_prefixed(data: &IndexData, prefix: &str, kind: SymbolKind,
 }
 
 /// Symbols named exactly one of `names` whose file is inside `root`, at most `limit` per
-/// name, by path then position: one walk over the index for every name an agent reply shows.
+/// name, by path then position: one parallel walk over the index for every name an agent reply shows.
 pub(crate) fn symbols_named_any(data: &IndexData, names: &[String], root: &Path, limit: usize) -> Vec<SymbolMatch> {
-    let wanted: Vec<(u64, &str)> = names.iter().map(|name| (char_mask(name), name.as_str())).collect();
+    if names.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let mut wanted: std::collections::HashSet<&str> = std::collections::HashSet::with_capacity(names.len());
+    let mut len_bits = 0u64;
+    let mut bloom = [0u64; 32];
+    let mut single_mask = 0u64;
+    for name in names {
+        let s = name.as_str();
+        if !wanted.insert(s) {
+            continue;
+        }
+        let mask = char_mask(s);
+        let len = s.len() as u32;
+        single_mask = mask;
+        len_bits |= 1u64 << len.min(63);
+        let h = exact_sym_hash(mask, len);
+        let b1 = ((h >> 53) & 2047) as usize;
+        let b2 = ((h >> 42) & 2047) as usize;
+        bloom[b1 >> 6] |= 1u64 << (b1 & 63);
+        bloom[b2 >> 6] |= 1u64 << (b2 & 63);
+    }
+    let only_one = (wanted.len() == 1).then_some(single_mask);
+    let prefix = root_prefix(root);
     let syms = &data.syms;
-    let mut out: Vec<SymbolMatch> = data
-        .files
-        .iter()
-        .flatten()
-        .filter(|entry| entry.path.starts_with(root))
-        .flat_map(|entry| {
-            (entry.sym_start..entry.sym_start + entry.sym_len)
-                .filter(|&at| wanted.iter().any(|&(mask, name)| syms.mask(at) == mask && syms.name(at) == name))
-                .map(move |at| SymbolMatch {
-                    name: syms.name(at).to_string(),
-                    kind: syms.kind(at),
-                    container: syms.container(at).map(str::to_owned),
-                    path: entry.path.clone().into(),
-                    rel_path: entry.rel.to_string(),
-                    range: syms.range(at),
-                    definition: syms.definition(at),
-                    flavor: syms.flavor(at),
-                    score: 0,
-                    indices: Vec::new(),
-                })
+    let mut hits: Vec<(u32, u32)> = data
+        .hot
+        .rows
+        .par_iter()
+        .enumerate()
+        .with_min_len(256)
+        .fold(Vec::new, |mut acc, (slot, row)| {
+            if !row.live || row.sym_len == 0 {
+                return acc;
+            }
+            if let Some(m) = only_one
+                && (m & row.sym_mask) != m
+            {
+                return acc;
+            }
+            let entry = file(data, slot as u32);
+            if !path_starts_with(&entry.path, root, prefix.as_deref()) {
+                return acc;
+            }
+            for (k, head) in syms.heads(row.sym_start, row.sym_len).iter().enumerate() {
+                if (len_bits & (1u64 << head.name.len.min(63))) == 0 {
+                    continue;
+                }
+                let h = exact_sym_hash(head.mask, head.name.len);
+                let b1 = ((h >> 53) & 2047) as usize;
+                let b2 = ((h >> 42) & 2047) as usize;
+                if (bloom[b1 >> 6] & (1u64 << (b1 & 63))) == 0 || (bloom[b2 >> 6] & (1u64 << (b2 & 63))) == 0 {
+                    continue;
+                }
+                let at = row.sym_start + k as u32;
+                if wanted.contains(syms.name(at)) {
+                    acc.push((slot as u32, at));
+                }
+            }
+            acc
         })
-        .collect();
-    out.sort_by(|left, right| left.rel_path.cmp(&right.rel_path).then_with(|| left.range.cmp(&right.range)));
-    let mut kept: HashMap<String, usize> = HashMap::new();
-    out.retain(|symbol| {
-        let count = kept.entry(symbol.name.clone()).or_default();
-        *count += 1;
-        *count <= limit
+        .reduce(Vec::new, |mut a, b| {
+            a.extend(b);
+            a
+        });
+    hits.sort_by(|&(sa, ia), &(sb, ib)| {
+        data.hot.rel(sa).cmp(data.hot.rel(sb)).then_with(|| syms.range(ia).cmp(&syms.range(ib)))
     });
+    let mut kept: HashMap<&str, usize> = HashMap::with_capacity(wanted.len());
+    let mut out = Vec::with_capacity(hits.len().min(wanted.len().saturating_mul(limit)));
+    for (slot, at) in hits {
+        let name = syms.name(at);
+        let count = kept.entry(name).or_default();
+        if *count >= limit {
+            continue;
+        }
+        *count += 1;
+        let entry = file(data, slot);
+        out.push(SymbolMatch {
+            name: name.to_string(),
+            kind: syms.kind(at),
+            container: syms.container(at).map(str::to_owned),
+            path: entry.path.to_path_buf().into(),
+            rel_path: entry.rel.to_string(),
+            range: syms.range(at),
+            definition: syms.definition(at),
+            flavor: syms.flavor(at),
+            score: 0,
+            indices: Vec::new(),
+        });
+    }
     out
 }
 
@@ -853,6 +1127,51 @@ mod tests {
         assert_eq!(split_symbol_query("a::b::C::new"), (Some("C"), "new"));
         assert_eq!(split_symbol_query("save"), (None, "save"));
         assert_eq!(split_symbol_query(".save"), (None, ".save"));
+    }
+
+    #[test]
+    fn abbreviations() {
+        for row in include_str!("../tests/fixtures/abbreviations.txt").lines().filter(|l| !l.starts_with('#')) {
+            let f: Vec<&str> = row.split('\t').collect();
+            let humps = f.get(3).map_or(0, |p| p.parse().unwrap());
+            let mut path = Vec::new();
+            assert_eq!(abbreviation(f[0].as_bytes(), f[1].as_bytes(), false, Some(&mut path)), humps, "{row}");
+            if humps > 0 {
+                assert_eq!(path.iter().map(u32::to_string).collect::<Vec<_>>().join(","), f[2], "{row}");
+            }
+        }
+        // A file needle's `-` and `_` match each other.
+        assert_eq!(abbreviation(b"foo-BarQuery.rs", b"foo_BQ", true, None), 3);
+        assert_eq!(abbreviation(b"foo-BarQuery.rs", b"foo_BQ", false, None), 0);
+        // Each pair of positions is checked once.
+        assert_eq!(
+            0,
+            abbreviation(
+                format!("{}z", "Ab".repeat(120)).as_bytes(),
+                format!("{}Z", "A".repeat(100)).as_bytes(),
+                false,
+                None
+            )
+        );
+        assert_eq!(
+            0,
+            abbreviation(
+                format!("{}xz", "_".repeat(250)).as_bytes(),
+                format!("{}z", "_".repeat(200)).as_bytes(),
+                false,
+                None
+            )
+        );
+        // Past the table's size limit, a name isn't checked.
+        assert_eq!(
+            abbreviation(
+                format!("{}Z", "Ab".repeat(400)).as_bytes(),
+                format!("{}Z", "A".repeat(200)).as_bytes(),
+                false,
+                None
+            ),
+            0
+        );
     }
 
     #[test]

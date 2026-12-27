@@ -42,10 +42,29 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.bannerFixes {
+  flex-wrap: wrap;
+  padding-block: 4px;
+}
+/* The cause keeps a readable width; the recovery buttons wrap below it in a narrow pane. */
+.bannerFixes > .bannerText {
+  flex-basis: 160px;
+}
 .bannerPct {
   flex: none;
   font-family: var(--font-mono);
   color: var(--fg-subtle);
+}
+.syncLog {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  height: 40%;
+  min-height: 96px;
+  border-bottom: 1px solid var(--border);
+}
+.syncLog > .banner {
+  border-bottom: none;
 }
 .body {
   flex: 1;

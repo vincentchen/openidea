@@ -5,6 +5,7 @@ import { resetMermaidForTests } from "../viewers/markdown/mermaid";
 import { hostedSvg } from "../viewers/markdown/diagramHost";
 import { StrictMode } from "react";
 import { registerAction } from "@/platform/actions";
+import * as themeWatch from "@/platform/themeWatch";
 import { useProject } from "@/platform/project";
 import { useProjectRoots } from "@/platform/projectRoots";
 import type { SymbolMatch } from "@/platform/ipc";
@@ -134,6 +135,8 @@ it.each([
   ["/tmp/截图%20one.jpg", "/tmp/截图 one.jpg", undefined],
   ["/repo/main.rs:12:5", "/repo/main.rs", { line: 11, col: 4 }],
   ["/repo/main.rs#L7", "/repo/main.rs", { line: 6, col: 0 }],
+  ["/repo/main.rs#L7-L12", "/repo/main.rs", { line: 6, col: 0 }],
+  ["src/main.rs:7-12", "/repo/src/main.rs", { line: 6, col: 0 }],
   ["E:/work/notes.md:773", "E:/work/notes.md", { line: 772, col: 0 }],
   ["E:/work/my%20notes.md#L7", "E:/work/my notes.md", { line: 6, col: 0 }],
   ["E:%5Cwork%5Cnotes.md:3:5", "E:/work/notes.md", { line: 2, col: 4 }],
@@ -149,11 +152,102 @@ it.each([
   expect(openExternalUrl).not.toHaveBeenCalled();
 });
 
+it("gives each text block the direction of its first letter outside code, keeping code blocks left to right", () => {
+  const { container } = render(
+    <Markdown
+      text={[
+        "سلام، این یک پیام است.",
+        "",
+        "- `run()` مورد اول",
+        "- second",
+        "",
+        "> نقل قول",
+        "",
+        "```ts",
+        "const a = 1;",
+        "```",
+        "",
+        "English paragraph.",
+      ].join("\n")}
+      cwd="/repo"
+    />,
+  );
+  const dir = (selector: string) => [...container.querySelectorAll(selector)].map((el) => el.getAttribute("dir"));
+  expect(dir("p")).toEqual(["rtl", "rtl", "ltr"]);
+  expect(dir("ul")).toEqual(["rtl"]);
+  expect(dir("li")).toEqual(["rtl", "ltr"]);
+  expect(dir("blockquote")).toEqual(["rtl"]);
+  expect(dir("li > code")).toEqual(["auto"]);
+  expect(dir("pre")).toEqual(["ltr"]);
+});
+
 it("keeps web links external", () => {
   render(<Markdown text="[Website](https://example.com/image.jpg)" cwd="/repo" />);
   fireEvent.click(screen.getByRole("link"));
-  expect(openExternalUrl).toHaveBeenCalledWith("https://example.com/image.jpg");
+  expect(openExternalUrl).toHaveBeenCalledWith("https://example.com/image.jpg", { allowHandlers: true });
   expect(openFile).not.toHaveBeenCalled();
+});
+
+it("turns inline-code http(s) URLs into external links and leaves commands, templates, and code blocks plain", () => {
+  const { container } = render(
+    <Markdown
+      text={[
+        "**Dashboard (`https://status.example.org` / staging `http://localhost:5173/docs?tab=api#links`)**",
+        "",
+        "Plain: `curl https://status.example.org`, `https://<host>/api/{id}`, `https://example.org/...`, `file:///etc/passwd`, `javascript:alert(1)`.",
+        "",
+        "[`https://linked.example.org`](https://other.example.org)",
+        "",
+        "```text",
+        "https://fenced.example.org",
+        "```",
+      ].join("\n")}
+      cwd="/repo"
+    />,
+  );
+  const links = screen.getAllByRole("link");
+  expect(links.map((link) => link.getAttribute("href"))).toEqual([
+    "https://status.example.org",
+    "http://localhost:5173/docs?tab=api#links",
+    "https://other.example.org",
+  ]);
+  expect(links[0]).toHaveAttribute("title", "https://status.example.org");
+  expect(links[0]!.querySelector("code")?.textContent).toBe("https://status.example.org");
+  expect(links[2]!.querySelector("a")).toBeNull();
+  expect(container.querySelector("pre a")).toBeNull();
+
+  fireEvent.click(links[0]!);
+  expect(openExternalUrl).toHaveBeenCalledExactlyOnceWith("https://status.example.org", { allowHandlers: true });
+  expect(openFile).not.toHaveBeenCalled();
+
+  const innerNode = links[1]!.querySelector("code")!.firstChild!;
+  const outerNode = container.querySelectorAll("p")[1]!.firstChild!;
+  const selectNode = (node: Node) => {
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(range);
+  };
+  try {
+    selectNode(innerNode);
+    fireEvent.click(links[1]!, { detail: 1 });
+    expect(openExternalUrl).toHaveBeenCalledTimes(1);
+    fireEvent.click(links[1]!, { detail: 0 });
+    expect(openExternalUrl).toHaveBeenCalledTimes(2);
+    expect(openExternalUrl).toHaveBeenLastCalledWith("http://localhost:5173/docs?tab=api#links", {
+      allowHandlers: true,
+    });
+
+    selectNode(outerNode);
+    fireEvent.click(links[1]!, { detail: 1 });
+    expect(openExternalUrl).toHaveBeenCalledTimes(3);
+    expect(openExternalUrl).toHaveBeenLastCalledWith("http://localhost:5173/docs?tab=api#links", {
+      allowHandlers: true,
+    });
+  } finally {
+    window.getSelection()?.removeAllRanges();
+  }
 });
 
 it.each([
@@ -172,12 +266,24 @@ it("keeps an explicit Markdown link title beside its target", () => {
 });
 
 it.each([
+  ["file:///Users/alice/src/App.java#L10-L20", "/Users/alice/src/App.java", { line: 9, col: 0 }],
+  ["file://localhost/Users/alice/my%20file.java:3:5", "/Users/alice/my file.java", { line: 2, col: 4 }],
+  ["file:///E:/work/notes.md", "E:/work/notes.md", undefined],
+])("opens local file:// links in the editor: %s", (href, path, selection) => {
+  const { container } = render(<Markdown text={`[App.java](${href})`} cwd="/repo" />);
+  fireEvent.click(container.querySelector("a")!);
+  expect(openFile).toHaveBeenCalledWith(path, selection ? { selection, focus: true } : { focus: true });
+  expect(openExternalUrl).not.toHaveBeenCalled();
+});
+
+it.each([
   "#section",
   "//example.com/image.jpg",
   "javascript:alert(1)",
   "/tmp/%ZZ.jpg",
   "E:relative.md",
-  "file:///E:/work/notes.md",
+  "file://evil/share/notes.md",
+  "file:////evil/share/notes.md",
   "%5C%5Cevil%5Cshare%5Cx.md",
 ])("does not open unsupported links as files: %s", (href) => {
   const { container } = render(<Markdown text={`[Link](${href})`} cwd="/repo" />);
@@ -186,14 +292,16 @@ it.each([
   expect(openExternalUrl).not.toHaveBeenCalled();
 });
 
-it("does not preserve drive-letter URLs on elements other than file links", () => {
+it("does not preserve drive-letter or file:// URLs on elements other than file links", () => {
   const { container } = render(
     <Markdown
-      text={'<video src="E:/work/movie.mp4"></video><a href="javascript:alert(1)">Bad link</a>'}
+      text={
+        '<video src="E:/work/movie.mp4"></video><video src="file:///Users/alice/movie.mp4"></video><a href="javascript:alert(1)">Bad link</a>'
+      }
       cwd="C:/repo"
     />,
   );
-  expect(container.querySelector("video")).not.toHaveAttribute("src");
+  for (const video of container.querySelectorAll("video")) expect(video).not.toHaveAttribute("src");
   expect(container.querySelector("a")).not.toHaveAttribute("href");
 });
 
@@ -313,6 +421,22 @@ it("drops a reply attribute that names another host, so nothing fetches on rende
 });
 
 describe("mermaid diagrams in a reply", () => {
+  it("only starts watching the theme when the reply streams a diagram", async () => {
+    const subscribe = vi.spyOn(themeWatch, "subscribeTheme");
+    const snapshot = vi.spyOn(themeWatch, "themeKey");
+    try {
+      const { rerender } = render(<Markdown text="Result" cwd="/repo" />);
+      expect(subscribe).not.toHaveBeenCalled();
+      expect(snapshot).not.toHaveBeenCalled();
+      rerender(<Markdown text={`Result\n\n${FENCE}`} cwd="/repo" />);
+      expect(subscribe).toHaveBeenCalled();
+      await waitFor(() => expect(mermaid.render).toHaveBeenCalled());
+    } finally {
+      subscribe.mockRestore();
+      snapshot.mockRestore();
+    }
+  });
+
   it.each(["````", "~~~~"])("waits for a matching %s fence even when the partial diagram is valid", async (fence) => {
     const start = `> ${fence}mermaid\n> ${DIAGRAM.replaceAll("\n", "\n> ")}`;
     const reply = (text: string) => <Markdown text={text} streaming cwd="/repo" />;
@@ -1157,6 +1281,17 @@ describe("inline semantic entities", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("renders GitHub PR and Issue URLs in inline code as entity links", () => {
+    const { container } = render(<Markdown text={"PR: `https://github.com/l0ng-ai/openidea/pull/5359`"} cwd="/repo" />);
+    const link = container.querySelector<HTMLAnchorElement>("a[data-gh-kind]");
+    expect(link).not.toBeNull();
+    expect(link!.getAttribute("href")).toBe("https://github.com/l0ng-ai/openidea/pull/5359");
+    expect(link!.dataset.ghKind).toBe("pr");
+    expect(link!.dataset.ghNumber).toBe("5359");
+    expect(link!.querySelector("svg")).not.toBeNull();
+    expect(link!.querySelector("code")?.textContent).toBe("https://github.com/l0ng-ai/openidea/pull/5359");
   });
 
   it("renders commit SHAs as clickable chips with a commit icon", () => {

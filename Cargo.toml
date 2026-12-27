@@ -5,7 +5,7 @@ members = ["crates/*", "src-tauri", "mobile"]
 exclude = ["sdk", "plugins", "vendor"]
 
 [workspace.package]
-version = "0.1.60"
+version = "0.1.63"
 edition = "2024"
 rust-version = "1.96"
 license = "Apache-2.0"
@@ -17,6 +17,7 @@ ide-core = { path = "crates/ide-core" }
 ide-vfs = { path = "crates/ide-vfs" }
 ide-text = { path = "crates/ide-text" }
 ide-language = { path = "crates/ide-language" }
+ide-unity = { path = "crates/ide-unity" }
 ide-index = { path = "crates/ide-index" }
 ide-syntax = { path = "crates/ide-syntax" }
 ide-search = { path = "crates/ide-search" }
@@ -27,6 +28,7 @@ ide-dap = { path = "crates/ide-dap" }
 ide-vcs = { path = "crates/ide-vcs" }
 ide-svn = { path = "crates/ide-svn" }
 ide-github = { path = "crates/ide-github" }
+ide-p4 = { path = "crates/ide-p4" }
 ide-terminal = { path = "crates/ide-terminal" }
 ide-run = { path = "crates/ide-run" }
 ide-workspace = { path = "crates/ide-workspace" }
@@ -40,11 +42,13 @@ ide-http = { path = "crates/ide-http" }
 ide-db = { path = "crates/ide-db" }
 ide-web = { path = "crates/ide-web" }
 ide-spell = { path = "crates/ide-spell" }
+ide-ai = { path = "crates/ide-ai" }
 ide-agent = { path = "crates/ide-agent" }
 ide-clipboard = { path = "crates/ide-clipboard" }
 ide-drag-out = { path = "crates/ide-drag-out" }
 ide-fonts = { path = "crates/ide-fonts" }
 ide-ssh = { path = "crates/ide-ssh" }
+ide-account = { path = "crates/ide-account" }
 ide-remote = { path = "crates/ide-remote" }
 ide-host = { path = "crates/ide-host" }
 ide-command = { path = "crates/ide-command" }
@@ -164,6 +168,13 @@ opt-level = 3
 panic = "unwind"
 # Keep the symbol table: crash reports and logged backtraces name functions.
 strip = "debuginfo"
+
+# Fast optimized builds for local release tests and benchmarks (`--profile release-fast`):
+# keeps -O3 optimization while disabling LTO and parallelizing codegen across 16 units.
+[profile.release-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
 
 # tauri-plugin-mcp-bridge 0.13.2 (debug-only E2E bridge) pins `tauri ~2.12`; this copy only widens
 # that requirement to 2.13. Drop it once a release supporting tauri 2.13 is published.

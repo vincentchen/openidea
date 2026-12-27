@@ -8,6 +8,7 @@ import java.io.Writer;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -24,8 +25,10 @@ import org.apache.maven.MavenExecutionException;
 import org.apache.maven.execution.MavenSession;
 import org.apache.maven.lifecycle.LifecycleExecutor;
 import org.apache.maven.lifecycle.MavenExecutionPlan;
+import org.apache.maven.model.ConfigurationContainer;
 import org.apache.maven.model.Dependency;
 import org.apache.maven.model.Model;
+import org.apache.maven.model.Plugin;
 import org.apache.maven.model.io.xpp3.MavenXpp3Writer;
 import org.apache.maven.model.Resource;
 import org.apache.maven.plugin.BuildPluginManager;
@@ -39,6 +42,7 @@ import org.apache.maven.project.ProjectDependenciesResolver;
 import javax.inject.Inject;
 import javax.inject.Named;
 import javax.inject.Singleton;
+import org.codehaus.plexus.util.xml.Xpp3Dom;
 import org.eclipse.aether.DefaultRepositorySystemSession;
 import org.eclipse.aether.RepositorySystem;
 import org.eclipse.aether.RepositorySystemSession;
@@ -54,12 +58,12 @@ import org.eclipse.aether.resolution.DependencyRequest;
 import org.eclipse.aether.resolution.DependencyResult;
 
 /**
- * Records how each project of the session compiles, for the IDE's own Java build. Loaded only
- * by the IDE's prepare run ({@code -Dmaven.ext.class.path=<jar> -Dopenidea.build.model=<file>
- * process-resources resources:testResources}): generated sources exist and resources are
- * processed, and nothing is compiled. Test source generators run after {@code compile} in
- * Maven's lifecycle, so they don't run; the source roots build-helper adds are read from its
- * configuration, and any other generator is listed so the IDE leaves those tests to Maven.
+ * Sets the Maven session up for the IDE's Java build. The prepare run also records how
+ * each project compiles, after {@code process-resources} and the resources plugin's
+ * {@code testResources} goal. Generated sources exist and nothing is compiled. Test source
+ * generators run after {@code compile} in Maven's lifecycle, so they don't run here.
+ * The source roots build-helper adds are read from its configuration, and any other
+ * generator is listed so the IDE leaves those tests to Maven.
  *
  * <p>Per project and source set (main, test): the source roots (including the ones generated
  * sources added), the output directory, the compile classpath with reactor projects as their
@@ -77,6 +81,7 @@ import org.eclipse.aether.resolution.DependencyResult;
 @Singleton
 public final class BuildModel extends AbstractMavenLifecycleParticipant {
     private static final String COMPILER = "org.apache.maven.plugins:maven-compiler-plugin";
+    private static final String RESOURCES = "org.apache.maven.plugins:maven-resources-plugin";
     /** Test phases before test-compile, which the prepare run doesn't reach. */
     private static final Set<String> TEST_GENERATE_PHASES = new HashSet<>(Arrays.asList(
         "generate-test-sources", "process-test-sources", "generate-test-resources", "process-test-resources"));
@@ -89,7 +94,7 @@ public final class BuildModel extends AbstractMavenLifecycleParticipant {
         "org.codehaus.mojo:animal-sniffer-maven-plugin", "org.apache.maven.plugins:maven-checkstyle-plugin",
         "com.github.spotbugs:spotbugs-maven-plugin", "org.apache.maven.plugins:maven-pmd-plugin",
         "com.diffplug.spotless:spotless-maven-plugin", "org.apache.maven.plugins:maven-dependency-plugin",
-        "org.apache.maven.plugins:maven-resources-plugin", "org.codehaus.mojo:build-helper-maven-plugin",
+        RESOURCES, "org.codehaus.mojo:build-helper-maven-plugin",
         "pl.project13.maven:git-commit-id-plugin", "io.github.git-commit-id:git-commit-id-maven-plugin"));
 
     private final LifecycleExecutor lifecycle;
@@ -109,17 +114,129 @@ public final class BuildModel extends AbstractMavenLifecycleParticipant {
     }
 
     /**
-     * With {@code -Dopenidea.build.output=<dir>}, every project's classes and resources go to
-     * {@code <dir>/<groupId>.<artifactId>/classes} (and {@code test-classes}): the IDE's outputs,
-     * apart from what a terminal build or the language server writes to {@code target}.
+     * {@code -Dopenidea.build.output=<dir>} marks a run of the IDE's Java build. It writes to the
+     * projects' own output folders, as Maven does. A project whose folders the IDE can't keep up to
+     * date by itself ({@link #separateOutputs}) gets {@code <dir>/<groupId>.<artifactId>/classes}
+     * and {@code test-classes} instead.
      */
     @Override public void afterProjectsRead(MavenSession session) {
         String output = session.getUserProperties().getProperty("openidea.build.output");
         if (output == null) return;
+        // A pom aggregator has no default resources binding. Without a version Maven still
+        // needs repository metadata for the command-line goal, even with the full plugin name.
+        // Reuse a version the reactor already needs without overriding a module's own choice.
+        String resourceVersion = null;
+        for (MavenProject project : session.getAllProjects()) {
+            Plugin plugin = project.getPlugin(RESOURCES);
+            if (plugin != null && plugin.getVersion() != null) {
+                resourceVersion = plugin.getVersion();
+                break;
+            }
+        }
+        boolean overwrite = Boolean.parseBoolean(session.getUserProperties().getProperty("maven.resources.overwrite"));
+        // Of every project, not the selected ones: a run for some of them must agree with the others.
+        Set<File> separate = separateOutputs(session.getAllProjects());
         for (MavenProject project : session.getProjects()) {
+            if (resourceVersion != null) supplyResourcesVersion(project, resourceVersion);
+            if (overwrite) configureResourceOverwrite(project);
             File dir = new File(output, project.getGroupId() + "." + project.getArtifactId());
+            relativizeTargets(project.getResources(), project.getBuild().getOutputDirectory());
+            relativizeTargets(project.getTestResources(), project.getBuild().getTestOutputDirectory());
+            if (!separate.contains(project.getBasedir())) continue;
             project.getBuild().setOutputDirectory(new File(dir, "classes").getAbsolutePath());
             project.getBuild().setTestOutputDirectory(new File(dir, "test-classes").getAbsolutePath());
+        }
+    }
+
+    /**
+     * The folders of the projects that don't get to write their own output folders: another source
+     * set writes the same folder or one inside it, so each would remove the other's classes; the
+     * folder holds the project itself or its sources; or the project has an Eclipse
+     * {@code .project} file, and the language server compiles into the folder in the background.
+     */
+    private static Set<File> separateOutputs(List<MavenProject> projects) {
+        Map<Path, List<File>> outputs = new HashMap<>();
+        for (MavenProject project : projects) {
+            for (String output : outputs(project))
+                outputs.computeIfAbsent(path(output), p -> new ArrayList<>()).add(project.getBasedir());
+        }
+        Set<File> separate = new HashSet<>();
+        for (Map.Entry<Path, List<File>> output : outputs.entrySet()) {
+            if (output.getValue().size() > 1) separate.addAll(output.getValue());
+            for (Path parent = output.getKey().getParent(); parent != null; parent = parent.getParent()) {
+                List<File> outer = outputs.get(parent);
+                if (outer == null) continue;
+                separate.addAll(outer);
+                separate.addAll(output.getValue());
+            }
+        }
+        for (MavenProject project : projects) {
+            List<String> inputs = new ArrayList<>(project.getCompileSourceRoots());
+            inputs.addAll(project.getTestCompileSourceRoots());
+            inputs.add(project.getBasedir().getPath());
+            for (Resource resource : project.getResources()) inputs.add(resource.getDirectory());
+            for (Resource resource : project.getTestResources()) inputs.add(resource.getDirectory());
+            boolean holdsInputs = false;
+            for (String output : outputs(project))
+                for (String input : inputs)
+                    holdsInputs |= input != null && path(input).startsWith(path(output));
+            if (holdsInputs || new File(project.getBasedir(), ".project").exists()) separate.add(project.getBasedir());
+        }
+        return separate;
+    }
+
+    private static List<String> outputs(MavenProject project) {
+        return Arrays.asList(project.getBuild().getOutputDirectory(), project.getBuild().getTestOutputDirectory());
+    }
+
+    private static Path path(String file) {
+        return new File(file).toPath().normalize();
+    }
+
+    private static void supplyResourcesVersion(MavenProject project, String version) {
+        Plugin plugin = project.getPlugin(RESOURCES);
+        if (plugin == null && project.getPluginManagement() != null)
+            plugin = project.getPluginManagement().getPluginsAsMap().get(RESOURCES);
+        if (plugin == null) {
+            plugin = new Plugin();
+            plugin.setArtifactId("maven-resources-plugin");
+            project.getBuild().addPlugin(plugin);
+            project.getBuild().flushPluginMap();
+        }
+        if (plugin.getVersion() == null) plugin.setVersion(version);
+    }
+
+    // The resources plugin's overwrite parameter has no user property. Configure the
+    // command-line goals so older versions copy files with non-advancing timestamps too.
+    private static void configureResourceOverwrite(MavenProject project) {
+        Plugin plugin = project.getPlugin(RESOURCES);
+        if (plugin == null && project.getPluginManagement() != null)
+            plugin = project.getPluginManagement().getPluginsAsMap().get(RESOURCES);
+        if (plugin == null) return;
+        ConfigurationContainer target = plugin.getExecutionsAsMap().get("default-cli");
+        if (target == null) target = plugin;
+        Xpp3Dom config = (Xpp3Dom) target.getConfiguration();
+        if (config == null) {
+            config = new Xpp3Dom("configuration");
+            target.setConfiguration(config);
+        }
+        if (config.getChild("overwrite") == null) {
+            Xpp3Dom flag = new Xpp3Dom("overwrite");
+            flag.setValue("true");
+            config.addChild(flag);
+        }
+    }
+
+    // Maven already interpolated ${project.build.outputDirectory} in targetPath. Make those
+    // targets relative so the resources plugin follows an output directory that is redirected.
+    private static void relativizeTargets(List<Resource> resources, String output) {
+        Path root = new File(output).toPath().normalize();
+        for (Resource resource : resources) {
+            if (resource.getTargetPath() == null) continue;
+            Path target = new File(resource.getTargetPath()).toPath().normalize();
+            if (target.isAbsolute() && target.startsWith(root)) {
+                resource.setTargetPath(target.equals(root) ? null : root.relativize(target).toString());
+            }
         }
     }
 
@@ -196,7 +313,7 @@ public final class BuildModel extends AbstractMavenLifecycleParticipant {
                     others.add(plugin + ":" + execution.getGoal() + "@" + execution.getExecutionId());
                 } else if (phase != null && TEST_GENERATE_PHASES.contains(phase)) {
                     String goal = plugin + ":" + execution.getGoal();
-                    if (goal.equals("org.apache.maven.plugins:maven-resources-plugin:testResources")) continue;
+                    if (goal.equals(RESOURCES + ":testResources")) continue;
                     if (goal.equals("org.codehaus.mojo:build-helper-maven-plugin:add-test-source")) {
                         try {
                             buildPlugins.getPluginRealm(session, execution.getMojoDescriptor().getPluginDescriptor());

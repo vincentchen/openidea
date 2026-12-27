@@ -1,4 +1,6 @@
-import type { AgentTask } from "@/bindings";
+import { commands, type AgentTask } from "@/bindings";
+import { writeClipboardText } from "@/platform/clipboard";
+import { call } from "@/platform/ipc";
 import { useFormFactor } from "@/platform/formFactor";
 import { executeActionFrom, type Action } from "@/platform/actions";
 import { tx } from "@/platform/i18n";
@@ -8,6 +10,7 @@ import { pickItems, promptInput } from "@/workbench/inputDialogs";
 import {
   canForkTask,
   CHANGES_KIND,
+  changesKey,
   COMPARE_KIND,
   isBusy,
   isInterrupted,
@@ -39,6 +42,7 @@ import {
   setSessionLocation,
   setTasksUnread,
   showImportSessions,
+  stopTask,
   undockTask,
   useAgents,
   updateComposer,
@@ -46,10 +50,11 @@ import {
 } from "./store";
 import { focusedSession, inputSession, onSessionFocusChange } from "./sessionFocus";
 import { confirmDeleteTasks } from "./deleteTasksDialog";
-import { focusedTaskListSelection, onTaskListSelectionChange } from "./taskListFocus";
+import { focusedTaskListSelection, lastFocusedTaskListSelection, onTaskListSelectionChange } from "./taskListFocus";
 import { clearContext, setContext } from "@/platform/context";
-import { maybeEditorService } from "@/workbench/contributions";
+import { maybeEditorService, notifications } from "@/workbench/contributions";
 import { collectBatchTasks, comparisonBatchIdFromKey } from "./compareModel";
+import { exportTaskAsMarkdown } from "./exportMarkdown";
 import {
   defaultAutomationsBackend,
   openAutomationDialog,
@@ -74,6 +79,7 @@ export function useAgentsHeaderMenu(): MenuItem[] {
           { kind: "separator" },
         ] satisfies MenuItem[])),
     { kind: "action", action: "agents.automations", label: "Automations…", icon: "clock" },
+    { kind: "action", action: "agents.openObservability", label: "Observability…", icon: "toolwindow-profiler" },
     {
       kind: "item",
       id: "automated-runs-filter",
@@ -287,9 +293,35 @@ function groupSubmenu(ids: string[], groups: OrganizeGroup[], current: Array<str
   ];
 }
 
-/** A user group's row menu. */
-export function groupMenu(group: OrganizeGroup): MenuItem[] {
+/** A user group's row menu. `tasks` are the ones its row counts; `expand` opens the row. */
+export function groupMenu(group: OrganizeGroup, tasks: readonly AgentTask[], expand: () => void): MenuItem[] {
+  const archivable = tasks.filter(canArchive);
+  // Items, not actions: their shortcuts don't act on a group.
   return [
+    {
+      kind: "item",
+      id: "group:new-task",
+      label: "New Task",
+      icon: "plus",
+      run: () => {
+        expand();
+        void executeActionFrom("menu", "agents.newTask", { group: group.id });
+      },
+    },
+    {
+      kind: "item",
+      id: "group:archive",
+      label: archivable.length > 1 ? tx`Archive (${archivable.length})` : "Archive",
+      icon: "archive",
+      disabled: !archivable.length,
+      run: () =>
+        void executeActionFrom(
+          "menu",
+          "agents.archiveTasks",
+          archivable.map((t) => t.id),
+        ),
+    },
+    { kind: "separator" },
     { kind: "action", action: "agents.renameTaskGroup", label: "Rename Group…", icon: "edit", arg: group.id },
     { kind: "action", action: "agents.removeTaskGroup", label: "Remove Group", icon: "close", arg: group.id },
   ];
@@ -311,6 +343,20 @@ export function automationsGroupMenu(): MenuItem[] {
 
 export const taskActions: Action[] = [
   {
+    id: "agents.stopThisTurn",
+    title: "Stop This Turn",
+    category: "Agents",
+    hidden: true,
+    run: async ({ arg }) => {
+      if (typeof arg !== "string" || !useAgents.getState().tasks.has(arg)) return;
+      try {
+        await stopTask(arg);
+      } catch (error) {
+        showError(tx("Couldn't stop the turn"), String(error));
+      }
+    },
+  },
+  {
     id: "agents.chooseReplyAgent",
     title: "Choose Agent for Next Message",
     category: "Agents",
@@ -320,7 +366,9 @@ export const taskActions: Action[] = [
       const selection = arg as { task?: string; provider?: string } | undefined;
       const task = state.tasks.get(selection?.task ?? inputSession()?.taskId ?? "");
       if (!task || task.status === "archived") return;
-      const available = state.providers.filter((p) => p.installed);
+      const available = state.providers.filter(
+        (p) => p.installed && (p.id === task.provider || !state.hiddenProviders.includes(p.id)),
+      );
       const provider =
         selection?.provider ??
         (
@@ -410,6 +458,42 @@ export const taskActions: Action[] = [
     category: "Agents",
     hidden: true,
     run: () => undockTask(),
+  },
+  {
+    id: "agents.exportMarkdown",
+    title: "Export Conversation as Markdown…",
+    description: "Saves the conversation's prompts, replies and tool calls to a Markdown file on this machine.",
+    category: "Agents",
+    icon: "export",
+    when: "formFactor != 'phone'",
+    keywords: ["export", "markdown", "save", "transcript", "chat", "md"],
+    enabled: ({ ctx, arg }) => resolveExportTask(arg, ctx) !== null,
+    run: async ({ ctx, arg }) => {
+      const task = resolveExportTask(arg, ctx);
+      if (task) await exportTaskAsMarkdown(task);
+    },
+  },
+  {
+    id: "agents.copySessionId",
+    title: "Copy Agent Session ID",
+    description: "Copies the agent's own id for the session, for resuming it in the agent's CLI.",
+    category: "Agents",
+    hidden: true,
+    run: async ({ arg }) => {
+      const task = resolveTasks([arg])[0];
+      if (!task) return;
+      try {
+        const text = await call(commands.agentSessionId(task.id));
+        if (!text) {
+          notifications().notify({ level: "info", title: tx("The agent has not started this session yet") });
+          return;
+        }
+        await writeClipboardText(text);
+        void executeActionFrom("menu", "editor.showHint", { text: tx`Copied ${text}` });
+      } catch (e) {
+        notifications().notify({ level: "error", title: tx("Cannot copy the session ID"), body: String(e) });
+      }
+    },
   },
   {
     id: "agents.renameTask",
@@ -616,6 +700,27 @@ export const taskActions: Action[] = [
   },
 ];
 
+/** Resolves the single task to export, from an explicit argument, the focused task list, or the active session. */
+function resolveExportTask(arg: unknown, ctx?: Record<string, unknown>): AgentTask | null {
+  const tasks = useAgents.getState().tasks;
+  if (typeof arg === "string") return tasks.get(arg) ?? null;
+  if (Array.isArray(arg)) {
+    return arg.length === 1 && typeof arg[0] === "string" ? (tasks.get(arg[0]) ?? null) : null;
+  }
+  if (arg != null) return null;
+  const listKeys = ctx?.agentTaskListFocus ? lastFocusedTaskListSelection() : focusedTaskListSelection();
+  if (listKeys.length > 0) return listKeys.length === 1 ? (tasks.get(listKeys[0]!) ?? null) : null;
+  const focusedId = focusedSession()?.taskId;
+  if (focusedId) return tasks.get(focusedId) ?? null;
+  const activeInput = maybeEditorService()?.activeInput?.();
+  if (activeInput?.kind === SESSION_KIND) {
+    const taskId = (activeInput.data as { task?: string } | undefined)?.task;
+    if (taskId) return tasks.get(taskId) ?? null;
+  }
+  const fallbackId = inputSession()?.taskId ?? useAgents.getState().docked;
+  return fallbackId ? (tasks.get(fallbackId) ?? null) : null;
+}
+
 /** Resolves the comparison `batchId` associated with the focused task list selection or active task view. */
 export function activeComparisonBatchId(): string | null {
   const tasks = useAgents.getState().tasks;
@@ -677,7 +782,7 @@ export function trackComparisonAvailability(): () => void {
 export function taskMenu(
   tasks: AgentTask[],
   below: AgentTask[] = [],
-  options?: { comparisonBatchId?: string },
+  options?: { comparisonBatchId?: string; phoneActions?: MenuItem[] },
 ): MenuItem[] {
   if (!tasks.length) return [];
   const ids = tasks.map((task) => task.id);
@@ -764,6 +869,7 @@ export function taskMenu(
       : !multiple
         ? ([
             { kind: "action", action: "agents.renameTask", label: "Rename…", icon: "edit", arg: task.id },
+            { kind: "action", action: "agents.copySessionId", label: "Copy Session ID", icon: "copy", arg: task.id },
           ] satisfies MenuItem[])
         : []),
     ...unreadMenu(ids),
@@ -780,7 +886,34 @@ export function taskMenu(
           },
         ] satisfies MenuItem[])
       : []),
+    ...(!multiple && !options?.phoneActions
+      ? ([
+          {
+            kind: "item",
+            id: "changes:open",
+            label: "Show Changes",
+            icon: "diff",
+            run: () =>
+              void maybeEditorService()?.openInput(
+                { kind: CHANGES_KIND, key: changesKey(task.id), data: { task: task.id } },
+                { focus: true },
+              ),
+          },
+          ...(!comparisonBatchId
+            ? ([
+                {
+                  kind: "action",
+                  action: "agents.exportMarkdown",
+                  label: "Export as Markdown…",
+                  icon: "export",
+                  arg: task.id,
+                },
+              ] satisfies MenuItem[])
+            : []),
+        ] satisfies MenuItem[])
+      : []),
     groupMenuItem(ids),
+    ...(options?.phoneActions ?? []),
     { kind: "separator" },
     ...(archived
       ? ([
@@ -792,14 +925,18 @@ export function taskMenu(
           },
         ] satisfies MenuItem[])
       : []),
-    {
-      kind: "action",
-      action: "agents.archiveTasks",
-      label: multiple ? tx`Archive (${archivable})` : "Archive",
-      icon: "archive",
-      arg: ids,
-      disabled: !archivable,
-    },
+    ...(!options?.phoneActions || archivable
+      ? ([
+          {
+            kind: "action",
+            action: "agents.archiveTasks",
+            label: multiple ? tx`Archive (${archivable})` : "Archive",
+            icon: "archive",
+            arg: ids,
+            disabled: !archivable,
+          },
+        ] satisfies MenuItem[])
+      : []),
     ...(archivableBelow.length
       ? ([
           {

@@ -16,6 +16,7 @@ use std::time::Duration;
 
 const CONFIG_UPDATE_TIMEOUT: Duration = if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(5) };
 const DISCOVER_TIMEOUT: Duration = if cfg!(test) { Duration::from_secs(3) } else { Duration::from_secs(120) };
+const MISSING_MODEL_SETTINGS: &str = "The agent did not report settings for the selected model";
 
 /// Opens `session/new`, reads `configOptions`, and records the `thought_level` choices of the
 /// session's model: they describe that model only, and other models may offer different ones.
@@ -65,7 +66,7 @@ async fn run_once(
     })
     .await
     .map_err(|e| e.to_string())??;
-    let cwd = dunce::canonicalize(&root).unwrap_or(root);
+    let cwd = ide_core::canonicalize(&root).unwrap_or(root);
     let updates = Arc::new(DiscoveryUpdates { provider: spec.base_id().to_owned(), ..Default::default() });
     let client = Dialect::wrap(updates.clone());
     let on_stderr: Box<dyn Fn(String) + Send + Sync> = Box::new(|_| {});
@@ -78,6 +79,31 @@ async fn run_once(
     let work = async {
         let negotiated = conn.initialize(&client_info()).await.map_err(discovery_error)?;
         let cwd_s = cwd.to_string_lossy().into_owned();
+        if negotiated.session("options") && selected_model.is_none() && reserved.is_none() {
+            match conn.request::<_, Value>("session/options", json!({ "cwd": cwd_s }), None).await {
+                Ok(response) => {
+                    let mut options = config::options_of(&response);
+                    config::add_client_options(spec, &mut options);
+                    let model_option = options.iter().find(|o| o.category.as_deref() == Some("model"));
+                    let mut levels = BTreeMap::new();
+                    if response.get("configOptions").is_some_and(Value::is_array)
+                        && let Some(model) = model_option.and_then(|o| o.current.as_ref())
+                    {
+                        levels.insert(model.clone(), levels_for_model_from_slice(&options));
+                    }
+                    let commands =
+                        response.get("availableCommands").map(|_| config::commands_of(&response, launch.base_id()));
+                    return Ok::<_, String>(Discovered {
+                        resumed_without_models: false,
+                        config: options,
+                        commands,
+                        levels,
+                    });
+                }
+                Err(ide_jsonrpc::RpcError::Server { code: ide_jsonrpc::codes::METHOD_NOT_FOUND, .. }) => {}
+                Err(e) => return Err(discovery_error(e)),
+            }
+        }
         // No project MCP during discovery: Cursor can spend a long time spawning servers.
         // `ephemeral` asks agents that persist at `session/new` to drop the discovery session.
         let mut params = json!({ "cwd": cwd_s, "mcpServers": [] });
@@ -115,6 +141,11 @@ async fn run_once(
         let mut options = config::options_of(&new);
         config::add_client_options(spec, &mut options);
         let model_option = options.iter().find(|o| o.category.as_deref() == Some("model"));
+        let resumed_without_models = resumed_id.is_some() && model_option.is_none();
+        // A selected model with unknown settings needs its own retry cooldown.
+        if resumed_without_models && selected_model.is_some() {
+            return Err(MISSING_MODEL_SETTINGS.to_owned());
+        }
         let mut levels = BTreeMap::new();
         let has_config = new.get("configOptions").is_some_and(Value::is_array);
         if has_config && let Some(model) = model_option.and_then(|o| o.current.as_ref()) {
@@ -190,7 +221,7 @@ async fn run_once(
                 // An agent on the legacy `models` field that says nothing more: the model has
                 // no settings of its own, and switching to it must not fail.
                 None if !has_config => levels.insert(selected.to_owned(), Vec::new()),
-                None => return Err("The agent did not report settings for the selected model".to_owned()),
+                None => return Err(MISSING_MODEL_SETTINGS.to_owned()),
             };
         }
         let commands = updates
@@ -198,7 +229,7 @@ async fn run_once(
             .lock()
             .clone()
             .or_else(|| new.get("availableCommands").map(|_| config::commands_of(&new, launch.base_id())));
-        Ok::<_, String>(Discovered { config: options, commands, levels })
+        Ok::<_, String>(Discovered { resumed_without_models, config: options, commands, levels })
     };
     let result = tokio::time::timeout(DISCOVER_TIMEOUT, work).await;
     // Try restoring even if the probe timed out or failed after changing the model.
@@ -296,16 +327,24 @@ impl ide_jsonrpc::Handler for DiscoveryUpdates {
     }
 }
 
-/// ACP v1 does not give expired session ids their own error code.
+/// Only for `session/resume` of an unused discovery session. claude-agent-acp reports
+/// `Resource not found` for an unpersisted probe. Qwen appends `: session:<id>`, and OMP names
+/// the session in `data.details`.
 pub(crate) fn session_gone(error: &ide_jsonrpc::RpcError) -> bool {
-    matches!(error, ide_jsonrpc::RpcError::Server { code, message, .. }
-    if matches!(*code, ide_jsonrpc::codes::INVALID_PARAMS | ide_jsonrpc::codes::INTERNAL_ERROR)
-        && {
-            let lower = message.to_ascii_lowercase();
-            lower.contains("unknown session")
-                || lower.contains("session not found")
-                || lower.contains("session is not resumable")
-        })
+    const RESOURCE_NOT_FOUND: i64 = -32002;
+    let ide_jsonrpc::RpcError::Server { code, message, data } = error else {
+        return false;
+    };
+    if *code == RESOURCE_NOT_FOUND {
+        return message.trim().to_ascii_lowercase().starts_with("resource not found");
+    }
+    if !matches!(*code, ide_jsonrpc::codes::INVALID_PARAMS | ide_jsonrpc::codes::INTERNAL_ERROR) {
+        return false;
+    }
+    let lower = crate::with_details(message.clone(), data.as_ref()).to_ascii_lowercase();
+    lower.contains("unknown session")
+        || lower.contains("session not found")
+        || lower.contains("session is not resumable")
 }
 
 fn discovery_error(error: ide_jsonrpc::RpcError) -> String {

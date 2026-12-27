@@ -55,16 +55,14 @@ async function updateSpringBoot(config: RunConfig, mode: UpdateMode, debugging: 
     mode === "classes" ? "make" : "noBuild",
     request,
     followLaunchBuild(request, tx`Build before launch: ${config.name}`),
-    // HotSwap reloads what the Java language server compiles.
-    debugging,
+    parsed.classpath === "runtime",
   );
   if (info.build === "failed" || info.build === "withErrors" || info.build === "cancelled")
     throw updateBuildError(info);
   await runUpdateBuild(await call(commands.runApplicationBuild(config, module)));
   const classPaths = parsed.explicitClasspath?.split(info.pathListSeparator) ?? info.classPaths;
   await call(commands.runApplicationPublish(config, classPaths, parsed.mainClass));
-  // The module was just compiled to the launch outputs: java-analyzer sessions reload those
-  // instead of building again; java-debug sessions still ask jdtls to build its workspace.
+  // The module was just compiled to the launch outputs: reload those instead of building again.
   if (
     mode === "classes" &&
     debugging &&
@@ -72,6 +70,7 @@ async function updateSpringBoot(config: RunConfig, mode: UpdateMode, debugging: 
       configId: config.id,
       built: true,
       classFiles: info.writtenClasses,
+      ...(info.outputDirs.length && { outputDirs: info.outputDirs }),
     }))
   )
     return;
@@ -101,7 +100,7 @@ export async function updateApplication(
   if (!updateAllowed(session.config, mode) || updatingConfigs.has(session.config.id)) return;
   updatingConfigs.add(session.config.id);
   // The update saves and then compiles its modules: a save-triggered HotSwap prompt would
-  // duplicate it, so java-analyzer's save hook stands down until the update finishes.
+  // duplicate it, so the debugger's save hook stands down until the update finishes.
   setContext("run.applicationUpdating", true);
   useApplicationUpdates.setState((s) => ({ ids: new Set([...s.ids, session.id]) }));
   try {
@@ -170,7 +169,18 @@ export async function updateApplication(
   }
 }
 
-export function showApplicationUpdate(sessionId?: string): void {
+/** The debugger's Reload Changed Classes for a running deployment. Like a plain reload, it never
+ * restarts the webapp for a change the JVM refuses. */
+export async function updateClasses(configId: string): Promise<void> {
+  const session = updatableSessions().find((s) => s.config.id === configId);
+  if (session) await updateApplication(session, "classes", { automatic: true });
+}
+
+/**
+ * Asks how to update the application. From a toolbar button the chooser opens under it; from the
+ * action (shortcut, Find Action) it opens in the middle of the window.
+ */
+export function showApplicationUpdate(sessionId?: string, anchor?: HTMLElement): void {
   const state = useRun.getState();
   const candidates = updatableSessions();
   const session = candidates.find((s) => s.id === (sessionId || state.activeSession)) ?? candidates[0];
@@ -186,16 +196,21 @@ export function showApplicationUpdate(sessionId?: string): void {
     ...(session.config.kind === "tomcat" ? [["redeploy", "Redeploy"]] : []),
     ["restart", session.config.kind === "tomcat" ? "Restart server" : "Restart"],
   ];
-  showContextMenu({ x: window.innerWidth / 2 - 140, y: 100 }, [
-    { kind: "header", label: "Update Application" },
-    ...choices.map(([mode, label]) => ({
-      label: label!,
-      disabled: useApplicationUpdates.getState().ids.has(session.id) || !updateAllowed(session.config, mode!),
-      run: () => {
-        void updateApplication(session, mode!);
-      },
-    })),
-  ]);
+  const rect = anchor?.getBoundingClientRect();
+  showContextMenu(
+    rect ? { x: rect.left, y: rect.bottom } : "center",
+    [
+      { kind: "header", label: "Update Application" },
+      ...choices.map(([mode, label]) => ({
+        label: label!,
+        disabled: useApplicationUpdates.getState().ids.has(session.id) || !updateAllowed(session.config, mode!),
+        run: () => {
+          void updateApplication(session, mode!);
+        },
+      })),
+    ],
+    { owner: anchor },
+  );
 }
 
 export function updateOnDeactivation(): void {

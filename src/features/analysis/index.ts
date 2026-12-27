@@ -14,10 +14,11 @@ import {
   showDuplicatesDialog,
   showInspectCodeDialog,
   showReformatCodeDialog,
+  showRunInspectionByNameDialog,
   showStructuralDialog,
 } from "./AnalysisDialogs";
 import { AnalysisDialogHost } from "./dialogs";
-import { resetDuplicates } from "./duplicates";
+import { resetDuplicates, showDuplicatesDiff } from "./duplicates";
 import { DuplicatesHeaderActions, DuplicatesView } from "./DuplicatesView";
 import { pythonInheritanceExtension } from "./inheritanceInspections";
 import { installInspectionProfileSync, resetInspection, runInspection } from "./inspect";
@@ -77,6 +78,15 @@ export function activate(): () => void {
         run: () => runInspection(defaultScope("file")),
       },
       {
+        id: "analyze.runInspectionByName",
+        title: "Run Inspection by Name…",
+        category: "Code",
+        icon: "toolwindow-inspection",
+        when: "projectOpen",
+        keywords: ["inspection by name", "run inspection", "analyze"],
+        run: () => void showRunInspectionByNameDialog(),
+      },
+      {
         id: "code.cleanup",
         title: "Code Cleanup…",
         category: "Code",
@@ -108,6 +118,19 @@ export function activate(): () => void {
         when: "projectOpen",
         keywords: ["duplicates", "clones", "copy paste", "cpd"],
         run: () => void showDuplicatesDialog(),
+      },
+      {
+        id: "analysis.duplicates.showDiff",
+        title: "Show Diff",
+        description: "Compares the selected duplicate with the first one of its group, or the group's first two",
+        category: "Code",
+        icon: "diff",
+        hidden: true,
+        keymap: true,
+        when: "activeToolWindow == 'duplicates'",
+        keyWhen: "activeToolWindow == 'duplicates'",
+        // Enabled even with nothing to compare: a disabled claim would hand the key to Git's Show Diff.
+        run: () => showDuplicatesDiff(),
       },
       {
         id: "find.structural",

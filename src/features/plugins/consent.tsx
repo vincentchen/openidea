@@ -13,9 +13,12 @@ import { setConsentPrompt, type ConsentRequest } from "./store";
 import styles from "./PluginsPage.module.css";
 
 interface Pending {
+  id: number;
   req: ConsentRequest;
   resolve: (c: Consent | null) => void;
 }
+
+let nextPendingId = 1;
 
 const usePending = create<{ queue: Pending[] }>(() => ({ queue: [] }));
 
@@ -113,11 +116,16 @@ export function capabilityDescription(cap: CapabilityInfo): string {
     const server = cap.id.slice(4);
     return tx`Send requests to the ${server} language server, which reads and changes the project's files`;
   }
+  if (cap.id.startsWith("url.handle:")) {
+    const host = cap.id.slice("url.handle:".length);
+    return tx`Open ${host} links you click inside the IDE instead of the browser`;
+  }
   return tx(cap.description);
 }
 
 function ask(req: ConsentRequest): Promise<Consent | null> {
-  return new Promise((resolve) => usePending.setState((s) => ({ queue: [...s.queue, { req, resolve }] })));
+  const id = nextPendingId++;
+  return new Promise((resolve) => usePending.setState((s) => ({ queue: [...s.queue, { id, req, resolve }] })));
 }
 
 function ConsentDialog({ pending, onDone }: { pending: Pending; onDone: () => void }) {
@@ -125,8 +133,9 @@ function ConsentDialog({ pending, onDone }: { pending: Pending; onDone: () => vo
   const { req } = pending;
   const caps = sortByRisk(req.capabilities);
   const optional = caps.filter((c) => c.optional);
+  const freshInstall = req.kind === "install" && !req.replaces;
   const [accepted, setAccepted] = useState<Set<string>>(
-    () => new Set(optional.filter((c) => c.granted || c.risk === "low").map((c) => c.id)),
+    () => new Set(optional.filter((c) => c.granted || (freshInstall && c.risk === "low")).map((c) => c.id)),
   );
   const allOptionalAccepted = optional.length > 0 && accepted.size === optional.length;
   const someOptionalAccepted = accepted.size > 0 && !allOptionalAccepted;
@@ -238,7 +247,7 @@ export function ConsentDialogHost() {
   if (!first) return null;
   return (
     <ConsentDialog
-      key={first.req.pluginId + first.req.kind}
+      key={first.id}
       pending={first}
       onDone={() => usePending.setState((s) => ({ queue: s.queue.slice(1) }))}
     />

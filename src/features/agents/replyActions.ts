@@ -70,7 +70,7 @@ export const readReplyAloudAction: Action = {
   keywords: ["speak", "speech", "voice", "text to speech", "tts", "listen"],
   run: ({ arg }) => {
     const reply = arg as { text?: unknown } | undefined;
-    if (typeof reply?.text === "string" && reply.text.trim()) toggleReadAloud(reply.text);
+    if (typeof reply?.text === "string" && reply.text.trim()) return toggleReadAloud(reply.text);
   },
 };
 
@@ -81,7 +81,7 @@ export const replyActions: Action[] = [
     id: "agents.jumpToLatest",
     title: "Jump to Latest",
     category: "Agents",
-    icon: "arrow-down",
+    icon: "scroll-to-end",
     hidden: true,
     run: ({ arg }) => {
       const target = arg as { onJump?: () => void } | undefined;

@@ -144,7 +144,7 @@ pub fn client_capabilities() -> Value {
             },
             "semanticTokens": {
                 "dynamicRegistration": false,
-                "requests": { "range": false, "full": true },
+                "requests": { "range": true, "full": { "delta": true } },
                 "tokenTypes": [
                     "namespace", "type", "class", "enum", "interface", "struct", "typeParameter",
                     "parameter", "variable", "property", "enumMember", "event", "function", "method",
@@ -493,6 +493,16 @@ impl ServerCaps {
             Some(Value::Object(o)) => truthy(o.get("full")),
             _ => false,
         }
+    }
+
+    /// The server answers `textDocument/semanticTokens/range`.
+    pub fn semantic_tokens_range(&self) -> bool {
+        self.raw.pointer("/semanticTokensProvider/range").is_some_and(|v| truthy(Some(v)))
+    }
+
+    /// The server answers `textDocument/semanticTokens/full/delta`.
+    pub fn semantic_tokens_delta(&self) -> bool {
+        self.raw.pointer("/semanticTokensProvider/full/delta").and_then(Value::as_bool) == Some(true)
     }
 
     pub fn completion_triggers(&self) -> Vec<String> {

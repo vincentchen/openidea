@@ -81,7 +81,7 @@ impl LspManager {
             if !self.docs.lock().contains_key(&doc) {
                 break;
             }
-            let Ok(lenses) = self.code_lens(doc).await else { continue };
+            let Ok(lenses) = self.code_lens(doc, false).await else { continue };
             let Some(command) = lenses.into_iter().filter_map(|l| l.command).find(|c| c.command == CHECK_UPGRADES)
             else {
                 continue;
@@ -252,11 +252,11 @@ async fn run_query(command: Command, cancel: &CancellationToken, timeout: Durati
     tokio::spawn(async move { supervise_query(command, &cancel, timeout).await }).await.ok().flatten()
 }
 
-async fn supervise_query(mut command: Command, cancel: &CancellationToken, timeout: Duration) -> Option<Vec<u8>> {
+async fn supervise_query(command: Command, cancel: &CancellationToken, timeout: Duration) -> Option<Vec<u8>> {
     if cancel.is_cancelled() {
         return None;
     }
-    ide_core::process::prepare(&mut command);
+    let mut command = ide_core::process::prepare_tool_async(command, Some(cancel)).await.ok()?;
     ide_core::process::own_group(&mut command);
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     let mut command = tokio::process::Command::from(command);

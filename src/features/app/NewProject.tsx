@@ -25,11 +25,13 @@ import {
   type Sdk,
   type SdkKind,
 } from "@/platform/ipc";
-import { useProject } from "@/platform/project";
+import { choosePath } from "@/platform/choosePath";
+import { dirname, useProject } from "@/platform/project";
 import { isModuleLocation } from "@/platform/projectModules";
 import { useTx, useTxTemplate } from "@/platform/i18n";
 import { logError } from "@/platform/errorLog";
-import { isRemoteWindow } from "@/platform/remote";
+import { openRemoteProject } from "@/workbench/projectWindow";
+import { isRemoteWindow, remoteLocation, useRemote } from "@/platform/remote";
 import { windowBackgroundHex } from "@/workbench/theme";
 import { WindowDialogFrame } from "@/workbench/WindowDialogFrame";
 import {
@@ -56,7 +58,7 @@ import {
   versionAtLeast,
   type Values,
 } from "./newProjectTemplate";
-import { defaultProjectDirectory, openProjectInWindow } from "./windows";
+import { defaultProjectDirectory, openProjectWithPolicy } from "./windows";
 import styles from "./newProject.module.css";
 
 const useNewProject = create<{ open: boolean }>(() => ({ open: false }));
@@ -79,7 +81,7 @@ export function openCreatedProject(dir: string) {
   void getCurrentWebviewWindow()
     .setFocus()
     .catch(() => {});
-  return openProjectInWindow(dir, useProject.getState().project !== null);
+  return openProjectWithPolicy(dir);
 }
 
 export function NewProjectOverlay() {
@@ -122,25 +124,32 @@ function errorText(e: unknown) {
 const LOCATION_KEY = "openidea.newProject.location";
 const DEFAULT_NAME = "untitled";
 
-function lastLocation(): string {
+function lastLocation(key: string): string {
   try {
-    return localStorage.getItem(LOCATION_KEY) ?? "";
+    return localStorage.getItem(key) ?? "";
   } catch {
     return "";
   }
 }
 
-function saveLocation(dir: string) {
+function saveLocation(key: string, dir: string) {
   try {
-    localStorage.setItem(LOCATION_KEY, dir);
+    localStorage.setItem(key, dir);
   } catch {
     // Not kept: the next project starts from the default location.
   }
 }
 
+function locationKey(): string {
+  const target = useRemote.getState().session?.target;
+  return target ? `${LOCATION_KEY}.${remoteLocation(target, "/")}` : LOCATION_KEY;
+}
+
 /** Default Project Directory, else where the last project was created, else the parent of the open project. */
 function initialLocation(): string {
-  const preset = defaultProjectDirectory() || lastLocation();
+  const remote = useRemote.getState().session;
+  if (remote) return lastLocation(locationKey()) || dirname(remote.root);
+  const preset = defaultProjectDirectory() || lastLocation(LOCATION_KEY);
   if (preset) return preset;
   const root = useProject.getState().project?.root;
   return root ? root.slice(0, Math.max(root.lastIndexOf("/"), 1)) : "";
@@ -319,6 +328,13 @@ function Frame({ title = "New Project", standalone, onClose, buttons, children, 
   );
 }
 
+/** The wizard with one generator: no generator list, and the fields of `values` fixed and hidden. */
+export interface GeneratorPreset {
+  title: string;
+  generator: string;
+  values: Values;
+}
+
 /**
  * The wizard. `standalone`: it fills the New Project window, and the created project opens in
  * `parent` (the window's project window) instead of here.
@@ -328,6 +344,7 @@ export function NewProjectDialog({
   standalone = false,
   onCreated,
   moduleRoot,
+  preset,
   location: presetLocation,
 }: {
   onClose: () => void;
@@ -336,13 +353,14 @@ export function NewProjectDialog({
   onCreated?: (dir: string, values?: Values) => Promise<void>;
   /** New Module reuses the generators, keeping the result in the open project. */
   moduleRoot?: string;
+  preset?: GeneratorPreset;
   location?: string;
 }) {
   const tx = useTx();
   const txTemplate = useTxTemplate();
   const [catalog, setCatalog] = useState<GeneratorInfo[] | null>(null);
   const [catalogError, setCatalogError] = useState<string | null>(null);
-  const [selected, setSelected] = useState("empty");
+  const [selected, setSelected] = useState(preset?.generator ?? "empty");
   /** The Xcode Project chooser: its tab, and whether the template's options are shown. */
   const [platform, setPlatform] = useState("ios");
   const [xcodeStep, setXcodeStep] = useState<"template" | "options">("template");
@@ -354,7 +372,10 @@ export function NewProjectDialog({
   /** The project path last found taken (something other than an empty folder is there). */
   const [takenPath, setTakenPath] = useState<string | null>(null);
   const [location, setLocation] = useState(() => presetLocation ?? initialLocation());
-  const [git, setGit] = useState(!moduleRoot);
+  /** The result joins the open project: no repository of its own, and its location isn't kept. */
+  const joins = !!moduleRoot || !!preset;
+  const title = preset?.title ?? (moduleRoot ? "New Module" : "New Project");
+  const [git, setGit] = useState(!joins);
   /** Values the user set, per generator; the rest are rendered defaults. */
   const [edited, setEdited] = useState<Record<string, Values>>({});
   const [dynamic, setDynamic] = useState<{ id: string; key: string; fields: Field[] } | null>(null);
@@ -400,7 +421,11 @@ export function NewProjectDialog({
   }, []);
 
   const generator = catalog?.find((g) => g.id === selected) ?? null;
-  const ownValues = edited[selected] ?? NO_VALUES;
+  const editedValues = edited[selected] ?? NO_VALUES;
+  const ownValues = useMemo(
+    () => (preset ? { ...editedValues, ...preset.values } : editedValues),
+    [editedValues, preset],
+  );
   // A project service's metadata depends only on its server (and, for .NET, the pinned SDK).
   const dynamicKey = `${selected}\0${ownValues.server ?? ""}\0${ownValues.sdk ?? ""}`;
   const dynamicFields = dynamic && dynamic.key === dynamicKey ? dynamic.fields : NO_FIELDS;
@@ -472,17 +497,20 @@ export function NewProjectDialog({
 
   const syntaxError = projectNameError(name);
   const folder = projectFolder(generator?.directory, fields, name, ownValues);
-  const path = location.trim() && !syntaxError ? joinPath(location.trim(), folder) : "";
+  const remote = useRemote((s) => s.session);
+  const invalidLocation = !!remote && remote.os !== "windows" && !location.trim().startsWith("/");
+  const path = location.trim() && !syntaxError && !invalidLocation ? joinPath(location.trim(), folder) : "";
   const moduleLocationError = moduleRoot && path && !isModuleLocation(moduleRoot, path);
   const nameError =
     syntaxError ??
+    (invalidLocation ? "Enter an absolute location" : null) ??
     (moduleLocationError ? "Create the module inside the opened project" : null) ??
     namePatternError(generator?.namePattern, name) ??
     (path && takenPath === path ? "A folder with this name already exists and is not empty" : null);
 
   useEffect(() => {
     const dir = location.trim();
-    if (nameEdited || !dir) return;
+    if (nameEdited || !dir || invalidLocation) return;
     let live = true;
     const timer = setTimeout(() => {
       call(commands.scaffoldFreeName(dir, DEFAULT_NAME))
@@ -493,7 +521,7 @@ export function NewProjectDialog({
       live = false;
       clearTimeout(timer);
     };
-  }, [location, nameEdited]);
+  }, [location, nameEdited, invalidLocation]);
 
   useEffect(() => {
     if (!path) return;
@@ -511,7 +539,7 @@ export function NewProjectDialog({
     // `path` already reflects `location` and `name`.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [path]);
-  const visibleFields = fields.filter((f) => isVisible(f, values));
+  const visibleFields = fields.filter((f) => isVisible(f, values) && !(preset && f.id in preset.values));
   const invalidField = visibleFields.find((f) => fieldError(f, values[f.id] ?? ""));
   const missing = requirements.generator === generator?.id ? requirements.list.filter((r) => !r.satisfied) : [];
   // A service with nothing to add (`dotnet` missing) leaves the fixed fields, which is a loaded answer.
@@ -520,20 +548,17 @@ export function NewProjectDialog({
     !generator || !!nameError || !location.trim() || !!invalidField || missing.length > 0 || loadingDynamic;
 
   const browse = async () => {
-    if (!isTauri()) return;
-    const { open } = await import("@/platform/dialog");
-    const picked = await open({
+    const dir = await choosePath({
       directory: true,
-      multiple: false,
       title: "Project Location",
-      defaultPath: location || undefined,
+      defaultPath: invalidLocation ? undefined : location || undefined,
     });
-    const dir = Array.isArray(picked) ? picked[0] : picked;
     if (dir) setLocation(dir);
   };
 
   const createProject = async () => {
     if (invalid || job || !generator) return;
+    const key = locationKey();
     const request = nextRequestId();
     const channel = new Channel<ScaffoldEvent>();
     const next: Job = {
@@ -564,7 +589,7 @@ export function NewProjectDialog({
           channel,
         ),
       );
-      if (!moduleRoot) saveLocation(location.trim());
+      if (!joins) saveLocation(key, location.trim());
       saveRemembered(fields, submitted);
       if (onCreated) {
         if (moduleRoot) await onCreated(dir, submitted);
@@ -572,7 +597,8 @@ export function NewProjectDialog({
         return;
       }
       onClose();
-      await openProjectInWindow(dir, useProject.getState().project !== null);
+      if (remote) await openRemoteProject(remote.target, dir);
+      else await openProjectWithPolicy(dir);
     } catch (e) {
       if (isCancelled(e)) setJob(null);
       else setJob((j) => (j ? { ...j, error: errorText(e) } : j));
@@ -581,13 +607,7 @@ export function NewProjectDialog({
 
   if (job)
     return (
-      <ProgressView
-        title={moduleRoot ? "New Module" : "New Project"}
-        job={job}
-        standalone={standalone}
-        onBack={() => setJob(null)}
-        onClose={onClose}
-      />
+      <ProgressView title={title} job={job} standalone={standalone} onBack={() => setJob(null)} onClose={onClose} />
     );
 
   const choosingTemplate = xcode && xcodeStep === "template";
@@ -634,7 +654,19 @@ export function NewProjectDialog({
                     : setSelected(g.id)
                 }
               >
-                {g.id === XCODE_ENTRY ? <XcodeIcon /> : <Icon name={hasIcon(g.icon) ? g.icon : "folder"} />}
+                {g.id === XCODE_ENTRY ? (
+                  <XcodeIcon />
+                ) : g.iconSvg ? (
+                  <img
+                    src={`data:image/svg+xml;utf8,${encodeURIComponent(g.iconSvg)}`}
+                    width={16}
+                    height={16}
+                    alt=""
+                    className={styles.appIcon}
+                  />
+                ) : (
+                  <Icon name={hasIcon(g.icon) ? g.icon : "folder"} />
+                )}
                 <span>{tx(g.name)}</span>
               </button>
             ))}
@@ -665,7 +697,7 @@ export function NewProjectDialog({
           id="np-name"
           data-autofocus
           value={name}
-          invalid={!!nameError}
+          invalid={!!nameError && !invalidLocation}
           onChange={(e) => {
             setNameEdited(true);
             setName(e.target.value);
@@ -677,6 +709,7 @@ export function NewProjectDialog({
         <div className={styles.location}>
           <Input
             id="np-location"
+            invalid={invalidLocation}
             variant="bare"
             className={styles.locationInput}
             value={location}
@@ -697,7 +730,7 @@ export function NewProjectDialog({
             : path &&
               txTemplate(moduleRoot ? `Module will be created in: ${path}` : `Project will be created in: ${path}`)}
         </div>
-        {generator?.git && !moduleRoot && (
+        {generator?.git && !joins && (
           <>
             <span />
             <Checkbox checked={git} onChange={setGit} label="Create Git repository" />
@@ -765,6 +798,12 @@ export function NewProjectDialog({
     formView
   );
 
+  if (preset)
+    return (
+      <Frame title={title} standalone={false} onClose={onClose} buttons={buttons}>
+        {catalogError ? <div className={styles.error}>{txTemplate(catalogError)}</div> : content}
+      </Frame>
+    );
   if (standalone)
     return (
       <Frame standalone onClose={onClose} buttons={buttons} sidebar={generators}>
@@ -772,13 +811,7 @@ export function NewProjectDialog({
       </Frame>
     );
   return (
-    <Frame
-      title={moduleRoot ? "New Module" : "New Project"}
-      standalone={false}
-      form
-      onClose={onClose}
-      buttons={buttons}
-    >
+    <Frame title={title} standalone={false} form onClose={onClose} buttons={buttons}>
       <SplitGroup
         className={styles.layout}
         elementRef={layout}

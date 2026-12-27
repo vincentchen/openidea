@@ -6,6 +6,7 @@
 import { alsoInDiff } from "@/editor/lsp/lsp";
 import { registerActions } from "@/platform/actions";
 import { useProject } from "@/platform/project";
+import { useRemote } from "@/platform/remote";
 import {
   registerAgentContextSource,
   registerMenuGroup,
@@ -31,12 +32,14 @@ import {
   showUsageResults,
   showUsagesPopup,
 } from "./usages";
-import { viewContext } from "./ipc";
+import { viewContext, type CaretContext } from "./ipc";
 import { HierarchyTabs, HierarchyView } from "./HierarchyView";
+import { showBytecode } from "./bytecode";
 import { resetHierarchy, showHierarchy } from "./hierarchy";
 import { installServerEvents, linterCovers } from "./servers";
 import { ServerStatus } from "./ServerStatus";
 import { reportProblems } from "./problemsReport";
+import { showTargetFiles } from "./targetFiles";
 import { installWorkspaceEditUndo } from "./workspaceUndo";
 
 const EDITOR_WHEN = "textEditorActive && (editorFocus || !toolWindowFocus) && !embeddedEditorFocus";
@@ -58,17 +61,25 @@ function useErrorBadge(): number | null {
 
 export function activate(): () => void {
   let root = useProject.getState().project?.root ?? null;
+  const resetProject = () => {
+    clearProblems();
+    resetUsages();
+    resetHierarchy();
+  };
   const unsubProject = useProject.subscribe((s) => {
     const r = s.project?.root ?? null;
     if (r !== root) {
       root = r;
-      clearProblems();
-      resetUsages();
-      resetHierarchy();
+      resetProject();
     }
+  });
+  const unsubRemote = useRemote.subscribe((s, prev) => {
+    if (!prev.session) return;
+    if (s.session !== prev.session || (s.lost !== null && prev.lost === null)) resetProject();
   });
   const disposers = [
     unsubProject,
+    unsubRemote,
     installProblemsEvents(),
     registerAgentContextSource({
       id: "problems",
@@ -145,7 +156,13 @@ export function activate(): () => void {
     registerOverlay({ id: "code-insight.usagesPopup", component: UsagesPopup }),
     registerActions([
       alsoInDiff(
-        { id: "find.usages", title: "Find Usages", category: "Find", when: EDITOR_WHEN, run: () => findUsages() },
+        {
+          id: "find.usages",
+          title: "Find Usages",
+          category: "Find",
+          when: EDITOR_WHEN,
+          run: ({ arg }: { arg?: unknown }) => findUsages(arg as CaretContext | undefined),
+        },
         (view) => findUsages(viewContext(view)),
       ),
       alsoInDiff(
@@ -197,6 +214,14 @@ export function activate(): () => void {
         run: ({ arg }) => showUsageResults(arg),
       },
       {
+        id: "navigate.chooseTargetFile",
+        title: "Choose Target File",
+        category: "Navigate",
+        hidden: true,
+        description: "Shows a chooser of the targets given as its argument (e.g. the classes a console link can mean).",
+        run: ({ arg }) => showTargetFiles(arg as Parameters<typeof showTargetFiles>[0]),
+      },
+      {
         id: "navigate.callHierarchy",
         title: "Call Hierarchy",
         category: "Navigate",
@@ -209,6 +234,22 @@ export function activate(): () => void {
         category: "Navigate",
         when: EDITOR_WHEN,
         run: () => showHierarchy("type"),
+      },
+      {
+        id: "navigate.methodHierarchy",
+        title: "Method Hierarchy",
+        category: "Navigate",
+        when: EDITOR_WHEN,
+        run: () => showHierarchy("method"),
+      },
+      {
+        id: "view.showBytecode",
+        title: "Show Bytecode",
+        description: "Shows the javap output of the compiled class at the caret",
+        category: "View",
+        when: `${EDITOR_WHEN} && editorLangId == java`,
+        keywords: ["javap", "class file", "disassemble"],
+        run: () => showBytecode(),
       },
     ]),
   ];

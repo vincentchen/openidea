@@ -13,6 +13,7 @@ import { InvalidateCachesOverlay, registerInvalidateCachesActions } from "./Inva
 import { buildInfo } from "./host";
 import { KeymapReferenceOverlay } from "./KeymapReference";
 import { LightEditStatus } from "./LightEditStatus";
+import { installAppearanceSync } from "./appearance";
 import { installLocaleSync, registerLocalizedActions } from "./locale";
 import { installMenuBridge } from "./menuBridge";
 import { NewProjectOverlay } from "./NewProject";
@@ -21,13 +22,14 @@ import { useProject } from "@/platform/project";
 import { projectActions, registerPowerSaveBanner } from "./projectActions";
 import { installAutoSync, settingsSyncActions } from "./settingsSync";
 import { installWindowTitle } from "./title";
-import { installLaunchHandling, installLightEditAutoClose, windowActions } from "./windows";
+import { installHibernationGuard, installLaunchHandling, installLightEditAutoClose, windowActions } from "./windows";
 import { WorkspaceDialogHost } from "./WorkspaceDialog";
 import { installWindowGroups } from "@/platform/windowGroups";
 
 export function activate(): () => void {
   const disposers = [
     installLocaleSync(),
+    installAppearanceSync(),
     registerLocalizedActions(() => [...appActions(), ...windowActions()]),
     registerLocalizedActions(cliActions),
     registerOverlay({ id: "app.about", component: AboutOverlay }),
@@ -62,6 +64,7 @@ export function activate(): () => void {
     installWindowTitle(),
     installCloseGuard(),
     installLaunchHandling(),
+    installHibernationGuard(),
     installWindowGroups(),
     registerOverlay({ id: "app.workspace", component: WorkspaceDialogHost }),
     installLightEditAutoClose(),

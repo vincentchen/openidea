@@ -5,7 +5,7 @@ import { useRowHeight } from "@/ui/density";
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent } from "react";
 import clsx from "clsx";
 import { actionToggled, executeAction, executeActionFrom, getAction } from "@/platform/actions";
-import { onIdeEvent, type ProjectFileSet } from "@/platform/ipc";
+import { onIdeEvent, type LanguageInfo, type ProjectFileSet } from "@/platform/ipc";
 import { tx as translate, useTx } from "@/platform/i18n";
 import {
   formatBinding,
@@ -40,15 +40,17 @@ import {
   T,
 } from "@/ui";
 import { useFileDecoration } from "@/workbench/contributions";
+import { onLibraryRootsChanged } from "@/editor/api";
+import { isClassFile } from "@/platform/classFiles";
 import { highlightTokens, languageForPath, type CodeToken } from "@/editor/lsp/markdown";
-import { badgeKind, basename, openInListOrder, openLocation, projectRoot, relDir } from "../common/open";
+import { badgeKind, basename, openInListOrder, openLocation, projectRoot, relDir, relPath } from "../common/open";
 import { parseLocationQuery } from "../common/query";
 import { useFormFactor } from "@/platform/formFactor";
 import { setTextSearchOption, useFindPopup } from "../find/store";
 import { CodePreview, type PreviewHighlight } from "../find/parts";
 import { SeController, type SeSnapshot } from "./controller";
 import { ipcDeps, loadLanguages } from "./deps";
-import { extensionIndex, filterActive, isFilterTab, languageOf, resolveFilter } from "./filters";
+import { fileTypeDetector, filterActive, isFilterTab, resolveFilter } from "./filters";
 import { FilterPopup } from "./FilterPopup";
 import {
   MORE_STEP_ALL,
@@ -85,6 +87,7 @@ import {
 import styles from "./SearchEverywhere.module.css";
 import { isImeKey } from "@/platform/ime";
 import { nativePath } from "@/platform/paths";
+import { useProject } from "@/platform/project";
 import {
   materializedLibraryContainer,
   sourceOriginArchiveName,
@@ -144,8 +147,34 @@ export function SearchEverywhereOverlay() {
 type Selection = RowSelection & { key: string | null; anchorKey: string | null; moved: boolean };
 const INITIAL_SELECTION: Selection = { key: null, anchorKey: null, lead: -1, anchor: -1, keys: null, moved: false };
 
+type Tx = ReturnType<typeof useTx>;
+const historyTitles = new WeakMap<Tx, string>();
+
+/** The history button's title, with its shortcut labels formatted once per locale. */
+function historyTitleOf(tx: Tx): string {
+  let title = historyTitles.get(tx);
+  if (title === undefined) {
+    title = tx`Search history (${formatBinding("Alt+Up")} / ${formatBinding("Alt+Down")})`;
+    historyTitles.set(tx, title);
+  }
+  return title;
+}
+
+const assignShortcuts = new WeakMap<Tx, string>();
+
+/** The action footer's "assign a shortcut" hint, formatted once per locale. */
+function assignShortcutOf(tx: Tx): string {
+  let hint = assignShortcuts.get(tx);
+  if (hint === undefined) {
+    hint = tx`${formatBinding("Alt+Enter")} to assign a shortcut`;
+    assignShortcuts.set(tx, hint);
+  }
+  return hint;
+}
+
 function SearchEverywhereDialog() {
   const tx = useTx();
+  const historyTitle = historyTitleOf(tx);
   const rowHeight = useRowHeight(ROW);
   const [initialSize] = useState(loadSearchEverywhereSize);
   const tab = useSearchEverywhere((s) => s.tab);
@@ -177,6 +206,14 @@ function SearchEverywhereDialog() {
       tabs.scrollLeft = selected.offsetLeft + selected.offsetWidth - tabs.clientWidth;
   }, [tab]);
   const [debounced, setDebounced] = useState(query);
+  const [debouncedTab, setDebouncedTab] = useState(tab);
+  const immediate = tab === "actions";
+  if (debouncedTab !== tab) {
+    setDebouncedTab(tab);
+    if (!immediate && debounced !== query) setDebounced(query);
+  }
+  // The Actions tab matches local data synchronously; debouncing it only delays the result.
+  const searchedQuery = immediate ? query : debounced;
   const [extra, setExtra] = useState<Partial<Record<SectionId, number>>>({});
   const [snap, setSnap] = useState<SeSnapshot | null>(null);
   const [controller] = useState(() => new SeController(ipcDeps(ctx), setSnap));
@@ -189,24 +226,31 @@ function SearchEverywhereDialog() {
   /** Position in the tab's history while ⌥↑/⌥↓ browse it (-1 = the typed draft). */
   const history = useRef({ pos: -1, draft: "" });
   const [filterAnchor, setFilterAnchor] = useState<HTMLElement | null>(null);
-  const [byExt, setByExt] = useState<ReadonlyMap<string, string> | null>(null);
+  const [languages, setLanguages] = useState<LanguageInfo[] | null>(null);
+  const fileSettings = useProject((s) => s.settings?.files);
   const needsLanguages = (tab === "files" || tab === "classes" || tab === "symbols") && filterActive(filters, tab);
   useEffect(() => {
-    if (!needsLanguages || byExt) return;
+    if (!needsLanguages || languages) return;
     let alive = true;
-    void loadLanguages().then((l) => alive && setByExt(extensionIndex(l)));
+    void loadLanguages().then((l) => alive && setLanguages(l));
     return () => {
       alive = false;
     };
-  }, [needsLanguages, byExt]);
+  }, [needsLanguages, languages]);
+  const languageOf = useMemo(
+    () => (languages ? fileTypeDetector(languages, fileSettings, projectRoot()) : undefined),
+    [languages, fileSettings],
+  );
+  // Declared before the search effect: that one skips a section whose request looks the same.
+  useEffect(() => controller.invalidateFiles(), [controller, languageOf]);
   const filter = useMemo(
     () =>
-      resolveFilter(filters, tab, byExt ? (path) => languageOf(path, byExt) : undefined, {
+      resolveFilter(filters, tab, languageOf, {
         caseSensitive,
         wholeWord,
         isRegex,
       }),
-    [filters, tab, byExt, caseSensitive, wholeWord, isRegex],
+    [filters, tab, languageOf, caseSensitive, wholeWord, isRegex],
   );
   const [toggleTick, setToggleTick] = useState(0);
   const bumpToggles = () => setToggleTick((t) => t + 1);
@@ -236,6 +280,16 @@ function SearchEverywhereDialog() {
   );
   useEffect(
     () =>
+      includeNonProject
+        ? onLibraryRootsChanged(() => {
+            controller.invalidateLibraryFiles();
+            setFilesVersion((v) => v + 1);
+          })
+        : undefined,
+    [controller, includeNonProject],
+  );
+  useEffect(
+    () =>
       onEndpointsChanged(() => {
         controller.invalidateEndpoints();
         setEndpointVersion((v) => v + 1);
@@ -244,10 +298,10 @@ function SearchEverywhereDialog() {
   );
 
   useEffect(() => {
-    if (query === debounced) return;
+    if (query === debounced || immediate) return;
     const t = setTimeout(() => setDebounced(query), DEBOUNCE_MS);
     return () => clearTimeout(t);
-  }, [query, debounced]);
+  }, [query, debounced, immediate]);
 
   // Reset selection immediately, including while the new query is debouncing.
   const [selectionInputs, setSelectionInputs] = useState({ query, tab });
@@ -257,9 +311,9 @@ function SearchEverywhereDialog() {
   }
 
   // New query / scope: forget "Show more" and the user's selection.
-  const [prevInputs, setPrevInputs] = useState({ debounced, tab });
-  if (prevInputs.debounced !== debounced || prevInputs.tab !== tab) {
-    setPrevInputs({ debounced, tab });
+  const [prevInputs, setPrevInputs] = useState({ query: searchedQuery, tab });
+  if (prevInputs.query !== searchedQuery || prevInputs.tab !== tab) {
+    setPrevInputs({ query: searchedQuery, tab });
     setExtra({});
     setSel(INITIAL_SELECTION);
   }
@@ -269,10 +323,10 @@ function SearchEverywhereDialog() {
     const c = custom ? null : parseCommand(query);
     return c?.kind === "list" ? c.rows : null;
   }, [query, custom]);
-  const searchQuery = !custom && parseCommand(debounced)?.kind === "list" ? "" : debounced;
+  const searchQuery = !custom && parseCommand(searchedQuery)?.kind === "list" ? "" : searchedQuery;
 
   useEffect(() => {
-    if (custom && query !== debounced) {
+    if (custom && query !== searchedQuery) {
       controller.dispose();
       return;
     }
@@ -291,7 +345,7 @@ function SearchEverywhereDialog() {
   }, [
     controller,
     query,
-    debounced,
+    searchedQuery,
     custom,
     searchQuery,
     tab,
@@ -326,13 +380,11 @@ function SearchEverywhereDialog() {
   );
   const active = stableIndex(rows, sel.key, sel.lead, sel.moved);
   const activeRow = active >= 0 ? rows[active] : undefined;
-  // Rows still answer an older query (debounce / in-flight search): Enter must wait.
-  const settled =
-    !!snap &&
-    query === debounced &&
-    snap.query === debounced &&
-    snap.tab === tab &&
-    topResultSettled(snap.sections, mix);
+  const current = snap && query === searchedQuery && snap.query === searchedQuery && snap.tab === tab;
+  // Enter on a visible match needn't wait for slower providers. A section can
+  // still be showing the previous query until its first batch arrives.
+  const fresh = current && activeRow && "section" in activeRow && !snap.sections.get(activeRow.section)?.stale;
+  const settled = current && topResultSettled(snap.sections, mix);
   const pendingEnter = useRef<{ side: boolean } | null>(null);
   const opening = useRef(false);
 
@@ -487,9 +539,13 @@ function SearchEverywhereDialog() {
     ];
     items.push(
       { label: "Copy Path", run: () => copy(nativePath(row.path)) },
-      { label: "Copy Path from Project Root", run: () => copy(row.rel) },
+      // An archive entry's `rel` is its path inside the archive.
+      {
+        label: "Copy Path from Project Root",
+        run: () => copy(row.kind === "file" && row.archive ? relPath(row.path) : row.rel),
+      },
       ...(row.kind === "symbol" ? [{ label: "Copy Name", run: () => copy(row.name) }] : []),
-      ...(row.kind === "file" || row.kind === "text"
+      ...((row.kind === "file" && !row.archive) || row.kind === "text"
         ? [
             {
               label: "Find in Directory…",
@@ -541,7 +597,7 @@ function SearchEverywhereDialog() {
       else if (hasPrimaryModifier(e) && tab === "text")
         closeThen(() => void executeAction("find.inPath", { query: searchQuery.trim() }));
       else if (listing) activate(activeRow);
-      else if (!settled && !sel.moved) pendingEnter.current = { side: e.shiftKey };
+      else if (!fresh && !settled && !sel.moved) pendingEnter.current = { side: e.shiftKey };
       else activateSelection(e.shiftKey);
       return;
     }
@@ -584,7 +640,7 @@ function SearchEverywhereDialog() {
     !emptyQuery &&
     !listing &&
     !includeNonProject &&
-    query === debounced &&
+    query === searchedQuery &&
     snap.query === searchQuery &&
     snap.tab === tab;
   useEffect(() => {
@@ -758,7 +814,7 @@ function SearchEverywhereDialog() {
             type="button"
             className={styles.magnifier}
             aria-label={tx("Search history")}
-            title={tx`Search history (${formatBinding("Alt+Up")} / ${formatBinding("Alt+Down")})`}
+            title={historyTitle}
             onMouseDown={(e) => e.preventDefault()}
             onClick={(e) => openHistory(e.currentTarget)}
           >
@@ -890,10 +946,12 @@ function SearchEverywhereDialog() {
 
 function FooterDescription({ row }: { row: SeRow | undefined }) {
   useLibrarySourceOrigins((s) => s.version);
-  return <span className={styles.footerInfo}>{describe(row)}</span>;
+  const tx = useTx();
+  const assignShortcut = assignShortcutOf(tx);
+  return <span className={styles.footerInfo}>{describe(row, assignShortcut)}</span>;
 }
 
-function describe(row: SeRow | undefined): string {
+function describe(row: SeRow | undefined, assignShortcut: string): string {
   if (!row) return "";
   switch (row.kind) {
     case "section":
@@ -901,10 +959,10 @@ function describe(row: SeRow | undefined): string {
     case "command":
       return "";
     case "action": {
-      if (isCustomTab(row.section)) return row.description ?? row.title;
+      if (row.run || isCustomTab(row.section)) return row.description ?? row.title;
       const a = getAction(row.id);
       const text = a?.description ?? (row.category ? `${row.category} | ${row.title}` : row.title);
-      return `${text}  ·  ${translate`${formatBinding("Alt+Enter")} to assign a shortcut`}`;
+      return `${text}  ·  ${assignShortcut}`;
     }
     case "setting":
       return [...row.path, row.title].map((p) => translate(p)).join(" | ");
@@ -923,7 +981,10 @@ function describe(row: SeRow | undefined): string {
 function previewOf(row: SeRow | undefined): { path: string; line: number; highlights: PreviewHighlight[] } | null {
   switch (row?.kind) {
     case "file":
-      return row.folder ? null : { path: row.path, line: row.line ?? 0, highlights: [] };
+      // A library `.class` is binary until its source is resolved, which opening it does.
+      return row.folder || (row.archive && isClassFile(row.path))
+        ? null
+        : { path: row.path, line: row.line ?? 0, highlights: [] };
     case "symbol":
       return {
         path: row.path,
@@ -1004,6 +1065,7 @@ function ResultRow({
           indices={row.nameIndices}
           line={row.line}
           folder={row.folder}
+          archive={row.archive}
         />
       );
     case "symbol":
@@ -1147,14 +1209,17 @@ function SymbolRow({ row, tone }: { row: Extract<SeRow, { kind: "symbol" }>; ton
   return (
     <>
       <SymbolBadge kind={badgeKind(row.symbolKind, row.path, row.symbolFlavor)} className={styles.icon} />
-      <span className={styles.main}>
+      <span className={clsx(styles.main, row.section !== "classes" && styles.symbolMain)}>
         <HighlightedText className={styles.name} text={row.display} indices={row.indices} tone={tone} />
         {row.container && <span className={styles.location}>{row.container}</span>}
       </span>
       {row.section === "classes" ? (
         <ResultPath path={relDir(rel) || basename(rel)} className={styles.right} />
       ) : (
-        <span className={styles.right}>{basename(rel)}</span>
+        <span className={clsx(styles.right, styles.symbolPath)} title={rel}>
+          {relDir(rel) && <ResultPath path={relDir(rel)} className={styles.symbolDir} />}
+          <span className={styles.pathPart}>{basename(rel)}</span>
+        </span>
       )}
     </>
   );
@@ -1167,6 +1232,7 @@ function FileRow({
   indices,
   line,
   folder,
+  archive,
 }: {
   path: string;
   name: string;
@@ -1174,10 +1240,11 @@ function FileRow({
   indices: number[];
   line: number | null;
   folder?: boolean;
+  archive?: string;
 }) {
   const deco = useFileDecoration(path);
   const { icon } = useFilePresentation(path);
-  const origin = useLibrarySourceOrigin(path, !folder);
+  const origin = useLibrarySourceOrigin(path, !folder && !archive);
   const displayDir = origin ? sourceOriginContainer(origin) : dir;
   return (
     <>
@@ -1189,6 +1256,7 @@ function FileRow({
         </span>
         {displayDir && <ResultPath path={displayDir} className={styles.location} />}
       </span>
+      {archive && <span className={styles.right}>{archive}</span>}
     </>
   );
 }

@@ -4,6 +4,8 @@
 
 pub mod agent;
 pub mod analysis;
+pub mod android_preview;
+pub mod android_resources;
 pub mod assembly;
 pub mod bdd;
 pub mod build;
@@ -20,6 +22,7 @@ pub mod env;
 pub mod flutter;
 pub mod fs;
 pub mod github;
+pub mod go_playground;
 pub mod heap;
 pub mod history;
 pub mod host_metrics;
@@ -27,6 +30,7 @@ pub mod http;
 pub mod ios;
 pub mod java;
 pub mod jvm_icons;
+pub(crate) mod library_files;
 pub mod lsp;
 pub mod maven_placeholder;
 pub mod nav;
@@ -47,6 +51,7 @@ pub mod settings_sync;
 pub mod spell;
 pub mod ssh;
 pub mod stream_trace;
+pub mod string_keys;
 pub mod svn;
 pub mod syntax;
 pub mod term;
@@ -92,7 +97,9 @@ impl<T> Clone for Channel<T> {
 ide_command::domains!(
     agent: crate::ops::agent,
     analysis: crate::ops::analysis,
+    android_preview: crate::ops::android_preview,
     assembly: crate::ops::assembly,
+    bdd: crate::ops::bdd,
     build: crate::ops::build,
     bytes: crate::ops::bytes,
     coverage: crate::ops::coverage,
@@ -107,12 +114,14 @@ ide_command::domains!(
     flutter: crate::ops::flutter,
     fs: crate::ops::fs,
     github: crate::ops::github,
+    go_playground: crate::ops::go_playground,
     heap: crate::ops::heap,
     history: crate::ops::history,
     host_metrics: crate::ops::host_metrics,
     http: crate::ops::http,
     ios: crate::ops::ios,
     java: crate::ops::java,
+    java_bytecode: crate::ops::java::bytecode,
     jvm_icons: crate::ops::jvm_icons,
     lsp: crate::ops::lsp,
     mcp: crate::mcp::service,
@@ -128,6 +137,7 @@ ide_command::domains!(
     plugins_views: crate::plugins::views,
     project: crate::ops::project,
     refactor: crate::ops::refactor,
+    routes: crate::ops::routes,
     rst: crate::ops::rst,
     run: crate::ops::run,
     run_commands: crate::ops::run::commands,
@@ -148,6 +158,7 @@ ide_command::domains!(
     unity: crate::ops::unity,
     vcs: crate::ops::vcs,
     vcs_commands: crate::ops::vcs::commands,
+    vcs_p4: crate::ops::vcs::p4,
     web: crate::ops::web,
     xcode_bsp: crate::ops::xcode_bsp,
     xcode_clean: crate::ops::xcode_clean,

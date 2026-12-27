@@ -6,12 +6,16 @@
  */
 import { readClipboardPlainText, writeClipboardText } from "@/platform/clipboard";
 import { isTauri } from "@/platform/ipc";
+import { openExternalUrl } from "@/platform/openUrl";
 import type { KeyboardEvent } from "react";
-import { hasPrimaryModifier, formatBinding } from "@/platform/keymap";
+import { hasPrimaryModifier, formatBinding, isMacHost } from "@/platform/keymap";
 import type { MenuItem } from "./Menu";
 import styles from "./SelectableText.module.css";
 
 export const selectableText = styles.selectable!;
+
+/** The label of the platform's clipboard shortcut for `key`: ⌘ on macOS, Ctrl elsewhere. */
+const primaryShortcut = (key: string) => formatBinding(`${isMacHost() ? "Meta" : "Ctrl"}+${key}`);
 
 const EDITABLE = "input, textarea, [contenteditable=''], [contenteditable='true'], [contenteditable='plaintext-only']";
 /** Input types that hold editable text. */
@@ -45,13 +49,18 @@ export function copyMenuFor(target: EventTarget | null): MenuItem[] | null {
       id: "copy",
       label: "Copy",
       icon: "copy",
-      shortcut: formatBinding("Meta+C"),
+      shortcut: primaryShortcut("C"),
       disabled: !text,
       run: () => void copyText(text, el.ownerDocument),
     },
   ];
-  if (link)
+  if (link) {
     items.push({ id: "copy-link", label: "Copy Link Address", run: () => void copyText(link, el.ownerDocument) });
+    if (/^https?:\/\//i.test(link)) {
+      // Bypass plugin URL handlers so the user always has a direct browser escape hatch.
+      items.push({ id: "open-in-browser", label: "Open in Browser", run: () => void openExternalUrl(link) });
+    }
+  }
   return items;
 }
 
@@ -87,7 +96,7 @@ export function textFieldMenuFor(target: EventTarget | null): MenuItem[] | null 
       id: "cut",
       label: "Cut",
       icon: "cut",
-      shortcut: formatBinding("Meta+X"),
+      shortcut: primaryShortcut("X"),
       disabled: !editable || secret || !selected,
       run: () => {
         focus();
@@ -99,7 +108,7 @@ export function textFieldMenuFor(target: EventTarget | null): MenuItem[] | null 
       id: "copy",
       label: "Copy",
       icon: "copy",
-      shortcut: formatBinding("Meta+C"),
+      shortcut: primaryShortcut("C"),
       disabled: secret || !selected,
       run: () => void copyText(selected),
     },
@@ -107,7 +116,7 @@ export function textFieldMenuFor(target: EventTarget | null): MenuItem[] | null 
       id: "paste",
       label: "Paste",
       icon: "paste",
-      shortcut: formatBinding("Meta+V"),
+      shortcut: primaryShortcut("V"),
       disabled: !editable,
       run: () =>
         void readClipboardPlainText()
@@ -121,7 +130,7 @@ export function textFieldMenuFor(target: EventTarget | null): MenuItem[] | null 
     {
       id: "selectAll",
       label: "Select All",
-      shortcut: formatBinding("Meta+A"),
+      shortcut: primaryShortcut("A"),
       disabled: field ? !field.value : !el.textContent,
       run: () => {
         focus();

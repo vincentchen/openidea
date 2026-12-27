@@ -4,9 +4,9 @@
  */
 import { readClipboardPlainText, writeClipboardText } from "@/platform/clipboard";
 import { createElement, Fragment } from "react";
-import { askUsagesDetected, fileUsages, showFileUsages, viewUsages } from "@/editor/refactor";
 import { executeAction, getAction } from "@/platform/actions";
 import {
+  archiveContainerPath,
   canRevealInFileManager,
   fileManagerName,
   fileManagerPath,
@@ -26,8 +26,8 @@ import { javaPackageAt, pastedJavaClass, withJavaPackage } from "./javaPaste";
 import { currentRoots } from "@/platform/projectRoots";
 import { notifyFileOperation } from "@/platform/fileOps";
 import { ipcPath } from "@/platform/paths";
-import { IpcError, isCancelled, isTauri } from "@/platform/ipc";
-import { MEMBER_PREFIX, type ProjectNode } from "./model";
+import { IpcError, isCancelled } from "@/platform/ipc";
+import { MEMBER_PREFIX, unityAssetsRoot, type ProjectNode } from "./model";
 import {
   isInside,
   isSameOrInside,
@@ -121,16 +121,19 @@ function assetPaths(paths: string[]): string[] {
 
 function isUnityAssetFolder(path: string): boolean {
   const { root, unity } = get();
-  return !!(root && unity && isSameOrInside(path, joinPath(root, "Assets")));
+  return !!(root && unity && isSameOrInside(path, unityAssetsRoot(root)));
 }
 
 /** Folder that receives new / pasted items: the selected folder or the selected file's parent. */
 export function targetFolder(node: ProjectNode | null = leadNode()): string | null {
   if (node?.virtualFolder) return null;
   if (!node && get().lead?.startsWith(MEMBER_PREFIX)) return null;
-  const { root } = get();
+  const { root, members, mode, unity } = get();
   if (!root) return null;
-  if (!node) return get().members?.[0] ?? (get().members ? null : root);
+  if (!node) {
+    if (members) return members[0] ?? null;
+    return mode === "unity" && unity ? unityAssetsRoot(root) : root;
+  }
   return node.dir ? node.path : parentOf(node.path);
 }
 
@@ -257,7 +260,7 @@ export function openCopyDialog(nodes: ProjectNode[] = selectedNodes(), options: 
   const paths = topLevelPaths(copyable);
   if (!paths.length) return;
   const single = paths.length === 1 && copyable.some((n) => n.path === paths[0] && n.dir);
-  openCopyDialogFor(paths, parentOf(paths[0]!), single, options.forceOpenInEditor);
+  openCopyDialogFor(paths, parentOf(paths[0]!), single, options);
 }
 
 function openMoveDialogFor(paths: string[], target?: string, dir?: boolean, done?: () => void) {
@@ -461,6 +464,7 @@ export async function safeToDelete(files: string[]): Promise<boolean> {
   }, SAFE_DELETE_PROGRESS_DELAY_MS);
   let result;
   try {
+    const { fileUsages } = await import("@/editor/refactor");
     result = await fileUsages(files, abort.signal);
   } catch {
     if (user.choice) return user.choice === "skip";
@@ -479,6 +483,7 @@ export async function safeToDelete(files: string[]): Promise<boolean> {
   if (result.status !== "ok" || !result.usages.length) return true;
   const name = files.length === 1 ? nameOf(files[0]!) : `${files.length} files`;
   const subject = files.length === 1 ? tx`File '${name}'` : tx`The ${files.length} files`;
+  const { askUsagesDetected, viewUsages } = await import("@/editor/refactor");
   const answer = await askUsagesDetected(subject, result.usages, files.length > 1);
   if (answer === "view") viewUsages(name, result.usages);
   return answer === "delete";
@@ -486,10 +491,13 @@ export async function safeToDelete(files: string[]): Promise<boolean> {
 
 /** Find Usages (⌥F7) on a file: its imports and usages of its top-level symbols from other files. */
 export function findFileUsages(path: string) {
-  return showFileUsages(path);
+  return import("@/editor/refactor").then((m) => m.showFileUsages(path));
 }
 
-/** Reload from Disk: re-reads the selected folders (and the folders of selected files) and their open documents. */
+/**
+ * Reload from Disk: re-reads the selected folders (and the folders of selected files) and their open documents,
+ * and reports what changed below them without the file watcher seeing it, as IDEA's Synchronize does.
+ */
 export async function reloadFromDisk(nodes: ProjectNode[] = selectedNodes()) {
   const targets = nodes.filter((n) => !n.placeholder);
   if (!targets.length) return;
@@ -501,7 +509,8 @@ export async function reloadFromDisk(nodes: ProjectNode[] = selectedNodes()) {
       ? [...unavailableRoots].filter((r) => [...dirs].some((d) => isSameOrInside(d, r)) && !listings.has(r))
       : [];
   if (missingRoots.length) await Promise.all(missingRoots.map((r) => loadDir(r, true)));
-  await reloadLoadedDirs([...loaded, ...dirs]);
+  const available = targets.filter((n) => !isUnavailablePath(n.path)).map((n) => n.path);
+  await Promise.all([reloadLoadedDirs([...loaded, ...dirs]), projectFs(get().root ?? "/").refresh(available)]);
   const files = targets.filter((n) => !n.dir && !isUnavailablePath(n.path)).map((n) => n.path);
   if (files.length) delegate("file.reloadFromDisk", files);
 }
@@ -515,6 +524,7 @@ export async function deleteSelection(nodes: ProjectNode[] = selectedNodes()) {
   const top = new Set(paths);
   const folders = nodes.filter((n) => n.dir && top.has(n.path)).length;
   const files = nodes.filter((n) => !n.dir && top.has(n.path)).map((n) => n.path);
+  const subpackages = nodes.some((n) => n.subpackages && top.has(n.path));
   // IDEA's Delete dialog: "Safe delete (with usage search)", remembered.
   const searchable = files.length > 0 && files.length <= SAFE_DELETE_MAX_FILES;
   const trash = await hostTrash();
@@ -522,6 +532,8 @@ export async function deleteSelection(nodes: ProjectNode[] = selectedNodes()) {
   const answer = await confirmChecked({
     title: "Delete",
     ok: "Delete",
+    // On macOS Cancel has the focus and Delete stays the default; elsewhere Delete has it.
+    focusCancel: usePlatform.getState().os === "macos",
     presentation: searchable ? "form" : undefined,
     checkbox: searchable ? "Safe delete (with usage search)" : undefined,
     checked: searchable && safeDeleteEnabled(),
@@ -529,7 +541,11 @@ export async function deleteSelection(nodes: ProjectNode[] = selectedNodes()) {
       Fragment,
       null,
       deleteQuestion(paths, folders > 0),
-      ...deleteNotice(trash).flatMap((line) => [createElement("br"), line]),
+      ...[
+        // Flattened, the subpackages are rows of their own.
+        ...(subpackages ? [tx`Subpackages are deleted too.`] : []),
+        ...deleteNotice(trash),
+      ].flatMap((line) => [createElement("br"), line]),
     ),
   });
   if (!answer) return;
@@ -630,11 +646,8 @@ export function copySelection(cut: boolean) {
   setClipboard({ paths, cut, remote, osWrite });
 }
 
-/** Files or an image on the OS clipboard, cached: `canPaste` runs while a menu renders. */
-let osHasFiles = false;
-let osHasImage = false;
-/** The clipboard holds Java code, which Paste turns into a file. */
-let osHasJava = false;
+/** Paste availability is cached while menus render. Only Paste parses text as Java. */
+let osCanPaste = false;
 
 let refreshing: Promise<void> | null = null;
 
@@ -643,7 +656,7 @@ let refreshing: Promise<void> | null = null;
  * while a refresh is still reading (restoring a window fires several) joins that refresh.
  */
 export function refreshOsClipboard(): Promise<void> {
-  refreshing ??= readOsClipboard()
+  refreshing ??= readOsClipboard("focus")
     .then(() => undefined)
     // A busy clipboard is not evidence that the user's copy has changed.
     .catch(() => undefined)
@@ -653,18 +666,22 @@ export function refreshOsClipboard(): Promise<void> {
   return refreshing;
 }
 
-async function readOsClipboard(): Promise<string[] | null> {
+async function readOsClipboard(reason: "focus" | "paste"): Promise<string[] | null> {
   const { clipboard } = get();
   const handedOff = await clipboard?.osWrite;
-  const [external, image] = await Promise.all([osClipboard().files(), osClipboard().hasImage()]);
+  // Requesting data can block on another app. Focus needs only the advertised
+  // types unless we must compare file URLs with a successful Copy/Cut.
+  const os = osClipboard();
+  const needPaths = reason === "paste" || handedOff;
+  const [external, files, image, text] = await Promise.all([
+    needPaths ? os.files() : [],
+    !needPaths && os.hasFiles(),
+    os.hasImage(),
+    os.hasText(),
+  ]);
   // A newer Copy/Cut owns the state if this read (or its hand-off) was delayed.
   if (get().clipboard !== clipboard) return null;
-  osHasFiles = external.length > 0;
-  osHasImage = image;
-  // Only the desktop app reads the text without asking; in a browser Paste still tries. Checked on
-  // every window focus, so a huge clipboard is not parsed for the menu item.
-  const text = !osHasFiles && !image && isTauri() ? await readClipboardPlainText().catch(() => "") : "";
-  osHasJava = text.length <= 1_000_000 && !!pastedJavaClass(text);
+  osCanPaste = external.length > 0 || files || image || text;
   // Our remote text write removes file URLs, so any files were copied later.
   // A failed write leaves ownership uncertain; retain the remote copy then.
   if (handedOff && (clipboard?.remote ? external.length > 0 : !sameFiles(external, clipboard?.paths)))
@@ -673,7 +690,7 @@ async function readOsClipboard(): Promise<string[] | null> {
 }
 
 export function canPaste(): boolean {
-  return !!get().clipboard?.paths.length || osHasFiles || osHasImage || osHasJava;
+  return !!get().clipboard?.paths.length || osCanPaste;
 }
 
 /**
@@ -685,7 +702,7 @@ export async function paste(target = targetFolder()) {
   if (!target || isReadOnlyPath(target)) return;
   let external: string[] = [];
   try {
-    const files = await readOsClipboard();
+    const files = await readOsClipboard("paste");
     if (files === null) return;
     external = files;
   } catch (e) {
@@ -722,7 +739,9 @@ export async function paste(target = targetFolder()) {
  * name. False when the clipboard holds no Java type.
  */
 async function pasteJavaCode(target: string): Promise<boolean> {
-  const text = (await readClipboardPlainText().catch(() => "")).replace(/\r\n?/g, "\n");
+  const raw = await readClipboardPlainText().catch(() => "");
+  if (raw.length > 1_000_000) return false;
+  const text = raw.replace(/\r\n?/g, "\n");
   const className = pastedJavaClass(text);
   if (!className) return false;
   const name = `${className}.java`;
@@ -795,8 +814,7 @@ async function pasteImage(target: string): Promise<boolean> {
 
 /** Pasting from Explorer copies, whatever the source: never a move or a refactoring. */
 async function pasteFromOsClipboard(paths: string[], target: string) {
-  osHasFiles = true;
-  await transfer(paths, target, "copy", undefined, "local");
+  await transfer(paths, target, "copy", undefined, "clipboard");
 }
 
 /** The same files, as the clipboard keeps them (`/`-separated, any order). */
@@ -811,7 +829,12 @@ function sameFiles(files: string[], paths: string[] | undefined): boolean {
   return key(files) === key(paths);
 }
 
-function openCopyDialogFor(paths: string[], target: string, dir?: boolean, forceOpenInEditor = false) {
+function openCopyDialogFor(
+  paths: string[],
+  target: string,
+  dir?: boolean,
+  options: { forceOpenInEditor?: boolean; localCopyName?: string } = {},
+) {
   if (!paths.length) return;
   void loadDir(target);
   openFileRefactorDialog({
@@ -819,9 +842,13 @@ function openCopyDialogFor(paths: string[], target: string, dir?: boolean, force
     paths,
     target,
     dir,
-    forceOpenInEditor,
+    forceOpenInEditor: options.forceOpenInEditor ?? false,
+    initialName: options.localCopyName,
     copy: async (to, name, openInEditor) => {
-      const first = await copyDialogPaths(paths, to, name, dir);
+      // A file pasted from the OS still comes from disk, even if an editor has unsaved changes.
+      const first = options.localCopyName
+        ? await transfer(paths, to, "copy", name ?? undefined, "local")
+        : await copyDialogPaths(paths, to, name, dir);
       if (typeof first === "string" && openInEditor) void openFile(first, { focus: true });
       return !!first;
     },
@@ -928,7 +955,7 @@ async function askNameConflict(
  * Moves or copies `paths` into `target`. Copies take `name` (a single item) or
  * get a non-conflicting name (`Foo copy.kt`); moves refuse to overwrite. Files
  * from outside the project (`local`) whose name is taken ask first: overwrite,
- * skip or keep both; one that is already in `target` just gets a copy there.
+ * skip or keep both. Pasting a single item back into its folder opens Copy.
  * Returns whether anything changed (for copies: the first copy's path).
  */
 export async function transfer(
@@ -936,7 +963,7 @@ export async function transfer(
   target: string,
   mode: "move" | "copy",
   name?: string,
-  source: "project" | "local" = "project",
+  source: "project" | "local" | "clipboard" = "project",
 ): Promise<string | boolean> {
   paths = assetPaths(paths);
   if (mode === "move") return moveInto(paths, target);
@@ -952,8 +979,9 @@ export async function transfer(
   const errors: string[] = [];
   let first: string | null = null;
   const newName = name;
-  const upload = source === "local" && isRemoteWindow() ? beginLocalImport() : undefined;
-  const ask = source === "local" && !(paths.length === 1 && newName);
+  const local = source !== "project";
+  const upload = local && isRemoteWindow() ? beginLocalImport() : undefined;
+  const ask = local && !(paths.length === 1 && newName);
   const conflicts = ask ? paths.filter((p) => isTaken(nameOf(p))) : [];
   const own = new Set<string>();
   // A client path that reads like a remote project's names another machine's file.
@@ -963,6 +991,17 @@ export async function transfer(
         if (await fs.sameFile(p, joinPath(target, nameOf(p))).catch(() => false)) own.add(p);
       }),
     );
+  // An OS path may be an alias or outside the tree. Use the entry in the destination.
+  const existing = (name: string) =>
+    get()
+      .listings.get(target)
+      ?.find((e) => (caseInsensitive ? e.name.toLowerCase() === name.toLowerCase() : e.name === name));
+  if (source === "clipboard" && paths.length === 1 && own.has(paths[0]!)) {
+    const name = nameOf(paths[0]!);
+    const dir = existing(name)?.kind === "dir";
+    openCopyDialogFor(paths, target, dir, { localCopyName: uniqueName(name, isTaken, dir) });
+    return false;
+  }
   let conflictsLeft = conflicts.length - own.size;
   const trash: TrashSupport = conflictsLeft > 0 ? await hostTrash() : "trash";
   let forAll: ConflictChoice | null = null;
@@ -970,12 +1009,7 @@ export async function transfer(
     for (const src of paths) {
       if (upload?.cancelled) break;
       const name = nameOf(src);
-      if (
-        !(source === "local" && isRemoteWindow()) &&
-        isSameOrInside(target, src) &&
-        target !== parentOf(src) &&
-        src !== target
-      ) {
+      if (!upload && isSameOrInside(target, src) && target !== parentOf(src) && src !== target) {
         errors.push(`${name}: cannot copy a folder into itself`);
         continue;
       }
@@ -985,11 +1019,7 @@ export async function transfer(
       let replace = false;
       if (ask && isTaken(name) && !own.has(src)) {
         conflictsLeft--;
-        // A dropped folder isn't in the listings: what decides is the entry already there.
-        const existing = (get().listings.get(target) ?? []).find((e) =>
-          caseInsensitive ? e.name.toLowerCase() === name.toLowerCase() : e.name === name,
-        );
-        const folder = existing?.kind !== "file";
+        const folder = existing(name)?.kind !== "file";
         let choice: ConflictChoice | null = forAll;
         if (!choice) {
           // oxlint-disable-next-line no-await-in-loop -- one question per conflicting file, in order
@@ -1005,7 +1035,7 @@ export async function transfer(
       }
       const to = joinPath(target, finalName);
       try {
-        if (source === "local") {
+        if (local) {
           const write = () => fs.importLocal(src, to, upload);
           // oxlint-disable-next-line no-await-in-loop -- cancellation is checked per source; each import feeds the taken-name set
           const skipped = await (replace ? replaceFile(to, write, trash) : write());
@@ -1151,12 +1181,13 @@ async function copyText(text: string) {
 }
 
 /**
- * The path the local OS's file manager can open: in a WSL session the node
- * paths are inside the distro (`/home/…`), which `revealItemInDir` reads as
- * local paths — translate them to `\\wsl.localhost\<distro>\…` UNC shares.
+ * The path the local OS's file manager can open: library entries are replaced
+ * by their archive, and in a WSL session the node paths are inside the distro
+ * (`/home/…`), which `revealItemInDir` reads as local paths — translate them
+ * to `\\wsl.localhost\<distro>\…` UNC shares.
  */
 export function revealablePath(path: string): string {
-  return fileManagerPath(path);
+  return fileManagerPath(archiveContainerPath(path) ?? path);
 }
 
 /** For a reveal invoked where the menus hide it (shortcut, Search Everywhere) in an SSH or dev-container window. */
@@ -1165,13 +1196,46 @@ export function notifyRevealUnavailable() {
   notifications().notify({ level: "warning", title: tx`Remote project files cannot be shown in ${fileManager}` });
 }
 
+/**
+ * Reveal targets of a selection, split by origin: real files/folders first,
+ * then the archives behind External Libraries entries. A path selected both
+ * as a jar and as a class inside it counts once, and belongs to the library
+ * group. Groups are revealed separately so a mixed selection never hands the
+ * OS a virtual entry alongside real files.
+ */
+export function revealTargets(nodes: readonly ProjectNode[]): string[][] {
+  const archiveByPath = new Map<string, boolean>();
+  for (const node of nodes) {
+    const container = archiveContainerPath(node.path);
+    const target = container ?? node.path;
+    archiveByPath.set(target, (archiveByPath.get(target) ?? false) || container !== null);
+  }
+  const real: string[] = [];
+  const library: string[] = [];
+  for (const [path, fromArchive] of archiveByPath) (fromArchive ? library : real).push(path);
+  return [real, library].filter((group) => group.length > 0);
+}
+
 export async function revealInFinder(nodes: ProjectNode[] = selectedNodes()) {
   if (!canRevealInFileManager()) return notifyRevealUnavailable();
-  try {
-    await revealInFileManager(nodes.map((n) => n.path));
-  } catch (e) {
+  let failed = false;
+  let failure: unknown;
+  for (const group of revealTargets(nodes)) {
+    try {
+      // Each group has already been mapped to real paths; the platform layer
+      // repeats the mapping for direct callers and applies OS path syntax.
+      // oxlint-disable-next-line no-await-in-loop -- reveal real files before library archives
+      await revealInFileManager(group);
+    } catch (e) {
+      if (!failed) {
+        failed = true;
+        failure = e;
+      }
+    }
+  }
+  if (failed) {
     const fileManager = txPart(fileManagerName());
-    fail(tx`Cannot reveal in ${fileManager}`, e);
+    fail(tx`Cannot reveal in ${fileManager}`, failure);
   }
 }
 

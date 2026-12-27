@@ -15,7 +15,7 @@ impl crate::SearchScope {
         let mut aliases = Vec::new();
         if let Some(selected) = selected.as_ref().and_then(|p| p.strip_prefix(root).ok())
             && paths.iter().any(|mark| selected.starts_with(mark))
-            && let Some(target) = contained_directory(root, selected)
+            && let Some(target) = directory_target(root, selected)
         {
             paths.retain(|mark| !selected.starts_with(mark));
             // A selected link is walked under its own name. Independent marks at its target
@@ -42,7 +42,7 @@ impl crate::SearchScope {
 }
 
 /// The walker follows an explicitly supplied root even though it skips links below it.
-fn contained_directory(root: &Path, selected: &Path) -> Option<std::path::PathBuf> {
+fn directory_target(root: &Path, selected: &Path) -> Option<std::path::PathBuf> {
     let safe =
         |p: &Path| p.components().all(|c| matches!(c, Component::Normal(name) if !name.eq_ignore_ascii_case(".git")));
     if !safe(selected) {
@@ -50,8 +50,23 @@ fn contained_directory(root: &Path, selected: &Path) -> Option<std::path::PathBu
     }
     let real_root = root.canonicalize().ok()?;
     let real = root.join(selected).canonicalize().ok()?;
-    let target = real.strip_prefix(real_root).ok()?;
-    safe(target).then(|| target.to_owned())
+    if let Ok(target) = real.strip_prefix(real_root) {
+        return safe(target).then(|| target.to_owned());
+    }
+    if real.components().any(|c| c.as_os_str().eq_ignore_ascii_case(".git")) {
+        return None;
+    }
+    // The first link, not the nearest exclusion, bounds the external tree. A directory
+    // below it may be marked independently, but a second link must not escape that tree.
+    let mut link = root.to_owned();
+    for part in selected {
+        link.push(part);
+        if link.is_symlink() {
+            let relative = real.strip_prefix(link.canonicalize().ok()?).ok()?;
+            return Some(link.strip_prefix(root).ok()?.join(relative));
+        }
+    }
+    None
 }
 
 /// Masks without a `/` match the file name; masks with one match the path
@@ -104,6 +119,29 @@ impl FileMask {
             exclude_name: exc.name.build().map_err(glob_error)?,
             exclude_path: exc.path.build().map_err(glob_error)?,
         })
+    }
+
+    /// Whether `include` / `exclude` contain at least one positive inclusion mask, without
+    /// compiling the globs.
+    pub fn has_include_entries(include: &[String], exclude: &[String]) -> bool {
+        for (entries, is_include_list) in [(include, true), (exclude, false)] {
+            for mask in entries.iter().flat_map(|e| e.split(',')) {
+                let mask = mask.trim();
+                let (negated, mask) = match mask.strip_prefix('!') {
+                    Some(rest) => (true, rest.trim()),
+                    None => (false, mask),
+                };
+                if !mask.is_empty() && is_include_list != negated {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether at least one positive include mask was configured.
+    pub fn has_include(&self) -> bool {
+        self.has_include
     }
 
     pub(crate) fn has_directory_exclusions(&self) -> bool {

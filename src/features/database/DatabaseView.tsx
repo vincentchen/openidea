@@ -1,11 +1,12 @@
 /**
  * Database tool window (IDEA's layout): data source → database (PostgreSQL) → schema → `tables` /
  * `views` / `materialized views` / `routines` (optionally `procedures` / `functions`) / `packages` /
- * `sequences` folders → table → `columns` / `keys` / `foreign keys` / `indexes` / `triggers`,
- * with counts and column types, loaded lazily. Double-click a table to open its data, a data
+ * `sequences` folders → table → `columns` / `keys` / `foreign keys` / `indexes` / `checks` /
+ * `triggers`, with counts and column types, loaded lazily. Double-click a table to open its data, a data
  * source to open its query console.
  */
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
 import type { DbDatabases, DbTableDetails } from "@/platform/ipc";
 import { executeAction } from "@/platform/actions";
 import { shortcutLabel } from "@/platform/keymap";
@@ -67,6 +68,7 @@ import {
   useDatabase,
   type Loaded,
 } from "./store";
+import { DB_COLUMNS_DRAG } from "./columnDrop";
 import { DB_VIEW_FOCUS, databaseTree, openTableData } from "./treeActions";
 import { newMenu, nodeMenu } from "./treeMenu";
 import styles from "./Database.module.css";
@@ -78,6 +80,7 @@ const GROUP_LABELS: Record<Group, string> = {
   keys: "keys",
   foreignKeys: "foreign keys",
   indexes: "indexes",
+  checks: "checks",
   triggers: "triggers",
 };
 
@@ -118,6 +121,19 @@ const SEPARATE_FOLDERS: readonly Folder[] = [
   ...OTHERS,
 ];
 const SOURCE_DRAG = "application/x-openidea-db-sources";
+
+/** Ghost for a column drag: the dragged names only, one per line — not the full-width row. */
+function columnDragGhost(payload: string): HTMLElement {
+  const ghost = document.createElement("div");
+  ghost.className = styles.dragGhost!;
+  for (const name of JSON.parse(payload) as string[]) {
+    const line = document.createElement("div");
+    line.textContent = name;
+    ghost.appendChild(line);
+  }
+  return ghost;
+}
+
 /** IntelliJ lists data sources alphabetically, not in save order. */
 const byName = (a: { name?: string }, b: { name?: string }) => (a.name ?? "").localeCompare(b.name ?? "");
 
@@ -131,12 +147,13 @@ function status<T>(key: string, l: Loaded<T> | undefined, map: (v: T) => Node[])
 
 const primaryKey = (d: DbTableDetails) => d.columns.filter((c) => c.primaryKey).map((c) => c.name);
 
-/** Rows under a table: IDEA's columns / keys / foreign keys / indexes folders (empty ones left out). */
+/** Rows under a table: IDEA's columns / keys / foreign keys / indexes / checks folders (empty ones left out). */
 function groupsOf(d: DbTableDetails): Group[] {
   const g: Group[] = ["columns"];
   if (primaryKey(d).length) g.push("keys");
   if (d.foreignKeys.length) g.push("foreignKeys");
   if (d.indexes.length) g.push("indexes");
+  if (d.checks?.length) g.push("checks");
   if (d.triggers.length) g.push("triggers");
   return g;
 }
@@ -145,6 +162,7 @@ function groupSize(d: DbTableDetails, g: Group): number {
   if (g === "columns") return d.columns.length;
   if (g === "keys") return primaryKey(d).length ? 1 : 0;
   if (g === "foreignKeys") return d.foreignKeys.length;
+  if (g === "checks") return d.checks?.length ?? 0;
   if (g === "triggers") return d.triggers.length;
   return d.indexes.length;
 }
@@ -164,7 +182,27 @@ export function DatabaseView() {
   const t = useTx();
   const locale = useI18n((s) => s.locale);
   const sizeFormat = useMemo(() => new Intl.NumberFormat(locale, { maximumFractionDigits: 1 }), [locale]);
-  const st = useDatabase();
+  // Only what the tree shows: query output, results and executions change on every streamed row.
+  const st = useDatabase(
+    useShallow((s) => ({
+      sources: s.sources,
+      folders: s.folders,
+      loaded: s.loaded,
+      foldersLoaded: s.foldersLoaded,
+      connected: s.connected,
+      databases: s.databases,
+      schemas: s.schemas,
+      tables: s.tables,
+      tableSizes: s.tableSizes,
+      details: s.details,
+      objects: s.objects,
+      separateProceduresAndFunctions: s.separateProceduresAndFunctions,
+      showTableComments: s.showTableComments,
+      showTableSizes: s.showTableSizes,
+      treeExpanded: s.treeExpanded,
+      treeReveal: s.treeReveal,
+    })),
+  );
   const folders = st.separateProceduresAndFunctions ? SEPARATE_FOLDERS : FOLDERS;
   const tree = useRef<TreeHandle>(null);
   const treeHost = useRef<HTMLDivElement>(null);
@@ -409,6 +447,8 @@ export function DatabaseView() {
             return d.foreignKeys.map((fk, i) => ({ kind: "foreignKey", key: `${n.key}/${i}`, fk, ...at }));
           case "indexes":
             return d.indexes.map((index) => ({ kind: "index", key: `${n.key}/${index.name}`, index, ...at }));
+          case "checks":
+            return (d.checks ?? []).map((check) => ({ kind: "check", key: `${n.key}/${check.name}`, check, ...at }));
           case "triggers":
             return d.triggers.map((trigger) => ({ kind: "trigger", key: `${n.key}/${trigger.name}`, trigger, ...at }));
         }
@@ -592,17 +632,24 @@ export function DatabaseView() {
 
   const tooltip = (n: Node): string | undefined => {
     if (n.kind === "source") return n.source.comment || undefined;
+    if (n.kind === "column") {
+      const comment = st.showTableComments ? n.column.comment?.trim() : undefined;
+      return comment || undefined;
+    }
     if (n.kind !== "table") return undefined;
     const comment = st.showTableComments ? n.table.comment?.trim() : undefined;
     const size = tableSize(n);
+    if (!size) return comment || undefined;
+    const data = sizeText(size.dataBytes, sizeFormat);
     const breakdown =
-      size &&
-      formatMessage(
-        sourceOf(n.id)?.driver === "postgres"
-          ? t("Data (including TOAST) {data} · Indexes {indexes}")
-          : t("Data {data} · Indexes {indexes}"),
-        { data: sizeText(size.dataBytes, sizeFormat), indexes: sizeText(size.indexBytes, sizeFormat) },
-      );
+      size.indexBytes === null
+        ? formatMessage(t("Data {data}"), { data })
+        : formatMessage(
+            sourceOf(n.id)?.driver === "postgres"
+              ? t("Data (including TOAST) {data} · Indexes {indexes}")
+              : t("Data {data} · Indexes {indexes}"),
+            { data, indexes: sizeText(size.indexBytes, sizeFormat) },
+          );
     return [comment, breakdown].filter(Boolean).join("\n") || undefined;
   };
 
@@ -643,6 +690,8 @@ export function DatabaseView() {
         return `foreign-key #${Number(n.key.slice(n.key.lastIndexOf("/") + 1)) + 1}`;
       case "index":
         return n.index.name;
+      case "check":
+        return n.check.name;
       case "message":
         return n.text;
     }
@@ -674,13 +723,15 @@ export function DatabaseView() {
         return d ? String(groupSize(d, n.group)) : undefined;
       }
       case "column":
-        return n.column.dataType;
+        return n.column.default ? `${n.column.dataType} = ${n.column.default}` : n.column.dataType;
       case "key":
         return `(${n.columns.join(", ")})`;
       case "foreignKey":
         return `(${n.fk.columns.join(", ")}) → ${n.fk.refTable} (${n.fk.refColumns.join(", ")})`;
       case "index":
         return `${n.index.unique ? "unique " : ""}(${n.index.columns.join(", ")})`;
+      case "check":
+        return n.check.expression;
       case "table": {
         const comment = st.showTableComments ? n.table.comment?.replace(/\s+/g, " ").trim() : undefined;
         const size = tableSize(n);
@@ -726,6 +777,8 @@ export function DatabaseView() {
         return "db-foreign-key";
       case "index":
         return "db-index";
+      case "check":
+        return "db-check";
       case "message":
         return n.error ? "error" : undefined;
     }
@@ -764,9 +817,12 @@ export function DatabaseView() {
           speedSearchField
           horizontalScroll
           getDragData={(nodes) => {
+            const columns = nodes.flatMap((node) => (node.kind === "column" ? [node.column.name] : []));
+            if (columns.length) return { type: DB_COLUMNS_DRAG, payload: JSON.stringify(columns) };
             const ids = nodes.flatMap((node) => (node.kind === "source" ? [node.source.id ?? ""] : [])).filter(Boolean);
             return ids.length ? { type: SOURCE_DRAG, payload: JSON.stringify(ids) } : null;
           }}
+          getDragGhost={(data) => (data.type === DB_COLUMNS_DRAG ? columnDragGhost(data.payload) : null)}
           renderNode={(n: Node, state) => {
             const i = icon(n);
             const d = detail(n);
@@ -824,6 +880,7 @@ export function DatabaseView() {
           onActivate={(n) => {
             if (n.kind === "workspace") void executeAction("db.queryWorkspace");
             else if (n.kind === "table") openTableData(n.id, n.schema, n.table.name, n.catalog);
+            else if (n.kind === "column") openTableData(n.id, n.schema, n.table, n.catalog, n.column.name);
             else if (n.kind === "source") void openConsole(n.source.id ?? "");
             else if (n.kind === "database" && n.catalog === undefined) void openConsole(n.id);
             else {

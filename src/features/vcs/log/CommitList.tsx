@@ -26,7 +26,7 @@ import { LogIdContext } from "../logContext";
 import { loadLogDetails } from "../logDetails";
 import { useLogOptions } from "../logOptions";
 import { presentLogGraph } from "../logPresentation";
-import { survivingRowShift } from "../logScrollAnchor";
+import { anchoredScrollTop } from "../logScrollAnchor";
 import { nextSpeedMatch } from "../logSearch";
 import { changesDiffData, showChangesDiff, useLogChanges } from "../logChanges";
 import {
@@ -48,9 +48,20 @@ import { currentRepo, currentRepoRoot, useVcs } from "../store";
 import { ColumnHeaders } from "./ColumnHeaders";
 import { CommitSignature } from "./CommitMessage";
 import { CommitRow } from "./CommitRow";
+import type { GraphContinuation } from "./GraphCell";
+import { rootSegment } from "./RootCell";
 import { ROW, SUBJECT_COLUMN, type LogColumn, type RowEvents } from "./shared";
 
 const remoteNameSets = new WeakMap<readonly string[], ReadonlySet<string>>();
+
+/** The checked-out branch of a row's repository: the current repository's, or another root's. */
+function rowCurrentBranch(
+  repo: string | null | undefined,
+  heads: Record<string, { head: string | null }>,
+  currentHead: string | null,
+): string | null {
+  return repo && repo !== currentRepoRoot() ? (heads[repo]?.head ?? null) : currentHead;
+}
 
 /** A commit's own remote names (multi-root logs) as one set per array, else the shared one. */
 function rowRemoteNames(own: readonly string[] | undefined, shared: ReadonlySet<string>): ReadonlySet<string> {
@@ -84,10 +95,16 @@ export function CommitList({ fileHistory = false }: { fileHistory?: boolean }) {
   const options = useLogOptions();
   const opts = useMemo(() => {
     if (!fileHistory || options.columnOrder.includes(SUBJECT_COLUMN.id)) return options;
-    const extraColumns = options.columnOrder.filter((id) => id !== "author" && id !== "date");
-    return { ...options, columnOrder: ["author", "date", SUBJECT_COLUMN.id, ...extraColumns] };
+    const extraColumns = options.columnOrder.filter((id) => id !== "revision" && id !== "author" && id !== "date");
+    return { ...options, columnOrder: ["revision", "author", "date", SUBJECT_COLUMN.id, ...extraColumns] };
   }, [fileHistory, options]);
   const ChecksCell = useGitLogChecks((s) => s.cell);
+  const kinds = useVcs((s) => s.kinds);
+  // The Revision column is Subversion's: a Git-only log does not get an empty one.
+  const svnLog = useMemo(
+    () => opts.showRevision && all.some((c) => kinds[commitRepo(c) ?? currentRepoRoot() ?? ""] === "subversion"),
+    [opts.showRevision, all, kinds],
+  );
   const bookmarks = useGitLog((s) => s.bookmarks);
   const fragments = useGitLog((s) => s.fragments);
   const { expanded: expandedFragments, collapsed: collapsedFragments, merges: expandedMerges } = fragments;
@@ -114,13 +131,24 @@ export function CommitList({ fileHistory = false }: { fileHistory?: boolean }) {
             {
               id: "date",
               title: "Date",
-              // Fits a 12-hour date and time ("11/05/2026 02:30 PM", "Yesterday 09:07 AM").
-              width: 140,
+              // Fits a 12-hour date and time ("11/05/2026 02:30 PM", "Yesterday 09:07 AM") without ellipsis.
+              width: 156,
               render: (c: Commit) => formatTime(opts.commitTimestamp ? (c.commitTimeMs ?? c.timeMs) : c.timeMs),
             },
           ]
         : []),
       ...(opts.showHash ? [{ id: "hash", title: "Hash", width: 72, render: (c: Commit) => c.shortId }] : []),
+      ...(svnLog
+        ? [
+            {
+              id: "revision",
+              title: "Revision",
+              width: 72,
+              render: (c: Commit) =>
+                kinds[commitRepo(c) ?? currentRepoRoot() ?? ""] === "subversion" ? `r${c.id}` : "",
+            },
+          ]
+        : []),
       ...(opts.showSignature
         ? [{ id: "signature", title: "Signature", width: 100, render: (c: Commit) => <CommitSignature commit={c} /> }]
         : []),
@@ -144,6 +172,8 @@ export function CommitList({ fileHistory = false }: { fileHistory?: boolean }) {
     opts.showAuthor,
     opts.showDate,
     opts.showHash,
+    svnLog,
+    kinds,
     opts.showSignature,
     opts.showGitHubChecks,
     opts.commitTimestamp,
@@ -157,6 +187,7 @@ export function CommitList({ fileHistory = false }: { fileHistory?: boolean }) {
   // Date, No Merges and First Parent are applied by the backend with parent rewriting,
   // so the graph stays connected under them.
   const heads = useVcs((s) => s.heads);
+  const currentHead = useVcs((s) => s.branch?.head ?? null);
   const headKeys = useMemo(
     () =>
       new Set(
@@ -187,19 +218,38 @@ export function CommitList({ fileHistory = false }: { fileHistory?: boolean }) {
     () => presentLogGraph(all, { collapseLinear, linearizeMerges, longEdges }, fragments, keep ?? new Set()),
     [all, collapseLinear, linearizeMerges, longEdges, fragments, keep],
   );
-  const { edges: highlighted, nodes: highlightedNodes } = useMemo(() => {
-    const empty = { edges: new Set<string>(), nodes: new Set<string>() };
+  const {
+    edges: highlighted,
+    nodes: highlightedNodes,
+    continuation,
+  } = useMemo(() => {
+    const empty = {
+      edges: new Set<string>(),
+      nodes: new Set<string>(),
+      continuation: null as GraphContinuation | null,
+    };
     if (!hoverColor) return empty;
     const nodeId = hoverColor.startsWith("node:") ? hoverColor.slice(5) : null;
     const merge = nodeId ?? linear?.fragments.get(hoverColor);
     const fragment = merge ? linear?.nodes.get(merge) : null;
     const nodes = new Set(fragment);
+    let continuation: GraphContinuation | null = null;
     if (!fragment) {
-      const source = nodeId
-        ? displayedGraph.find((c) => c.id === nodeId)
-        : displayedGraph.find((c) => c.parents.some((p) => `${c.id}\0${p}` === hoverColor));
+      const sourceIndex = nodeId
+        ? displayedGraph.findIndex((c) => c.id === nodeId)
+        : displayedGraph.findIndex((c) => c.parents.some((p) => `${c.id}\0${p}` === hoverColor));
+      const source = sourceIndex >= 0 ? displayedGraph[sourceIndex] : undefined;
       const target = source?.parents.find((p) => nodeId || `${source.id}\0${p}` === hoverColor);
       if (source) nodes.add(source.id);
+      if (!nodeId && sourceIndex >= 0) {
+        // A merge parent already on another lane is drawn as a diagonal into that lane;
+        // keep the hovered path going along the lane from the join down to its target.
+        const stub = rows[sourceIndex]?.down.find((s) => s.edge === hoverColor);
+        const nextEdge = stub ? rows[sourceIndex + 1]?.up.find((u) => u.from === stub.to)?.edge : undefined;
+        if (stub && nextEdge && nextEdge !== hoverColor) {
+          continuation = { edge: nextEdge, fromRow: sourceIndex + 1, color: stub.color };
+        }
+      }
       const byId = new Map(displayedGraph.map((c) => [c.id, c]));
       const children = new Map<string, number>();
       for (const c of displayedGraph) for (const p of c.parents) children.set(p, (children.get(p) ?? 0) + 1);
@@ -218,8 +268,9 @@ export function CommitList({ fileHistory = false }: { fileHistory?: boolean }) {
           nodes.has(c.id) ? c.parents.filter((p) => nodes.has(p)).map((p) => `${c.id}\0${p}`) : [],
         ),
       ),
+      continuation,
     };
-  }, [hoverColor, linear, displayedGraph, headKeys]);
+  }, [hoverColor, linear, displayedGraph, headKeys, rows]);
   const filterBranches = useGitLog((s) => s.filters.branches);
   const currentBranch = useVcs((s) => s.branch?.head ?? null);
   // Nothing to tell apart when the log is filtered to the current branch.
@@ -288,10 +339,10 @@ export function CommitList({ fileHistory = false }: { fileHistory?: boolean }) {
     const previous = previousRows.current;
     previousRows.current = commits;
     if (!element || previous === commits || (revealTick !== lastRevealed.current && selectedIndex >= 0)) return;
+    // Preserve the first surviving visible commit and its pixel offset — unless the log
+    // sits at the top, where a prepended commit should just become the first row (#11001).
     const top = Math.max(0, Math.floor((element.scrollTop - ROW) / row));
-    // Preserve the first surviving visible commit and its pixel offset.
-    const shift = survivingRowShift(previous, commits, top);
-    if (shift !== null) element.scrollTop += shift * row;
+    element.scrollTop = anchoredScrollTop(previous, commits, top, row, element.scrollTop);
   }, [commits, revealTick, selectedIndex, row]);
   const finished = done;
   const virtualizer = useVirtualizer({
@@ -303,6 +354,8 @@ export function CommitList({ fileHistory = false }: { fileHistory?: boolean }) {
   });
   useEffect(() => virtualizer.measure(), [virtualizer, row]);
   const items = virtualizer.getVirtualItems();
+  // IDEA names a repository on the first row of its run and on the first visible row.
+  const firstVisible = virtualizer.range?.startIndex ?? 0;
   const last = items[items.length - 1];
 
   // The next page is requested while a page of rows is still ahead, so scrolling
@@ -657,6 +710,7 @@ export function CommitList({ fileHistory = false }: { fileHistory?: boolean }) {
                 commit={c}
                 fileHistoryTarget={fileHistoryTarget}
                 graph={rows[v.index]}
+                rowIndex={v.index}
                 top={v.start - ROW}
                 height={row}
                 selected={selectedSet.has(commitKey(c))}
@@ -666,10 +720,12 @@ export function CommitList({ fileHistory = false }: { fileHistory?: boolean }) {
                 outsideUnpicked={unmatchedByRepo?.get(commitRepo(c) ?? null)?.has(c.id) === false}
                 opts={opts}
                 remoteNames={rowRemoteNames((c as RepoCommit).remoteNames, remoteNames)}
+                currentBranch={rowCurrentBranch(commitRepo(c), heads, currentHead)}
                 onPick={pick}
                 hoverColor={hoverColor}
                 highlighted={highlighted}
                 highlightedNodes={highlightedNodes}
+                continuation={continuation}
                 onHover={rowHandlers.onHover}
                 onFragment={rowHandlers.onFragment}
                 onNavigate={rowHandlers.onNavigate}
@@ -677,6 +733,7 @@ export function CommitList({ fileHistory = false }: { fileHistory?: boolean }) {
                 columns={columns}
                 bookmarked={!!bookmarks[commitKey(c)]}
                 interactive={!virtualizer.isScrolling}
+                {...rootRun(commits, v.index, firstVisible)}
               />
             );
           })}
@@ -684,4 +741,13 @@ export function CommitList({ fileHistory = false }: { fileHistory?: boolean }) {
       </div>
     </div>
   );
+}
+
+/** The Repository column's stripe segment for row `index`, and whether that row names its repository. */
+function rootRun(commits: readonly Commit[], index: number, firstVisible: number) {
+  const repo = commitRepo(commits[index]!) ?? "";
+  const prev = index > 0 ? (commitRepo(commits[index - 1]!) ?? "") : null;
+  const next = index + 1 < commits.length ? (commitRepo(commits[index + 1]!) ?? "") : null;
+  const segment = rootSegment(prev, repo, next);
+  return { rootSegment: segment, rootName: index === firstVisible || segment === "start" || segment === "single" };
 }

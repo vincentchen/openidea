@@ -2,7 +2,7 @@ import { CompletionContext } from "@codemirror/autocomplete";
 import { StandardSQL } from "@codemirror/lang-sql";
 import { ensureSyntaxTree } from "@codemirror/language";
 import { act } from "@testing-library/react";
-import { EditorState } from "@codemirror/state";
+import { Compartment, EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useProject } from "@/platform/project";
@@ -12,7 +12,7 @@ import { streamExecution } from "./executeStream.fixture";
 import { useDatabase } from "./store";
 import { provideToolWindowService } from "@/workbench/contributions";
 
-const backend = vi.hoisted(() => ({ execute: vi.fn(), stream: vi.fn(), statements: vi.fn() }));
+const backend = vi.hoisted(() => ({ execute: vi.fn(), stream: vi.fn(), statements: vi.fn(), cancel: vi.fn() }));
 
 vi.mock("@/platform/ipc", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/platform/ipc")>();
@@ -23,6 +23,7 @@ vi.mock("@/platform/ipc", async (importOriginal) => {
       dbExecute: backend.execute,
       dbExecuteStream: backend.stream,
       dbStatements: backend.statements,
+      cancelRequest: backend.cancel,
     },
   };
 });
@@ -78,6 +79,7 @@ beforeEach(() => {
   backend.statements.mockImplementation((_id: unknown, text: string, from: number, to: number) =>
     Promise.resolve({ status: "ok", data: statements(text, from, to) }),
   );
+  backend.cancel.mockReset().mockResolvedValue(undefined);
   backend.execute.mockImplementation((_r: unknown, _id: unknown, submitted: Array<{ text: string }>) =>
     Promise.resolve({
       status: "ok",
@@ -118,6 +120,50 @@ function makeView(doc: string, anchor: number, head = anchor) {
 
 /** The text each execution-range box surrounds (jsdom has no layout to draw the boxes in). */
 const bordered = (view: EditorView) => previewRanges(view.state).map((r) => view.state.sliceDoc(r.from, r.to));
+
+it("pairs explicit INSERT columns and VALUES expressions in both directions", async () => {
+  const sql = "insert into a(a1,a2) values(b1,b2); insert into a(a1,a2) values(b3,b4)";
+  const view = makeView(sql, sql.indexOf("a1") + 1);
+  const peers = () => [...view.contentDOM.querySelectorAll(".cm-openidea-db-insert-peer")].map((el) => el.textContent);
+  const move = (word: string) => view.dispatch({ selection: { anchor: sql.indexOf(word) + 1 } });
+  try {
+    expect(peers()).toEqual(["a1", "b1"]);
+    move("b2");
+    expect(peers()).toEqual(["a2", "b2"]);
+    move("b3");
+    expect(peers()).toEqual(["a1", "b3"]);
+    move("values");
+    expect(peers()).toEqual([]);
+    useProject.setState({ settings: { editor: { inlayHints: false } } as never });
+    move("b1");
+    await vi.waitFor(() => expect(view.contentDOM.querySelector(".cm-lsp-inlay-parameter")).toBeNull());
+    expect(peers()).toEqual(["a1", "b1"]);
+    useProject.setState({ settings: { editor: { codeEditing: { highlightUsages: false } } } as never });
+    await vi.waitFor(() => expect(peers()).toEqual([]));
+  } finally {
+    view.destroy();
+  }
+});
+
+it("highlights the same position in each VALUES row without including comments or empty slots", () => {
+  const sql = "INSERT INTO t(id, \"Name\") VALUES (1, 'a,b'), (2, /* lead */ concat('x', f(3,4)) /* tail */), (3, )";
+  const view = makeView(sql, sql.indexOf("Name") + 1);
+  const peers = () => [...view.contentDOM.querySelectorAll(".cm-openidea-db-insert-peer")].map((el) => el.textContent);
+  try {
+    expect(peers()).toEqual(['"Name"', "'a,b'", "concat('x', f(3,4))"]);
+    view.dispatch({ selection: { anchor: sql.indexOf("f(") + 1 } });
+    expect(peers()).toEqual(['"Name"', "concat('x', f(3,4))"]);
+    view.dispatch({ selection: { anchor: sql.indexOf("tail") } });
+    expect(peers()).toEqual([]);
+    view.dispatch({
+      changes: { from: 0, to: sql.length, insert: "INSERT INTO t(x, y) VALUES (a, b)" },
+      selection: { anchor: 14 },
+    });
+    expect(peers()).toEqual(["x", "a"]);
+  } finally {
+    view.destroy();
+  }
+});
 
 it("labels every INSERT expression without changing the SQL or the caret tooltip", async () => {
   const doc = "INSERT INTO users (name, id) VALUES ('a,b', abs(2)), ('张三', 3) RETURNING coalesce(id, 0)";
@@ -263,7 +309,7 @@ describe("the execution range preview", () => {
       await act(async () => {});
       expect(bordered(view)).toEqual(["SELECT 2"]);
       // The same splitting request an Execute with this caret would make.
-      expect(backend.statements).toHaveBeenCalledWith("pg", doc, 13, 13);
+      expect(backend.statements).toHaveBeenCalledWith("pg", doc, 13, 13, expect.any(Number));
     } finally {
       view.destroy();
     }
@@ -330,6 +376,32 @@ describe("the execution range preview", () => {
     }
   });
 
+  it("cancels a stale preview split when the caret moves again", async () => {
+    const doc = "SELECT 1;\nSELECT 2;\nSELECT 3;";
+    let release!: (value: { status: "ok"; data: ReturnType<typeof statements> }) => void;
+    backend.statements.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
+    const view = makeView(doc, 3);
+    try {
+      await act(async () => {});
+      expect(backend.statements).toHaveBeenCalledTimes(1);
+      const first = backend.statements.mock.calls[0]![4] as number;
+      view.dispatch({ selection: { anchor: 13 } });
+      await act(async () => {});
+      expect(backend.cancel).toHaveBeenCalledWith(first);
+      expect(backend.statements).toHaveBeenCalledTimes(2);
+      release({ status: "ok", data: statements(doc, 3, 3) });
+      await act(async () => {});
+      expect(bordered(view)).toEqual(["SELECT 2"]);
+    } finally {
+      view.destroy();
+    }
+  });
+
   it("waits for a pause in typing before splitting again, following the edit meanwhile", async () => {
     vi.useFakeTimers();
     const view = makeView("SELECT 1;\nSELECT 2;", 18); // After "SELECT 2".
@@ -362,6 +434,97 @@ describe("the execution range preview", () => {
       view.dispatch({ selection: { anchor: 3 } });
       await act(async () => {});
       expect(bordered(view)).toEqual(["SELECT 1"]);
+    } finally {
+      view.destroy();
+    }
+  });
+
+  it("keeps the console toolbar and execution working when opened large without running heavy SQL analysis", async () => {
+    backend.statements.mockClear();
+    const parent = document.body.appendChild(document.createElement("div"));
+    const view = new EditorView({
+      parent,
+      state: EditorState.create({
+        doc: "INSERT INTO users (id, email) VALUES (1, 'a@example.com');",
+        extensions: consoleExtension({ language: SQL_LANGUAGE, path: PATH, large: true } as never),
+      }),
+    });
+    try {
+      await act(async () => {});
+      expect(view.dom.querySelector('[aria-label="Query Console"]')).not.toBeNull();
+      expect(backend.statements).not.toHaveBeenCalled();
+      expect(view.dom.querySelector(".cm-lsp-inlay-parameter")).toBeNull();
+      expect(view.state.languageDataAt("openideaCompletion", 0)).toEqual([]);
+      await act(async () => {
+        await executeInView(view, PATH);
+      });
+      expect(backend.execute).toHaveBeenCalled();
+    } finally {
+      view.destroy();
+    }
+  });
+
+  it("stays responsive when pasting ~10 MB ClickHouse JSONEachRow SQL into an open console", async () => {
+    const view = makeView("", 0);
+    const header = "INSERT INTO users (id, email) FORMAT JSONEachRow\n";
+    const row = JSON.stringify({ id: 1, email: "a@example.com", payload: "x".repeat(950) }) + "\n";
+    const payload = header + row.repeat(10_000);
+    try {
+      backend.statements.mockClear();
+      const t0 = performance.now();
+      view.dispatch({ changes: { from: 0, to: 0, insert: payload } });
+      const elapsed = performance.now() - t0;
+      await act(async () => {});
+      expect(elapsed).toBeLessThan(500);
+      expect(backend.statements).not.toHaveBeenCalled();
+      expect(bordered(view)).toEqual([]);
+    } finally {
+      view.destroy();
+    }
+  });
+
+  it("clears the passive preview when reconfigured to large and avoids re-entrancy when settings shrink the UTF-8 limit", async () => {
+    const compartment = new Compartment();
+    const parent = document.body.appendChild(document.createElement("div"));
+    const cjk = "SELECT '";
+    const initialDoc = `${cjk}${"汉".repeat(400_000)}';`;
+    useProject.setState({ settings: { editor: { maxCodeInsightFileSizeMb: 4 } } as never });
+    const view = new EditorView({
+      parent,
+      state: EditorState.create({
+        doc: initialDoc,
+        selection: { anchor: 2 },
+        extensions: [
+          StandardSQL.extension,
+          compartment.of(consoleExtension({ language: SQL_LANGUAGE, path: PATH } as never)),
+        ],
+      }),
+    });
+    try {
+      await act(async () => {});
+      expect(bordered(view)).toHaveLength(1);
+
+      // Transitioning into large-file mode drops previewField atomically with no stale border.
+      view.dispatch({
+        effects: compartment.reconfigure(
+          consoleExtension({ language: SQL_LANGUAGE, path: PATH, large: true } as never),
+        ),
+      });
+      expect(bordered(view)).toEqual([]);
+
+      // Re-enabling normal mode, lowering the MiB limit under UTF-8 bytes, and moving the caret clears via microtask without throwing.
+      view.dispatch({
+        effects: compartment.reconfigure(consoleExtension({ language: SQL_LANGUAGE, path: PATH } as never)),
+      });
+      await act(async () => {});
+      expect(bordered(view)).toHaveLength(1);
+
+      useProject.setState({ settings: { editor: { maxCodeInsightFileSizeMb: 1 } } as never });
+      backend.statements.mockClear();
+      expect(() => view.dispatch({ selection: { anchor: 4 } })).not.toThrow();
+      await act(async () => {});
+      expect(backend.statements).not.toHaveBeenCalled();
+      expect(bordered(view)).toEqual([]);
     } finally {
       view.destroy();
     }

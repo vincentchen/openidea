@@ -7,8 +7,10 @@ mod output;
 
 use crate::Host;
 use ide_command::command;
+use ide_core::settings::Settings;
 use ide_core::{DebugSessionId, IdeResult};
 use ide_dap::*;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Starts a session owned by this window: its events (and those of child sessions) go here only.
@@ -93,6 +95,22 @@ pub async fn debug_start(host: &Host, window: &str, mut config: LaunchConfig) ->
         Err(_) => host.global_settings.effective(),
     };
     config = match_java_debug_encoding(config, cfg!(windows), &settings.console.encoding);
+    if let Some(name) = take_cmake_toolchain(&mut config)? {
+        let settings = settings.clone();
+        config = host
+            .blocking(move || {
+                apply_cmake_toolchain_env(&mut config, &settings, name.as_deref())?;
+                // A Docker toolchain builds binaries this machine has no debugger for: the
+                // program runs in the container, where nothing is attached to it yet.
+                if super::build::cmake_container(&settings, name.as_deref())?.is_some() {
+                    return Err(ide_core::IdeError::unavailable(
+                        "Debugging a CMake configuration built by a Docker toolchain is not supported yet: run it, or choose a toolchain on this machine",
+                    ));
+                }
+                Ok(config)
+            })
+            .await?;
+    }
     if config.adapter == "delve" && config.request == "launch" {
         let root = host.project(window).map(|p| p.root.clone()).unwrap_or_default();
         let settings = settings.clone();
@@ -194,6 +212,9 @@ pub async fn debug_start(host: &Host, window: &str, mut config: LaunchConfig) ->
         verify_plugin_run(host, window, run, None).await?;
     }
     let server_port = debug_server_port(&config);
+    if let Some(port) = server_port {
+        add_debug_server_preamble(host, window, &mut config, port);
+    }
     let exception_classes = server_port.and_then(|port| exception_class_backend(host, window, port));
     let result = host.debugger.start_with_cancel(config, owner, custom, exception_classes, cancel).await;
     flush_output();
@@ -221,6 +242,57 @@ pub async fn debug_start(host: &Host, window: &str, mut config: LaunchConfig) ->
 struct PluginRun {
     config: ide_run::RunConfig,
     program: String,
+}
+
+/// The key a native launch of a CMake target names its profile's toolchain with (empty = the
+/// default; `null` for a build directory found without profiles).
+const CMAKE_TOOLCHAIN: &str = "__cmakeToolchain";
+
+/// The toolchain a native launch of a CMake target names (`null`: a build directory found
+/// without profiles), for [`super::build::apply_cmake_toolchain_env`].
+fn take_cmake_toolchain(config: &mut LaunchConfig) -> IdeResult<Option<Option<String>>> {
+    let Some(raw) = &config.extra_json else { return Ok(None) };
+    if !raw.contains(CMAKE_TOOLCHAIN) {
+        return Ok(None);
+    }
+    let mut extra: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(raw).map_err(|e| ide_core::IdeError::invalid(e.to_string()))?;
+    let Some(name) = extra.remove(CMAKE_TOOLCHAIN) else { return Ok(None) };
+    config.extra_json = Some(serde_json::Value::Object(extra).to_string());
+    Ok(Some(name.as_str().map(str::to_owned)))
+}
+
+/// The program debugged gets its CMake toolchain's environment, as when it runs, under the
+/// configuration's own variables. lldb-dap takes the environment as `KEY=VALUE` strings in the
+/// launch request, so those get it too.
+fn apply_cmake_toolchain_env(config: &mut LaunchConfig, settings: &Settings, name: Option<&str>) -> IdeResult<()> {
+    let mut vars = BTreeMap::new();
+    super::build::apply_cmake_toolchain_env(&mut vars, settings, name)?;
+    if vars.is_empty() {
+        return Ok(());
+    }
+    let under = |own: &mut BTreeMap<String, String>| {
+        for (k, v) in &vars {
+            if !own.keys().any(|o| o.eq_ignore_ascii_case(k) && (cfg!(windows) || o == k)) {
+                own.insert(k.clone(), v.clone());
+            }
+        }
+    };
+    under(&mut config.env);
+    let Some(raw) = &config.extra_json else { return Ok(()) };
+    let mut extra: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(raw).map_err(|e| ide_core::IdeError::invalid(e.to_string()))?;
+    if let Some(serde_json::Value::Array(entries)) = extra.get("env") {
+        let mut own: BTreeMap<String, String> = entries
+            .iter()
+            .filter_map(|e| e.as_str()?.split_once('='))
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        under(&mut own);
+        extra.insert("env".into(), own.into_iter().map(|(k, v)| format!("{k}={v}")).collect());
+        config.extra_json = Some(serde_json::Value::Object(extra).to_string());
+    }
+    Ok(())
 }
 
 fn take_plugin_run(config: &mut LaunchConfig) -> IdeResult<Option<PluginRun>> {
@@ -301,6 +373,16 @@ fn debug_server_port(config: &LaunchConfig) -> Option<u16> {
     extra.get("debugServer")?.as_u64().and_then(|port| u16::try_from(port).ok()).filter(|port| *port != 0)
 }
 
+/// java-debug 0.60.1+ authenticates each connection with the token jdtls handed out with the
+/// port; older java-debug hands out none and takes the connection as it is.
+fn add_debug_server_preamble(host: &Host, window: &str, config: &mut LaunchConfig, port: u16) {
+    let Some(token) = host.project(window).ok().and_then(|p| p.lsp.java_debug_server_token(port)) else { return };
+    let mut extra: serde_json::Map<String, serde_json::Value> =
+        config.extra_json.as_deref().and_then(|e| serde_json::from_str(e).ok()).unwrap_or_default();
+    extra.insert(ide_dap::DEBUG_SERVER_PREAMBLE.into(), ide_lsp::jdtls::java_debug_auth_preamble(&token).into());
+    config.extra_json = Some(serde_json::Value::Object(extra).to_string());
+}
+
 /// Lets the session ask the jdtls that runs it about its JVM. Without a module (no jdtls, or a
 /// debug server it did not start) the session keeps the debugger-only memory view.
 fn attach_jvm_inspector(host: &Host, window: &str, session: DebugSessionId, port: u16) {
@@ -310,6 +392,10 @@ fn attach_jvm_inspector(host: &Host, window: &str, session: DebugSessionId, port
     if let Err(e) = host.debugger.set_jvm_inspector(session, inspector) {
         tracing::debug!("jvm inspector for session {session:?}: {e}");
         return;
+    }
+    let redefiner = std::sync::Arc::new(ide_lsp::JdtClassRedefiner::new(project.lsp.clone(), module.clone()));
+    if let Err(e) = host.debugger.set_class_redefiner(session, redefiner) {
+        tracing::debug!("class redefiner for session {session:?}: {e}");
     }
     let tracer = std::sync::Arc::new(ide_lsp::JdtStreamTracer::new(project.lsp.clone(), module));
     if let Err(e) = host.debugger.set_stream_tracer(session, tracer) {
@@ -466,7 +552,7 @@ fn keep_vm_argfiles_on_command_line(mut config: LaunchConfig) -> LaunchConfig {
 }
 
 /// The project's source and test roots, as the IDE detects them (no Maven / Gradle import needed).
-fn java_source_roots(project: &crate::project::Project) -> Vec<PathBuf> {
+pub(super) fn java_source_roots(project: &crate::project::Project) -> Vec<PathBuf> {
     use ide_workspace::roots::RootKind;
     project
         .roots()
@@ -712,10 +798,12 @@ pub async fn debug_send_input(host: &Host, session: DebugSessionId, text: String
     host.debugger.send_input(session, &text)
 }
 
+#[command(trust = trusted)]
 pub async fn debug_hot_reload(host: &Host, session: DebugSessionId, reason: HotReloadReason) -> IdeResult<()> {
     host.debugger.hot_reload(session, reason).await
 }
 
+#[command(trust = trusted)]
 pub async fn debug_hot_restart(host: &Host, session: DebugSessionId) -> IdeResult<()> {
     host.debugger.hot_restart(session).await
 }
@@ -906,6 +994,18 @@ pub async fn debug_restart_frame(host: &Host, session: DebugSessionId, frame_id:
     host.debugger.restart_frame(session, frame_id).await
 }
 
+/// Set Next Statement: `thread_id` continues from `line` (0-based) of `path`.
+#[command(trust = trusted)]
+pub async fn debug_set_next_statement(
+    host: &Host,
+    session: DebugSessionId,
+    thread_id: i64,
+    path: PathBuf,
+    line: u32,
+) -> IdeResult<()> {
+    host.debugger.set_next_statement(session, thread_id, path, line).await
+}
+
 /// Breakpoints of a debugged page on DOM events and on requests (js-debug).
 #[command(trust = trusted)]
 pub async fn debug_js_custom_breakpoints(
@@ -1007,8 +1107,13 @@ pub async fn debug_free_port(host: &Host, window: &str) -> IdeResult<u16> {
 pub async fn debug_unity_processes(host: &Host, window: &str) -> IdeResult<Vec<attach::AttachableProcess>> {
     host.require_trust(window)?;
     let project = host.project(window)?;
-    if ide_workspace::unity::detect(&project.root).is_none() {
-        return Err(ide_core::IdeError::invalid("Open a Unity project before attaching to the Editor"));
+    let info = ide_workspace::unity::detect(&project.root)
+        .ok_or_else(|| ide_core::IdeError::invalid("Open a Unity project before attaching to the Editor"))?;
+    if ide_workspace::unity::runtime_from_version(info.editor_version.as_deref())
+        == ide_workspace::unity::UnityRuntime::CoreClr
+    {
+        let root = project.root.clone();
+        return host.blocking(move || unity::coreclr_editor(&root)).await;
     }
     let command = ide_sdk::apply::tool_command(&project.root, &project.settings.effective(), "unity-debug")
         .map(|p| p.to_string_lossy().into_owned());
@@ -1126,6 +1231,36 @@ mod tests {
             env: [("JDK_JAVA_OPTIONS".into(), "".into()), ("JAVA_TOOL_OPTIONS".into(), "".into())].into(),
             extra_json: Some(extra.to_string()),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cmake_target_is_debugged_with_its_toolchain_environment_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("env.sh");
+        std::fs::write(&script, "export OPENIDEA_DEBUG_ENV=toolchain\nexport OPENIDEA_DEBUG_OWN=toolchain\n").unwrap();
+        let mut settings = Settings::default();
+        settings.toolchains = vec![ide_core::settings::Toolchain {
+            name: "Cross".into(),
+            environment_file: script.to_string_lossy().into_owned(),
+            ..Default::default()
+        }];
+        let mut config = launch(
+            "lldb-dap",
+            "launch",
+            serde_json::json!({ "env": ["OPENIDEA_DEBUG_OWN=config"], CMAKE_TOOLCHAIN: "Cross" }),
+        );
+        config.env = [("OPENIDEA_DEBUG_OWN".to_owned(), "config".to_owned())].into();
+        let name = take_cmake_toolchain(&mut config).unwrap().unwrap();
+        apply_cmake_toolchain_env(&mut config, &settings, name.as_deref()).unwrap();
+        let extra: serde_json::Value = serde_json::from_str(config.extra_json.as_deref().unwrap()).unwrap();
+        assert!(extra.get(CMAKE_TOOLCHAIN).is_none());
+        assert_eq!(extra["env"], serde_json::json!(["OPENIDEA_DEBUG_ENV=toolchain", "OPENIDEA_DEBUG_OWN=config"]));
+        assert_eq!(config.env["OPENIDEA_DEBUG_ENV"], "toolchain");
+        assert_eq!(config.env["OPENIDEA_DEBUG_OWN"], "config");
+        // No marker: the launch is left alone.
+        let mut plain = launch("codelldb", "launch", serde_json::json!({}));
+        assert_eq!(take_cmake_toolchain(&mut plain).unwrap(), None);
     }
 
     fn vm_args(config: &LaunchConfig) -> serde_json::Value {
@@ -1488,6 +1623,8 @@ ide_command::domain!(
     debug_fetch_source,
     debug_force_step_over,
     debug_free_port,
+    debug_hot_reload,
+    debug_hot_restart,
     debug_js_custom_breakpoints,
     debug_js_response_body,
     debug_js_response_overrides,
@@ -1505,6 +1642,7 @@ ide_command::domain!(
     debug_replace_breakpoints,
     debug_resolve_variable,
     debug_restart_frame,
+    debug_set_next_statement,
     debug_resume,
     debug_run_to,
     debug_scopes,

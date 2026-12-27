@@ -154,6 +154,123 @@ function setupWebTabPlugin(declOverrides: Record<string, unknown> = {}, assets: 
 }
 
 describe("plugin webTabs (API 1.23)", () => {
+  it("binds native reviews to the real tab key and replaces only stale comparisons", async () => {
+    const { plugin, backend } = setupWebTabPlugin({ review: true });
+    let finishPreview!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finishPreview = resolve;
+    });
+    const review = vi.spyOn(backend, "review").mockImplementation(async (_, view, __, req) => {
+      if (req.kind === "open") return { kind: "mounted", value: view };
+      if (req.kind === "render")
+        return {
+          kind: "model",
+          value: {
+            directory: true,
+            toolbar: [],
+            status: null,
+            rows: [
+              {
+                item: {
+                  key: "src",
+                  label: "index.ts",
+                  icon: null,
+                  parent: null,
+                  detail: null,
+                  expanded: false,
+                  expandable: false,
+                },
+                file: { name: "src/index.ts", comparisonKey: "a", status: "modified" },
+              },
+              {
+                item: {
+                  key: "test",
+                  label: "index.test.ts",
+                  icon: null,
+                  parent: null,
+                  detail: null,
+                  expanded: false,
+                  expandable: false,
+                },
+                file: { name: "test/index.test.ts", comparisonKey: "b", status: "added" },
+              },
+            ],
+          },
+        };
+      if (req.kind === "preview") {
+        if (view === "tab:conversation:1:ch:A" && req.value.comparisonKey === "b") await pending;
+        return { kind: "message", value: "preview for " + view + "/" + req.value.comparisonKey };
+      }
+      return { kind: "done" };
+    });
+    const input = {
+      kind: PLUGIN_WEB_TAB_EDITOR_KIND,
+      key: webTabInputKey(plugin.id, "conversation", "ch:A"),
+      data: { pluginId: plugin.id, tabId: "conversation", key: "ch:A", title: "Review" },
+    };
+    // Wait in `act` until the view listens to the new frame; a message sent before that can be dropped.
+    const { unmount } = await act(async () => render(<PluginWebTabEditor input={input} />));
+    const frame = screen.getByTitle("Review");
+    const source = { postMessage: vi.fn() };
+    Object.defineProperty(frame, "contentWindow", { value: source, configurable: true });
+    const send = (revision: number | null, width = 640, initialComparisonKey?: string) =>
+      act(async () => {
+        window.dispatchEvent(
+          new MessageEvent("message", {
+            source: source as unknown as Window,
+            data: {
+              tag: FRAME_TAG,
+              call: 1,
+              op: "tab.review",
+              args: { revision, initialComparisonKey, top: 40, left: 0, width, height: 400, key: "forged" },
+            },
+          }),
+        );
+      });
+    await send(1, -20);
+    await send(1, 640, "bad\nkey");
+    expect(review).not.toHaveBeenCalled();
+    await send(1);
+    expect(await screen.findByText("preview for tab:conversation:1:ch:A/a")).toBeVisible();
+    await send(1, 500);
+    expect(review.mock.calls.filter((c) => c[3].kind === "open")).toHaveLength(1);
+    await send(1, 0);
+    expect(screen.getByText("preview for tab:conversation:1:ch:A/a")).not.toBeVisible();
+    await send(1);
+    expect(screen.getByText("preview for tab:conversation:1:ch:A/a")).toBeVisible();
+    expect(review.mock.calls.filter((c) => c[3].kind === "open")).toHaveLength(1);
+    await send(1, 640, "b");
+    await waitFor(() => expect(review.mock.calls.filter((c) => c[3].kind === "preview")).toHaveLength(2));
+    await send(2, 640, "b");
+    expect(await screen.findByText("preview for tab:conversation:2:ch:A/b")).toBeVisible();
+    await act(async () => {
+      finishPreview();
+      await pending;
+    });
+    expect(screen.queryByText("preview for tab:conversation:1:ch:A/b")).toBeNull();
+    expect(screen.getByText("preview for tab:conversation:2:ch:A/b")).toBeVisible();
+    await send(2, 400);
+    expect(review.mock.calls.filter((c) => c[1].includes(":2:") && c[3].kind === "locate").map((c) => c[3])).toEqual([
+      { kind: "locate", value: "b" },
+    ]);
+    expect(review.mock.calls.filter((c) => c[1].includes(":2:") && c[3].kind === "preview").map((c) => c[3])).toEqual([
+      { kind: "preview", value: { rowKey: "test", comparisonKey: "b" } },
+    ]);
+    expect(screen.queryByText("preview for tab:conversation:1:ch:A/a")).toBeNull();
+    await send(2, 400, "a");
+    expect(await screen.findByText("preview for tab:conversation:2:ch:A/a")).toBeVisible();
+    expect(review.mock.calls.filter((c) => c[3].kind === "open")).toHaveLength(2);
+    await send(null);
+    expect(screen.getByTitle("Review")).toBe(frame);
+    await send(3);
+    expect(await screen.findByText("preview for tab:conversation:3:ch:A/a")).toBeVisible();
+    unmount();
+    expect(review.mock.calls.filter((c) => c[3].kind === "close").map((c) => c[2])).toEqual([
+      "tab:conversation:1:ch:A",
+      "tab:conversation:2:ch:A",
+      "tab:conversation:3:ch:A",
+    ]);
+  });
   it("opens, splits, updates, badges, and closes keyed web tabs via runtime events", () => {
     const { plugin, openInput, closeInput } = setupWebTabPlugin();
 
@@ -313,6 +430,7 @@ describe("plugin webTabs (API 1.23)", () => {
           iconData: null,
           params: null,
           badge: "none",
+          badgeText: null,
           badgeTooltip: "",
         },
         iconSvg: null,
@@ -455,6 +573,26 @@ describe("plugin webTabs (API 1.23)", () => {
       view: "conversation",
       event: { kind: "tabMessage", key: "ch:A", text: '{"op":"send","body":"hi"}' },
     });
+
+    expect(frameA.getAttribute("src")).not.toContain("review=1");
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: winA,
+          data: {
+            tag: FRAME_TAG,
+            call: 3,
+            op: "tab.review",
+            args: { revision: 1, left: 0, top: 0, width: 600, height: 400 },
+          },
+        }),
+      );
+    });
+    await waitFor(() =>
+      expect(postedA).toContainEqual(
+        expect.objectContaining({ reply: 3, error: "this tab does not declare a review" }),
+      ),
+    );
 
     // `tab.get` returns exact snapshot for Frame A.
     act(() => {
@@ -647,7 +785,15 @@ describe("plugin webTabs (API 1.23)", () => {
         pluginId: plugin.id,
         tabId: "conversation",
         key: "ch:brand",
-        patch: { title: null, icon: null, iconData: "", params: null, badge: null, badgeTooltip: null },
+        patch: {
+          title: null,
+          icon: null,
+          iconData: "",
+          params: null,
+          badge: null,
+          badgeText: null,
+          badgeTooltip: null,
+        },
         iconSvg: null,
       });
     });
@@ -666,6 +812,7 @@ describe("plugin webTabs (API 1.23)", () => {
           iconData: null,
           params: null,
           badge: null,
+          badgeText: null,
           badgeTooltip: null,
         },
         iconSvg: ALT_BRAND_SVG,
@@ -680,7 +827,15 @@ describe("plugin webTabs (API 1.23)", () => {
         pluginId: plugin.id,
         tabId: "conversation",
         key: "ch:brand",
-        patch: { title: null, icon: "bell", iconData: null, params: null, badge: null, badgeTooltip: null },
+        patch: {
+          title: null,
+          icon: "bell",
+          iconData: null,
+          params: null,
+          badge: null,
+          badgeText: null,
+          badgeTooltip: null,
+        },
         iconSvg: null,
       });
     });
@@ -693,7 +848,15 @@ describe("plugin webTabs (API 1.23)", () => {
         pluginId: plugin.id,
         tabId: "conversation",
         key: "ch:brand",
-        patch: { title: null, icon: "", iconData: null, params: null, badge: null, badgeTooltip: null },
+        patch: {
+          title: null,
+          icon: "",
+          iconData: null,
+          params: null,
+          badge: null,
+          badgeText: null,
+          badgeTooltip: null,
+        },
         iconSvg: null,
       });
     });
@@ -915,5 +1078,132 @@ describe("plugin webTabs (API 1.23)", () => {
       if (clientWidthDesc) Object.defineProperty(HTMLElement.prototype, "clientWidth", clientWidthDesc);
       else delete (HTMLElement.prototype as { clientWidth?: unknown }).clientWidth;
     }
+  });
+
+  it("renders numbered pill badges, normalizes >99 to 99+, falls back to dot, and updates restored inactive tabs", () => {
+    const { plugin } = setupWebTabPlugin();
+    const restoredKey = webTabInputKey(plugin.id, "conversation", "ch:restored-bg");
+    const restoredInput: EditorInput = {
+      kind: PLUGIN_WEB_TAB_EDITOR_KIND,
+      key: restoredKey,
+      data: {
+        pluginId: plugin.id,
+        tabId: "conversation",
+        key: "ch:restored-bg",
+        title: "#support-storage",
+      },
+    };
+
+    // Restored background tab has ONLY PluginWebTabTrailing mounted (never opened/focused yet).
+    const { container } = render(<PluginWebTabTrailing input={restoredInput} />);
+    expect(container).toBeEmptyDOMElement();
+
+    // Live unread count pill update arrives from background sync/WebSocket -> renders blue pill "1"!
+    act(() => {
+      handleRuntimeEvent({
+        type: "updateWebTab",
+        pluginId: plugin.id,
+        tabId: "conversation",
+        key: "ch:restored-bg",
+        patch: {
+          title: null,
+          icon: null,
+          iconData: null,
+          params: null,
+          badge: "accent",
+          badgeText: "1",
+          badgeTooltip: "1 unread message",
+        },
+        iconSvg: null,
+      });
+    });
+    expect(screen.getByText("1")).toBeInTheDocument();
+    expect(container.querySelector("[data-tooltip='1 unread message']")).not.toBeNull();
+
+    // Large counts normalize to "99+".
+    act(() => {
+      handleRuntimeEvent({
+        type: "updateWebTab",
+        pluginId: plugin.id,
+        tabId: "conversation",
+        key: "ch:restored-bg",
+        patch: {
+          title: null,
+          icon: null,
+          iconData: null,
+          params: null,
+          badge: "accent",
+          badgeText: "142",
+          badgeTooltip: "142 unread messages",
+        },
+        iconSvg: null,
+      });
+    });
+    expect(screen.getByText("99+")).toBeInTheDocument();
+
+    // Empty badgeText switches cleanly back to a status dot.
+    act(() => {
+      handleRuntimeEvent({
+        type: "updateWebTab",
+        pluginId: plugin.id,
+        tabId: "conversation",
+        key: "ch:restored-bg",
+        patch: {
+          title: null,
+          icon: null,
+          iconData: null,
+          params: null,
+          badge: "accent",
+          badgeText: "",
+          badgeTooltip: "Unread activity",
+        },
+        iconSvg: null,
+      });
+    });
+    expect(screen.queryByText("99+")).not.toBeInTheDocument();
+    expect(screen.getByRole("status", { name: "Unread activity" })).toBeInTheDocument();
+
+    // Setting badge to "none" clears badgeText even if a non-empty badgeText arrives in the same patch.
+    act(() => {
+      handleRuntimeEvent({
+        type: "updateWebTab",
+        pluginId: plugin.id,
+        tabId: "conversation",
+        key: "ch:restored-bg",
+        patch: {
+          title: null,
+          icon: null,
+          iconData: null,
+          params: null,
+          badge: "none",
+          badgeText: "3",
+          badgeTooltip: "",
+        },
+        iconSvg: null,
+      });
+    });
+    expect(container).toBeEmptyDOMElement();
+
+    // A later dot-only update must not resurrect the cleared badgeText.
+    act(() => {
+      handleRuntimeEvent({
+        type: "updateWebTab",
+        pluginId: plugin.id,
+        tabId: "conversation",
+        key: "ch:restored-bg",
+        patch: {
+          title: null,
+          icon: null,
+          iconData: null,
+          params: null,
+          badge: "accent",
+          badgeText: null,
+          badgeTooltip: "Unread activity",
+        },
+        iconSvg: null,
+      });
+    });
+    expect(screen.queryByText("3")).not.toBeInTheDocument();
+    expect(screen.getByRole("status", { name: "Unread activity" })).toBeInTheDocument();
   });
 });

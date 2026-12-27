@@ -7,11 +7,17 @@
  */
 import { useEffect, useId, useState } from "react";
 import clsx from "clsx";
-import { MAX_CODE_INSIGHT_FILE_SIZE_MB } from "@/platform/editorSettings";
+import { useDocumentationSettings, updateDocumentationSettings } from "@/platform/documentationSettings";
+import {
+  MAX_CODE_INSIGHT_FILE_SIZE_MB,
+  MAX_VERTICAL_SCROLL_OFFSET,
+  OPT_IN_GUTTER_ICON_GROUPS,
+  gutterIconGroupOn,
+} from "@/platform/editorSettings";
 import { commands, isTauri } from "@/platform/ipc";
 import { Checkbox, Icon, Radio, type IconName } from "@/ui";
-import { Row, SearchLabel, Select } from "../../components/Form";
-import { useLabelMatch, useSearchQuery, useSetting } from "../../components/context";
+import { Row, SearchLabel, Select, Toggle } from "../../components/Form";
+import { useLabelMatch, useLiveExternal, usePageContext, useSearchQuery, useSetting } from "../../components/context";
 import { labelMatches } from "../../model/pages";
 import { editorPage } from "./kit";
 import { InlayHintsPanel, inlayHintLabels } from "./InlayHintsPanel";
@@ -103,6 +109,16 @@ function InlineCompletionLanguages() {
   );
 }
 
+function QuickDocPopupToggle() {
+  const page = usePageContext();
+  const openInPopup = useDocumentationSettings((s) => s.openInPopup);
+  const preference = useLiveExternal(page.pageId, "openInPopup", openInPopup, async (value) => {
+    updateDocumentationSettings({ openInPopup: value });
+    return value;
+  });
+  return <Toggle label="Open quick documentation in popup" checked={preference.value} onChange={preference.set} />;
+}
+
 const WHEEL_ZOOM_LABEL = "Change font size with Ctrl/Command+Mouse Wheel";
 
 const GENERAL = editorPage({
@@ -187,6 +203,31 @@ const GENERAL = editorPage({
           options: [
             { value: "center", label: "Prefer scrolling editor canvas to keep caret line centered" },
             { value: "minimize", label: "Prefer moving caret line to minimize editor scrolling" },
+          ],
+        },
+        {
+          t: "number",
+          key: `${P}.general.verticalScrollOffset`,
+          label: "Vertical scroll offset",
+          min: 0,
+          max: MAX_VERTICAL_SCROLL_OFFSET,
+          hint: "Lines to keep visible above and below the caret.",
+        },
+      ],
+    },
+    {
+      title: "Caret Movement",
+      items: [
+        {
+          t: "select",
+          key: `${P}.general.wordMoveStops`,
+          label: "When moving by words",
+          options: [
+            { value: "current", label: "Jump to the current word boundaries" },
+            { value: "neighbor", label: "Jump to the next/previous word boundaries" },
+            { value: "start", label: "Always jump to the word start" },
+            { value: "end", label: "Always jump to the word end" },
+            { value: "both", label: "Stop at both word boundaries" },
           ],
         },
       ],
@@ -297,7 +338,7 @@ const APPEARANCE = editorPage({
   id: "editor.general.appearance",
   title: "Appearance",
   order: 1,
-  keywords: ["caret", "line numbers", "whitespace", "indent guides", "distraction free", "zen"],
+  keywords: ["caret", "line numbers", "whitespace", "indent guides", "distraction free", "zen", "color preview"],
   sections: [
     {
       title: "Caret",
@@ -348,6 +389,7 @@ const APPEARANCE = editorPage({
           },
         },
         { t: "check", key: `${P}.appearance.methodSeparators`, label: "Show method separators" },
+        { t: "check", key: `${P}.appearance.colorPreviewBackground`, label: "Show CSS color preview as background" },
         {
           t: "check",
           key: `${P}.appearance.indentGuides`,
@@ -393,7 +435,14 @@ const APPEARANCE = editorPage({
     },
     {
       title: "Code Assistance",
-      items: [{ t: "check", key: `${P}.appearance.intentionBulb`, label: "Show intention bulb" }],
+      items: [
+        { t: "check", key: `${P}.appearance.intentionBulb`, label: "Show intention bulb" },
+        {
+          t: "check",
+          key: `${P}.appearance.agentSelectionButton`,
+          label: "Show the Send to Agent button next to selected code",
+        },
+      ],
     },
   ],
 });
@@ -529,6 +578,12 @@ const COMPLETION = editorPage({
           label: "Show the parameter info popup in",
           inline: ms(`${P}.completion.parameterInfoDelay`),
         },
+        {
+          t: "check",
+          key: `${P}.completion.showFullMethodSignatures`,
+          label: "Show full method signatures",
+          hint: "Show the method name and return type in the parameter info popup.",
+        },
       ],
     },
   ],
@@ -598,6 +653,7 @@ const TABS = editorPage({
           component: TabRows,
         },
         { t: "check", key: `${P}.tabs.pinnedSeparateRow`, label: "Show pinned tabs in a separate row" },
+        { t: "check", key: `${P}.tabs.smallLabels`, label: "Use small font for labels" },
         { t: "check", key: `${P}.tabs.showFileIcon`, label: "Show file icon" },
         { t: "check", key: `${P}.tabs.showExtension`, label: "Show file extension" },
         {
@@ -758,9 +814,11 @@ const GUTTER_OPTIONS: ReadonlyArray<{ id: string; label: string; icon?: IconName
   {
     id: "springRequests",
     label: "Spring request mappings",
-    icon: "file-http",
+    icon: "gutter-spring-request",
     keywords: ["Spring", "HTTP", "API"],
   },
+  { id: "recursion", label: "Recursive call", icon: "gutter-recursive", keywords: ["recursion", "recursive"] },
+  { id: "lambda", label: "Lambda", icon: "gutter-lambda", keywords: ["lambda", "functional interface"] },
 ];
 
 const GUTTER = editorPage({
@@ -783,7 +841,8 @@ const GUTTER = editorPage({
 });
 
 function GutterIconList() {
-  const [disabled, set] = useSetting<string[]>(`${P}.gutterIconsDisabled`);
+  const [disabled, setDisabled] = useSetting<string[]>(`${P}.gutterIconsDisabled`);
+  const [enabled, setEnabled] = useSetting<string[]>(`${P}.gutterIconsEnabled`);
   const [master] = useSetting<boolean>(`${P}.showGutterIcons`);
   const query = useSearchQuery();
   return (
@@ -801,10 +860,14 @@ function GutterIconList() {
             </span>
             <Checkbox
               className={styles.gutterIconChoice}
-              checked={!disabled.includes(id)}
+              checked={gutterIconGroupOn({ gutterIconsDisabled: disabled, gutterIconsEnabled: enabled }, id)}
               disabled={!master}
               label={<SearchLabel text={label} />}
-              onChange={(on) => set(on ? disabled.filter((x) => x !== id) : [...disabled, id])}
+              onChange={(on) => {
+                const optIn = OPT_IN_GUTTER_ICON_GROUPS.includes(id);
+                const [list, set] = optIn ? [enabled, setEnabled] : [disabled, setDisabled];
+                set(on === optIn ? [...list, id] : list.filter((x) => x !== id));
+              }}
             />
           </li>
         );
@@ -839,6 +902,7 @@ const SMART_KEYS = editorPage({
     "brackets",
     "quotes",
     "home",
+    "end",
     "camel humps",
     "copy",
     "cut",
@@ -847,6 +911,8 @@ const SMART_KEYS = editorPage({
     "paste",
     "whitespace",
     "indent",
+    "brace",
+    "reformat",
     "semicolon",
     "case",
     "snake case",
@@ -856,6 +922,7 @@ const SMART_KEYS = editorPage({
     {
       items: [
         { t: "check", key: `${P}.smartKeys.smartHome`, label: "Home moves caret to first non-whitespace character" },
+        { t: "check", key: `${P}.smartKeys.endOnBlankLine`, label: "End on blank line moves caret to indent position" },
         {
           t: "check",
           key: `${P}.smartKeys.pairBrackets`,
@@ -878,6 +945,7 @@ const SMART_KEYS = editorPage({
           hint: "In foo(bar|), typing ; gives foo(bar);|. Only when nothing but ) follows the caret; not in for headers, strings or comments.",
         },
         { t: "check", key: `${P}.smartKeys.simultaneousTagEditing`, label: "Simultaneous <tag></tag> editing" },
+        { t: "check", key: `${P}.smartKeys.reformatBlockOnTypingBrace`, label: "Reformat block on typing '}'" },
       ],
     },
     {
@@ -943,6 +1011,68 @@ const SMART_KEYS = editorPage({
           key: `${P}.smartKeys.escapeOnPaste`,
           label: "Escape text on paste in string literals",
         },
+      ],
+    },
+    {
+      title: "JavaDoc",
+      items: [{ t: "check", key: `${P}.smartKeys.closeJavadocTags`, label: "Automatically insert closing tag" }],
+    },
+    {
+      title: "JSON",
+      items: [
+        { t: "check", key: `${P}.smartKeys.jsonCommaOnEnter`, label: "Insert missing comma on Enter" },
+        {
+          t: "check",
+          key: `${P}.smartKeys.jsonQuoteNames`,
+          label: "Automatically add quotes to property names when typing ':'",
+        },
+      ],
+    },
+    {
+      title: "Ruby",
+      items: [
+        {
+          t: "check",
+          key: `${P}.smartKeys.rubyInterpolationOnHash`,
+          label: "Start Ruby interpolation in strings on '#'",
+        },
+      ],
+    },
+    {
+      title: "JavaScript",
+      items: [
+        {
+          t: "check",
+          key: `${P}.smartKeys.templateStringOnBrace`,
+          label: "Automatically replace string literal with template string on typing '${'",
+        },
+      ],
+    },
+    {
+      title: "Python",
+      items: [
+        { t: "check", key: `${P}.smartKeys.insertPythonSelf`, label: "Insert 'self' when defining a method" },
+        {
+          t: "check",
+          key: `${P}.smartKeys.parenthesizePythonOnEnter`,
+          label: "Use parentheses instead of backslashes for breaking lines",
+        },
+      ],
+    },
+    {
+      title: "Markdown",
+      items: [
+        {
+          t: "check",
+          key: `${P}.smartKeys.markdownTableNavigation`,
+          label: "Use Tab/Shift+Tab to navigate table cells",
+        },
+      ],
+    },
+    {
+      title: "YAML",
+      items: [
+        { t: "check", key: `${P}.smartKeys.yamlExpandKeysOnPaste`, label: "Auto expand key sequences upon paste" },
       ],
     },
     {
@@ -1018,7 +1148,20 @@ const CODE_EDITING = editorPage({
   id: "editor.codeEditing",
   title: "Code Editing",
   order: 21,
-  keywords: ["highlight", "quick documentation", "hover", "error", "diagnostic", "source", "tooltip"],
+  keywords: [
+    "highlight",
+    "quick documentation",
+    "hover",
+    "error",
+    "diagnostic",
+    "source",
+    "tooltip",
+    "popup",
+    "tool window",
+    "pin",
+    "keep this documentation",
+    "auto-update",
+  ],
   sections: [
     {
       title: "Highlight on Caret Movement",
@@ -1045,6 +1188,12 @@ const CODE_EDITING = editorPage({
               unit: "ms",
             },
           ],
+        },
+        {
+          t: "custom",
+          label: "Open quick documentation in popup",
+          keywords: ["popup", "F1", "tool window"],
+          component: QuickDocPopupToggle,
         },
       ],
     },

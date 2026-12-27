@@ -50,6 +50,7 @@ describe("title bar gear menu", () => {
     expect(keymap.filter((i) => i.checked).map((i) => i.label)).toEqual(["macOS"]);
     // View Mode only switches the existing modes.
     expect((items[9] as Sub).submenu.map((i) => i.action)).toEqual([
+      "view.togglePresentationMode",
       "editor.toggleZen",
       "view.toggleZenMode",
       "window.toggleFullScreen",
@@ -316,7 +317,7 @@ describe("merged title bar menu", () => {
   );
 });
 
-it("puts the main menu in its own row below the title bar with the Separate toolbar style", async () => {
+it("puts the main menu in the window header above the toolbar with the Separate toolbar style", async () => {
   const savedPlatform = usePlatform.getState();
   const savedProject = useProject.getState();
   const model = vi
@@ -330,8 +331,12 @@ it("puts the main menu in its own row below the title bar with the Separate tool
     const header = container.querySelector("header")!;
     const menubar = screen.getByRole("menubar");
     expect(header.contains(menubar)).toBe(false);
-    expect(header.nextElementSibling?.contains(menubar)).toBe(true);
+    const row = header.previousElementSibling!;
+    expect(row.contains(menubar)).toBe(true);
     expect(screen.queryByRole("button", { name: "Main Menu" })).toBeNull();
+    // The caption buttons stay in the window's top row.
+    expect(row.lastElementChild?.getAttribute("data-captions")).toBe("right");
+    expect(header.querySelector("[data-captions]")).toBeNull();
   } finally {
     usePlatform.setState(savedPlatform);
     useProject.setState(savedProject);

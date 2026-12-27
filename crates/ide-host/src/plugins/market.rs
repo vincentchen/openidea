@@ -91,10 +91,12 @@ fn safe_icon(icon: PluginIcon) -> Option<PluginIcon> {
     Some(PluginIcon { light: clean(icon.light)?, dark: icon.dark.and_then(clean) })
 }
 
-/// Paths an index suggests a plugin for, as the UI may look them up: relative,
-/// inside the project, and few.
+/// What an index suggests a plugin for, as the UI may look it up: paths that are
+/// relative and inside the project, or `*.<extension>`; and few.
 fn safe_suggestions(paths: Vec<String>) -> Vec<String> {
     let ok = |p: &String| {
+        // `*.pio`: any indexed file with that last extension.
+        let p = p.strip_prefix("*.").filter(|ext| !ext.contains(['.', '/'])).unwrap_or(p);
         !p.is_empty()
             && p.len() <= 128
             && !p.starts_with('/')
@@ -129,7 +131,13 @@ pub fn read_url(url: &str, max: usize) -> Result<Vec<u8>, String> {
         return read_remote(url, max, READ_GRACE + Duration::from_secs((max / SLOWEST_READ) as u64));
     }
     let path = url.strip_prefix("file://").unwrap_or(url);
-    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    if file.metadata().is_ok_and(|m| m.len() > max as u64) {
+        return Err(format!("{path}: larger than {} MiB", max >> 20));
+    }
+    let mut bytes = Vec::new();
+    file.take(max as u64 + 1).read_to_end(&mut bytes).map_err(|e| format!("{path}: {e}"))?;
     if bytes.len() > max {
         return Err(format!("{path}: larger than {} MiB", max >> 20));
     }
@@ -140,7 +148,21 @@ pub fn read_url(url: &str, max: usize) -> Result<Vec<u8>, String> {
 /// sends, and within `deadline` from the request to the last byte. The marketplace is read
 /// with nobody asking, so its server decides neither how much is kept nor for how long.
 fn read_remote(url: &str, max: usize, deadline: Duration) -> Result<Vec<u8>, String> {
-    let client = ide_http::client::shared().map_err(|e| e.message)?;
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        let target = attempt.url();
+        if !matches!(target.scheme(), "http" | "https") {
+            return attempt.error("unsupported redirect scheme");
+        }
+        if attempt.previous().iter().any(|prev| prev.scheme() == "https") && target.scheme() != "https" {
+            return attempt.error("refusing HTTPS to HTTP redirect");
+        }
+        attempt.follow()
+    });
+    let client =
+        ide_http::client::build_with_redirect(&ide_core::proxy_settings::proxy(), policy).map_err(|e| e.message)?;
     super::api::net_runtime().block_on(async move {
         let failed = |e: reqwest::Error| match e.is_timeout() {
             true => format!("{url}: no answer in time"),
@@ -188,6 +210,10 @@ fn read_index(url: &str) -> IdeResult<Index> {
             None => {
                 for e in &mut index.plugins {
                     e.download = resolve(&url, &e.download);
+                    e.screenshots = e.screenshots.take().and_then(|mut s| {
+                        s.download = resolve(&url, &s.download);
+                        reachable_from(&url, &s.download).then_some(s)
+                    });
                 }
                 // Judged here, against where this index was read: the address in use may be
                 // an index on this machine that moved to it.
@@ -675,7 +701,7 @@ impl PluginHost {
                         meta.status = PluginStatus::Inactive;
                         meta.error = None;
                     }
-                    if !self.state.lock().disabled.contains(plugin.id()) {
+                    if self.should_start_in_host(&plugin) {
                         self.start(&plugin);
                     }
                     changed = true;
@@ -699,7 +725,7 @@ pub(super) fn read_signature(dir: &Path) -> Option<PackageSignature> {
 /// A mirror is a third party: when one fails, that failure is its own and the official host
 /// below still gets its turn. The official host is the last candidate, so its failure is the
 /// download's: returned as it is when nothing came before it, else with the mirrors' reasons.
-fn try_sources<T>(
+pub(super) fn try_sources<T>(
     candidates: &[mirror::Candidate],
     mut attempt: impl FnMut(usize, &mirror::Candidate) -> IdeResult<T>,
 ) -> IdeResult<(T, usize)> {
@@ -737,9 +763,11 @@ mod tests {
 
     #[test]
     fn suggestions_stay_inside_the_project() {
-        let paths = ["pom.xml", "config/routes.rb", "/etc/passwd", "../x", "a//b", "C:x", "*.php", ""];
+        let paths = ["pom.xml", "config/routes.rb", "/etc/passwd", "../x", "a//b", "C:x", "src/*.php", ""];
         assert_eq!(safe_suggestions(paths.iter().map(|p| p.to_string()).collect()), ["pom.xml", "config/routes.rb"]);
         assert_eq!(safe_suggestions(vec!["a".into(); 20]).len(), MAX_SUGGESTIONS);
+        let patterns = ["*.pio", "*.", "*", "*.tar.gz", "src/*.pio", "*.a/b", "**.pio", "*.p?o"];
+        assert_eq!(safe_suggestions(patterns.iter().map(|p| p.to_string()).collect()), ["*.pio"]);
     }
 
     #[test]

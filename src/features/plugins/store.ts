@@ -22,6 +22,8 @@ import { translatorOf, usePluginCatalogs } from "./pluginText";
 export const SETTINGS_PAGE_ID = "plugins";
 /** `plugins#permissions:<id>`: the Plugins page selects that plugin with its permissions in view. */
 export const PERMISSIONS_FOCUS = "permissions:";
+/** `plugins#reviews:<id>`: that plugin's Reviews tab in the marketplace. */
+export const REVIEWS_FOCUS = "reviews:";
 
 interface PluginsState {
   plugins: PluginInfo[];
@@ -86,6 +88,8 @@ export interface ConsentRequest {
   capabilities: CapabilityInfo[];
   /** Unsigned package (from disk or a project folder). */
   unsigned: boolean;
+  /** Version of the installed copy this install replaces, if updating. */
+  replaces?: string | null;
   /** Replaces an installed copy signed with another key that didn't vouch for this one. */
   signerChanged?: boolean;
   warnings: string[];
@@ -197,6 +201,19 @@ export async function setPluginEnabled(id: string, enabled: boolean): Promise<bo
     pluginsBackend().setEnabled(id, enabled),
   );
   if (done && enabled) await adoptIconTheme(id);
+  return done;
+}
+
+export async function setPluginProjectEnabled(
+  id: string,
+  enabled: boolean | null,
+  onlyThisProject = false,
+): Promise<boolean> {
+  const verb = enabled === false ? "disable" : "enable";
+  const done = await withBusy(id, `Could not ${verb} ${nameOf(id)}`, () =>
+    pluginsBackend().setProjectEnabled(id, enabled, onlyThisProject),
+  );
+  if (done && (onlyThisProject || enabled !== false)) await adoptIconTheme(id);
   return done;
 }
 
@@ -438,6 +455,7 @@ export async function installFromDisk(
           kind: "install",
           capabilities: preview.capabilities,
           unsigned: preview.unsigned,
+          replaces: preview.replaces,
           signerChanged: preview.signerChanged,
           warnings: preview.warnings,
         })

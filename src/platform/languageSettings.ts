@@ -3,7 +3,13 @@
  * shape, defaults and normalisation (mirrors `ide-core::settings`).
  */
 import { useMemo } from "react";
-import type { MarkdownPreviewLayout, MarkdownSoftLineBreaks, MdxExecutionPolicy } from "@/bindings";
+import type {
+  MarkdownDefaultViewMode,
+  MarkdownPreviewLayout,
+  MarkdownSoftLineBreaks,
+  MdxExecutionPolicy,
+  PhpFormatterChoice,
+} from "@/bindings";
 import { useProject } from "./project";
 
 export interface GoBuildTags {
@@ -76,6 +82,9 @@ const DEFAULT_RUFF_FORMATTER: LanguagesValid["ruff"] = {
   ...DEFAULT_PYTHON_FORMATTER,
   fixOnSave: false,
 };
+
+/** What Reformat Code formats PHP files with (Settings › PHP › Reformat with). */
+const PHP_FORMATTERS: readonly PhpFormatterChoice[] = ["auto", "phpCsFixer", "pint", "languageServer"];
 
 /** `languages.php.languageLevel` values, newest first; `""` = Auto (from `composer.json`). */
 export const PHP_LANGUAGE_LEVELS = [
@@ -174,6 +183,7 @@ export interface ArtifactConfigValid {
 }
 
 export interface LanguagesValid {
+  sdks: Record<string, string[]>;
   pluginFormatters: Record<string, string>;
   python: {
     interpreter: string;
@@ -201,10 +211,12 @@ export interface LanguagesValid {
   flutter: { sdk: string };
   /** `Xcode.app` (or its `Contents/Developer`) the project's Apple tools use; empty = `xcode-select`'s. */
   swift: { xcode: string };
-  /** Android SDK folder (empty = `local.properties` / `ANDROID_HOME` / default) and build variants by Gradle path. */
-  android: { sdk: string; buildVariants: Record<string, string> };
+  /** Android SDK folder (empty = `local.properties` / `ANDROID_HOME` / default), build variants, and preview defaults. */
+  android: { sdk: string; buildVariants: Record<string, string>; previewDevice: string; previewTheme: string };
   /** The running Unity Editor imports saved files. */
   unity: { refreshOnSave: boolean };
+  /** sbt: `linkedProjects` null = automatic discovery; `home` empty = the build's `sbt` script, else `sbt` on PATH. */
+  sbt: { linkedProjects: string[] | null; home: string };
   node: {
     runTarget: string;
     interpreter: string;
@@ -217,7 +229,10 @@ export interface LanguagesValid {
     languageLevel: (typeof PHP_LANGUAGE_LEVELS)[number];
     includePaths: string[];
     stubs: string[];
+    composerJson: string;
     phpstanConfig: string;
+    pintConfig: string;
+    formatter: PhpFormatterChoice;
   };
   rust: {
     toolchain: string;
@@ -226,6 +241,8 @@ export interface LanguagesValid {
     checkOnTheFly: boolean;
     checkCommand: "check" | "clippy";
     rustfmtArgs: string;
+    /** The Cargo features code is analysed with, by package name; others have their `default` feature. */
+    cargoFeatures: Record<string, string[]>;
   };
   go: {
     goroot: string;
@@ -242,6 +259,7 @@ export interface LanguagesValid {
   ruff: ExternalFormatterValid & { fixOnSave: boolean };
   black: ExternalFormatterValid;
   java: {
+    addedJdks: string[];
     jdk: string;
     languageLevel: (typeof JAVA_LANGUAGE_LEVELS)[number];
     jdtlsJdk: string;
@@ -284,6 +302,7 @@ export interface LanguagesValid {
     };
   };
   markdown: {
+    defaultViewMode: MarkdownDefaultViewMode;
     previewLayout: MarkdownPreviewLayout;
     /** Preview font size in px; `null` follows the editor font size. */
     previewFontSize: number | null;
@@ -342,6 +361,7 @@ export const PYTHON_PROFILERS = ["auto", "cprofile", "py-spy", "yappi"] as const
 export type PythonProfiler = (typeof PYTHON_PROFILERS)[number];
 
 export const DEFAULT_LANGUAGES: LanguagesValid = {
+  sdks: {},
   pluginFormatters: {},
   python: {
     interpreter: "",
@@ -359,11 +379,30 @@ export const DEFAULT_LANGUAGES: LanguagesValid = {
   zig: { zig: "" },
   flutter: { sdk: "" },
   swift: { xcode: "" },
-  android: { sdk: "", buildVariants: {} },
+  android: { sdk: "", buildVariants: {}, previewDevice: "", previewTheme: "" },
   unity: { refreshOnSave: true },
+  sbt: { linkedProjects: null, home: "" },
   node: { runTarget: "", interpreter: "", packageManager: "", runtime: "" },
-  php: { runTarget: "", interpreter: "", languageLevel: "", includePaths: [], stubs: [], phpstanConfig: "" },
-  rust: { toolchain: "", stdlib: "", checkOnSave: true, checkOnTheFly: false, checkCommand: "check", rustfmtArgs: "" },
+  php: {
+    runTarget: "",
+    interpreter: "",
+    languageLevel: "",
+    includePaths: [],
+    stubs: [],
+    composerJson: "",
+    phpstanConfig: "",
+    pintConfig: "",
+    formatter: "auto",
+  },
+  rust: {
+    toolchain: "",
+    stdlib: "",
+    checkOnSave: true,
+    checkOnTheFly: false,
+    checkCommand: "check",
+    rustfmtArgs: "",
+    cargoFeatures: {},
+  },
   go: {
     goroot: "",
     gopath: "",
@@ -371,7 +410,7 @@ export const DEFAULT_LANGUAGES: LanguagesValid = {
     buildTags: DEFAULT_GO_BUILD_TAGS,
     modules: { env: {}, autoVendor: true },
   },
-  typescript: { version: "bundled" },
+  typescript: { version: "auto" },
   prettier: DEFAULT_FORMATTER,
   oxfmt: DEFAULT_FORMATTER,
   biome: DEFAULT_BIOME_FORMATTER,
@@ -379,6 +418,7 @@ export const DEFAULT_LANGUAGES: LanguagesValid = {
   ruff: DEFAULT_RUFF_FORMATTER,
   black: DEFAULT_PYTHON_FORMATTER,
   java: {
+    addedJdks: [],
     jdk: "",
     languageLevel: "",
     jdtlsJdk: "",
@@ -406,6 +446,7 @@ export const DEFAULT_LANGUAGES: LanguagesValid = {
     },
   },
   markdown: {
+    defaultViewMode: "remember",
     previewLayout: "sideBySide",
     previewFontSize: null,
     softLineBreaks: "standard",
@@ -439,6 +480,8 @@ const text = (v: unknown, d: string) => (typeof v === "string" ? v.trim() : d);
 const bool = (v: unknown, d: boolean) => (typeof v === "boolean" ? v : d);
 const oneOf = <T extends string>(v: unknown, allowed: readonly T[], d: T): T =>
   typeof v === "string" && (allowed as readonly string[]).includes(v) ? (v as T) : d;
+const markdownDefaultViewMode = (v: unknown): MarkdownDefaultViewMode =>
+  oneOf(v, ["remember", "editor", "split", "live", "preview"], DEFAULT_LANGUAGES.markdown.defaultViewMode);
 const markdownPreviewLayout = (v: unknown): MarkdownPreviewLayout =>
   oneOf(v, ["sideBySide", "stacked"], DEFAULT_LANGUAGES.markdown.previewLayout);
 const markdownSoftLineBreaks = (v: unknown): MarkdownSoftLineBreaks =>
@@ -531,6 +574,7 @@ export function validateLanguages(raw: unknown): LanguagesValid {
   const swift = obj(l.swift);
   const android = obj(l.android);
   const unity = obj(l.unity);
+  const sbt = obj(l.sbt);
   const node = obj(l.node);
   const php = obj(l.php);
   const rust = obj(l.rust);
@@ -543,6 +587,7 @@ export function validateLanguages(raw: unknown): LanguagesValid {
   const gradle = obj(java.gradle);
   const markdown = obj(l.markdown);
   return {
+    sdks: Object.fromEntries(Object.entries(obj(l.sdks)).map(([kind, paths]) => [kind, strings(paths)])),
     pluginFormatters: Object.fromEntries(
       Object.entries(obj(l.pluginFormatters)).filter(
         (entry): entry is [string, string] => typeof entry[1] === "string",
@@ -573,8 +618,16 @@ export function validateLanguages(raw: unknown): LanguagesValid {
           (entry): entry is [string, string] => typeof entry[1] === "string",
         ),
       ),
+      previewDevice: text(android.previewDevice, d.android.previewDevice),
+      previewTheme: text(android.previewTheme, d.android.previewTheme),
     },
     unity: { refreshOnSave: bool(unity.refreshOnSave, d.unity.refreshOnSave) },
+    sbt: {
+      linkedProjects: Array.isArray(sbt.linkedProjects)
+        ? sbt.linkedProjects.filter((p): p is string => typeof p === "string")
+        : null,
+      home: text(sbt.home, d.sbt.home),
+    },
     node: {
       runTarget: text(node.runTarget, ""),
       interpreter: text(node.interpreter, d.node.interpreter),
@@ -587,7 +640,10 @@ export function validateLanguages(raw: unknown): LanguagesValid {
       languageLevel: oneOf(php.languageLevel, PHP_LANGUAGE_LEVELS, d.php.languageLevel),
       includePaths: strings(php.includePaths),
       stubs: strings(php.stubs),
+      composerJson: text(php.composerJson, d.php.composerJson),
       phpstanConfig: text(php.phpstanConfig, d.php.phpstanConfig),
+      pintConfig: text(php.pintConfig, d.php.pintConfig),
+      formatter: oneOf(php.formatter, PHP_FORMATTERS, d.php.formatter),
     },
     rust: {
       toolchain: text(rust.toolchain, d.rust.toolchain),
@@ -596,6 +652,9 @@ export function validateLanguages(raw: unknown): LanguagesValid {
       checkOnTheFly: bool(rust.checkOnTheFly, d.rust.checkOnTheFly),
       checkCommand: oneOf(rust.checkCommand, ["check", "clippy"] as const, d.rust.checkCommand),
       rustfmtArgs: typeof rust.rustfmtArgs === "string" ? rust.rustfmtArgs : d.rust.rustfmtArgs,
+      cargoFeatures: Object.fromEntries(
+        Object.entries(obj(rust.cargoFeatures)).map(([name, features]) => [name, strings(features)]),
+      ),
     },
     go: {
       goroot: text(go.goroot, d.go.goroot),
@@ -621,6 +680,7 @@ export function validateLanguages(raw: unknown): LanguagesValid {
     ruff: validateRuffFormatter(l.ruff),
     black: validateFormatter(l.black, DEFAULT_PYTHON_FORMATTER),
     java: {
+      addedJdks: strings(java.addedJdks),
       jdk: text(java.jdk, d.java.jdk),
       languageLevel: oneOf(java.languageLevel, JAVA_LANGUAGE_LEVELS, d.java.languageLevel),
       jdtlsJdk: text(java.jdtlsJdk, d.java.jdtlsJdk),
@@ -657,6 +717,7 @@ export function validateLanguages(raw: unknown): LanguagesValid {
       },
     },
     markdown: {
+      defaultViewMode: markdownDefaultViewMode(markdown.defaultViewMode),
       previewLayout: markdownPreviewLayout(markdown.previewLayout),
       previewFontSize: previewSize(markdown.previewFontSize),
       softLineBreaks: markdownSoftLineBreaks(markdown.softLineBreaks),
@@ -695,6 +756,14 @@ export function markdownCommandSettings(
 /** Reactive `markdownPreviewFontSize` of the open project. */
 export function useMarkdownPreviewFontSize(): number {
   return useProject((s) => markdownPreviewFontSize(s.settings));
+}
+
+export function currentMarkdownDefaultViewMode(): MarkdownDefaultViewMode {
+  return markdownDefaultViewMode(useProject.getState().settings?.languages?.markdown?.defaultViewMode);
+}
+
+export function useMarkdownDefaultViewMode(): MarkdownDefaultViewMode {
+  return useProject((s) => markdownDefaultViewMode(s.settings?.languages?.markdown?.defaultViewMode));
 }
 
 export function useMarkdownPreviewLayout(): MarkdownPreviewLayout {
@@ -890,7 +959,8 @@ export function rootRole(roots: readonly RootFolder[], rel: string): FolderRole 
   return roots.find((x) => x.path === r)?.kind ?? null;
 }
 
-const inside = (rel: string, root: string) => !root || rel === root || rel.startsWith(`${root}/`);
+const inside = (rel: string, root: string) =>
+  !root || rel === root || (rel.length > root.length && rel.charCodeAt(root.length) === 47 && rel.startsWith(root));
 
 /** The innermost root containing the project-relative path `rel`. */
 export function rootFor(roots: readonly RootFolder[], rel: string): RootFolder | null {

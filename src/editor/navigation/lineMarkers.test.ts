@@ -57,17 +57,22 @@ import {
   emptyCache,
   enabledGroups,
   fillMarkers,
+  hasInheritableDeclaration,
   implementationGutter,
+  jdtLibraryCandidates,
   libraryCandidates,
   markerBatches,
   markerDeps,
   markersOf,
   noteOtherChanges,
   openMarkerTargets,
+  watchChanges,
   type MarkerDeps,
 } from "./implementationGutter";
 import { importBindings } from "./inheritanceGraph";
-import { registerPendingEdits, setLibraryRoots } from "@/editor/api";
+import { markLibraryFile, registerPendingEdits, setLibraryRoots } from "@/editor/api";
+import { useProject } from "@/platform/project";
+import { useProjectRoots } from "@/platform/projectRoots";
 
 const ALL = enabledGroups({ showGutterIcons: true, gutterIconsDisabled: [] });
 
@@ -629,6 +634,17 @@ describe("library sources", () => {
     ]);
   });
 
+  it("asks jdtls for the visible declarations of a library class alone, and never for its type hierarchy", async () => {
+    const { deps, calls } = server({}, {});
+    const candidates = jdtLibraryCandidates(markerCandidates(SHAPE_OUTLINE, lines(SHAPE)));
+    const cache = emptyCache();
+    const visible = (line: number) => ({ ...deps(SHAPE_PATH), visible: (c: { line: number }) => c.line === line });
+    await fillMarkers(SHAPE_PATH, candidates, ALL, visible(0), cache);
+    await fillMarkers(SHAPE_PATH, candidates, ALL, visible(1), cache);
+    expect(calls.implementations).toEqual([[{ line: 0, col: 17 }], [{ line: 1, col: 11 }]]);
+    expect(calls.subtypes).toBe(0);
+  });
+
   it("keeps cached library methods suppressed when the indexed provider does not serve this document", async () => {
     const { deps, calls } = server(shapeImpls, {});
     const candidates = libraryCandidates(markerCandidates(SHAPE_OUTLINE, lines(SHAPE)), true, false);
@@ -741,9 +757,27 @@ describe("clicking a marker", () => {
         kind: "list",
         anchor: { x: 1, y: 2 },
         title: "Choose Implementation of Shape (2 found)",
+        targetKind: "implementation",
       }),
     );
     expect(nav.openPopup.mock.calls[0]![0].items).toHaveLength(2);
+  });
+
+  it("does nothing once a later gesture outdated the click", async () => {
+    const marker: LineMarker = {
+      kind: "implemented",
+      line: 0,
+      col: 17,
+      method: false,
+      name: "Shape",
+      targets: [loc("/p/Circle.java", 0, 13)],
+      tooltip: "",
+      chooserTitle: "",
+    };
+    await openMarkerTargets([marker], { x: 1, y: 2 }, null, () => false);
+    await openMarkerTargets([marker, { ...marker, name: "Other" }], { x: 1, y: 2 }, null, () => false);
+    expect(nav.navigateTo).not.toHaveBeenCalled();
+    expect(nav.openPopup).not.toHaveBeenCalled();
   });
 });
 
@@ -1803,6 +1837,59 @@ describe("Rust: trait and impl markers", () => {
     }
   });
 
+  it("asks about a file no editor has open once across passes, again after a change on disk", async () => {
+    // Typing in a PHP model runs a pass per pause; each opened its supertypes' files on the server.
+    watchChanges();
+    const calls: string[] = [];
+    setInvokeRoute(async (command) => {
+      calls.push(command);
+      if (command === "doc_open") return { id: 40 };
+      if (command === "doc_outline" || command === "lsp_type_hierarchy") return [];
+      return null;
+    });
+    const emit = (event: IdeEvent) => {
+      for (const listener of ideListeners.get(event.type) ?? []) listener(event);
+    };
+    const pass = async () => {
+      const ctx = { doc: 1, path: "/p/app/Models/Contact.php", language: "php", uiMode: null, readOnly: false };
+      const deps = markerDeps(ctx, [], 1, emptyCache());
+      await deps.supers.supertypes("/p/app/Dav/VCardResource.php", { line: 4, col: 6 });
+      await deps.supers.outline("/p/app/Dav/VCardResource.php");
+    };
+    try {
+      await pass();
+      await pass();
+      await pass();
+      expect(calls.filter((c) => c === "doc_open")).toHaveLength(2);
+      expect(calls.filter((c) => c === "lsp_type_hierarchy")).toHaveLength(1);
+
+      emit({ type: "fsChanged", created: [], modified: ["/p/app/Dav/VCardResource.php"], removed: [] });
+      await pass();
+      expect(calls.filter((c) => c === "doc_open")).toHaveLength(4);
+    } finally {
+      setInvokeRoute(null);
+    }
+  });
+
+  it("forgets the markers of a library source once its module is linked to the project", () => {
+    watchChanges();
+    const path = "/linked/src/Service.java";
+    const doc = Text.of(["interface Service {}"]);
+    useProject.setState({ project: { root: "/p" } as never });
+    markLibraryFile(path);
+    const before = markersOf(path, doc);
+    expect(markersOf(path, doc)).toBe(before);
+    useProjectRoots.setState({
+      root: "/p",
+      librariesListed: true,
+      linkedModules: ["/linked"],
+      detected: [{ path: "linked", kind: "source", detectedFrom: "/linked/pom.xml" }],
+    });
+    expect(markersOf(path, doc)).not.toBe(before);
+    useProjectRoots.setState({ root: null, librariesListed: false, linkedModules: [], detected: [] });
+    useProject.setState({ project: null });
+  });
+
   it("asks the ↑ lookups of candidates near the viewport only", () => {
     const c = candidates();
     const kept = (first: number, last: number) => eagerCandidates(c, first, last).map((x) => x.line);
@@ -1974,5 +2061,116 @@ describe("Rust: trait and impl markers", () => {
 
   it("drops the lookups in library sources", () => {
     expect(libraryCandidates(candidates()).some((c) => c.inheritable || c.superGoto)).toBe(false);
+  });
+});
+
+describe("iconArea width reservation (#10012)", () => {
+  it("detects inheritable declarations in Vue <script> blocks without false-matching template attributes", () => {
+    const plainVue = Text.of([
+      "<template>",
+      '  <div class="demo-container">',
+      "    <p>class NotADeclaration</p>",
+      "  </div>",
+      "</template>",
+      '<script setup lang="ts">',
+      "const msg = 'hello'",
+      "</script>",
+      "<style scoped>",
+      ".demo-container { color: #409eff; }",
+      "</style>",
+    ]);
+    expect(hasInheritableDeclaration(plainVue, "vue")).toBe(false);
+
+    const vueWithInterface = Text.of([
+      "<template><div class='box'>{{ msg }}</div></template>",
+      '<script setup lang="ts">',
+      "interface Props {",
+      "  msg: string",
+      "}",
+      "</script>",
+    ]);
+    expect(hasInheritableDeclaration(vueWithInterface, "vue")).toBe(true);
+
+    const vueWithSecondScriptClass = Text.of([
+      "<script setup>",
+      "const a = 1",
+      "</script>",
+      '<script lang="ts">',
+      "export default class Widget {}",
+      "</script>",
+    ]);
+    expect(hasInheritableDeclaration(vueWithSecondScriptClass, "vue")).toBe(true);
+
+    expect(hasInheritableDeclaration(Text.of(["export abstract class Base {}"]), "typescript")).toBe(true);
+    expect(hasInheritableDeclaration(Text.of(["export const x = 1;"]), "typescript")).toBe(false);
+    expect(hasInheritableDeclaration(Text.of(["public interface Service {}"]), "java")).toBe(true);
+    expect(hasInheritableDeclaration(Text.of(["class Animal:", "    pass"]), "python")).toBe(true);
+    expect(hasInheritableDeclaration(Text.of(["impl Display for Point {}"]), "rust")).toBe(true);
+    expect(hasInheritableDeclaration(Text.of(["type Reader interface {}"]), "go")).toBe(true);
+    expect(hasInheritableDeclaration(Text.of(['{"class": "foo"}']), "json")).toBe(false);
+  });
+
+  it("reserves one icon slot on open for a Vue file with a TypeScript interface so vtsls init does not widen the gutter", async () => {
+    vi.useFakeTimers();
+    const vueLines = [
+      "<template>",
+      '  <div class="demo-container">',
+      "    <p>{{ msg }}</p>",
+      "  </div>",
+      "</template>",
+      '<script setup lang="ts">',
+      "interface Props {",
+      "  msg: string",
+      "}",
+      "</script>",
+    ];
+    const outline: OutlineItem[] = [item("Props", "interface", 6, 8, [], 10)];
+    setInvokeRoute(async (command) => {
+      if (command === "doc_outline") return outline;
+      if (command === "lsp_type_hierarchy") throw { kind: "unavailable", message: "no type hierarchy", data: null };
+      if (command === "lsp_implementations") return [[loc("/p/Child.vue", 6, 10)]];
+      return null;
+    });
+    const ctx = { doc: 88, path: "/p/Demo.vue", language: "vue", uiMode: null, readOnly: false };
+    const view = new EditorView({
+      doc: Text.of(vueLines),
+      extensions: [lspDoc.of(ctx), iconAreaExtension, implementationGutter(ctx)],
+      parent: document.body,
+    });
+    try {
+      // Before vtsls responds, one icon slot is already reserved so the gutter starts at its final width.
+      expect(view.dom.querySelectorAll(".cm-openidea-iconArea .cm-openidea-iconSpacer")).toHaveLength(1);
+      expect(view.dom.querySelector(".cm-openidea-lineMarker-implemented")).toBeNull();
+
+      // Once vtsls finishes initializing and supplies the implementation marker, the spacer width does not change.
+      await vi.advanceTimersByTimeAsync(600);
+      expect(view.dom.querySelector(".cm-openidea-lineMarker-implemented")).not.toBeNull();
+      expect(view.dom.querySelectorAll(".cm-openidea-iconArea .cm-openidea-iconSpacer")).toHaveLength(1);
+    } finally {
+      view.destroy();
+      setInvokeRoute(null);
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not reserve an icon slot for a Vue file without inheritable declarations", () => {
+    const ctx = { doc: 89, path: "/p/Plain.vue", language: "vue", uiMode: null, readOnly: false };
+    const view = new EditorView({
+      doc: Text.of([
+        "<template>",
+        '  <div class="demo-container">hello</div>',
+        "</template>",
+        '<script setup lang="ts">',
+        "const msg = 'hello'",
+        "</script>",
+      ]),
+      extensions: [lspDoc.of(ctx), iconAreaExtension, implementationGutter(ctx)],
+      parent: document.body,
+    });
+    try {
+      expect(view.dom.querySelectorAll(".cm-openidea-iconArea .cm-openidea-iconSpacer")).toHaveLength(0);
+    } finally {
+      view.destroy();
+    }
   });
 });

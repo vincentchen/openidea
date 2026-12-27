@@ -105,6 +105,8 @@ export const caretStyles = {
   "@media (prefers-reduced-motion: reduce)": {
     ".cm-cursorLayer.cm-openidea-caretGlide > .cm-cursor": { transition: "none" },
   },
+  // No blink while the editor scrolls (cm/prefs.ts `caretBlinkPause`); the caret shows solid then.
+  "&.cm-openidea-scrolling > .cm-scroller > .cm-cursorLayer": { animation: "none !important" },
 };
 
 export const EDITOR_BRACE = "var(--bg-matched-brace, color-mix(in srgb, var(--accent) 22%, transparent))";
@@ -149,7 +151,6 @@ export const overviewStyles = {
     width: "5px",
     borderRadius: "1px",
     pointerEvents: "auto",
-    cursor: "pointer",
   },
   ".cm-openidea-overviewMark-thin": { left: "2px", width: "3px" },
   ".cm-openidea-overviewMark-full": { left: "0", width: "6px", borderRadius: "0" },
@@ -247,15 +248,21 @@ export const openideaTheme = EditorView.theme({
     lineHeight: "var(--openidea-editor-line-height, var(--lh-code))",
   },
   // Paint the editor's opaque background onto the composited scroll layer so Chromium/WebView2 keeps LCD subpixel text.
-  ".cm-scroller": { overscrollBehavior: "contain", backgroundColor: "inherit" },
+  // No horizontal bounce: it pulls the gutter away from the edge.
+  ".cm-scroller": { overscrollBehavior: "none contain", backgroundColor: "inherit" },
   ".cm-content": {
     // no top padding: the first line starts at the top edge, as in IDEA, and so does its selection
     padding: "0 0 8px 0",
     caretColor: "var(--caret, var(--fg-strong))",
     cursor: "text",
   },
+  // CodeMirror's baseline-aligned 1em caret buffer can stretch tight lines. The buffer
+  // and the line-end anchors both need a full row for caret measurements.
+  ".cm-widgetBuffer": { verticalAlign: "top", height: "1lh" },
   // The right side also leaves room for the floating corner widgets (core/cm/cornerInset.ts).
-  ".cm-line": {
+  // Direct child path only so nested TextFields inside `.cm-lineInlay` widgets (e.g. inline PR
+  // review comments) do not inherit the host editor's line padding or corner inset (#10221).
+  "> .cm-scroller > .cm-content > .cm-line": {
     [LINE_INSET_VAR]: `${LINE_INSET}px`,
     padding: `0 calc(16px + var(--cm-corner-inset, 0px)) 0 var(${LINE_INSET_VAR})`,
   },
@@ -339,7 +346,6 @@ export const openideaTheme = EditorView.theme({
     top: "-6px",
     width: "12px",
     height: "12px",
-    cursor: "pointer",
     zIndex: "1",
   },
   ".cm-openidea-laneDeleted::after": {
@@ -359,7 +365,6 @@ export const openideaTheme = EditorView.theme({
     alignItems: "center",
     justifyContent: "center",
     color: "var(--fg-fold-marker, var(--fg-gutter))",
-    cursor: "pointer",
     transition: "opacity var(--dur-fast) var(--ease)",
   },
   ".cm-foldGutter .cm-openidea-foldOpen, .cm-foldGutter .cm-openidea-foldClosed": { display: "inline-flex" },
@@ -375,7 +380,6 @@ export const openideaTheme = EditorView.theme({
     border: "none",
     background: "none",
     color: "inherit",
-    cursor: "pointer",
   },
   ".cm-foldGutter button svg": { maxWidth: "100%" },
   ".cm-openidea-foldBottom svg": { transform: "rotate(180deg)" },
@@ -388,7 +392,7 @@ export const openideaTheme = EditorView.theme({
     borderRadius: "var(--radius-small)",
     padding: "0 5px",
     margin: "0 2px",
-    cursor: "pointer",
+    cursor: "default",
   },
   ".cm-foldPlaceholder.cm-foldCompact": { color: "var(--fg-editor)", padding: "0", margin: "0" },
   ".cm-foldPlaceholder:hover": { backgroundColor: "color-mix(in srgb, var(--fg-muted) 24%, transparent)" },
@@ -462,6 +466,9 @@ export const openideaTheme = EditorView.theme({
   // their own `max-height` + `overflow` for the space they get when not squeezed.
   ".cm-tooltip.cm-tooltip-hover": { display: "flex", flexDirection: "column" },
   ".cm-tooltip-hover > .cm-tooltip-section": { minHeight: 0, flexShrink: 1 },
+  // CodeMirror's light base theme hardcodes a `#bbb` top border here; stacked sections
+  // separate with the popup border, like every other divider in the app.
+  ".cm-tooltip-hover > .cm-tooltip-section:not(:first-child)": { borderTop: "1px solid var(--border-popup)" },
   ".cm-tooltip .cm-tooltip-arrow:before": {
     borderTopColor: "var(--border-popup)",
     borderBottomColor: "var(--border-popup)",
@@ -482,7 +489,7 @@ export const openideaTheme = EditorView.theme({
     borderBottom: "1px solid var(--editor-gutter-border)",
     boxShadow: "0 3px 6px -2px color-mix(in srgb, var(--fg-strong) 12%, transparent)",
     overflow: "hidden",
-    cursor: "pointer",
+    cursor: "default",
   },
   ".cm-openidea-stickyLine": { display: "flex", whiteSpace: "pre" },
   ".cm-openidea-stickyLine:hover": { backgroundColor: "var(--editor-caret-row)" },

@@ -1994,9 +1994,40 @@ fn outgoing_commits_follow_the_push_target_and_its_fetch_refspec() {
     assert!(repo.branch_info().unwrap().outgoing.is_none());
     fx.git(&["config", "--replace-all", "remote.fork.fetch", fetch]);
     let alternate = fx.tmp.path().join("different-push-endpoint.git");
+    // A different or an extra push URL (a mirror) still pushes the branch the tracking ref follows
+    // (#11221); only Push's remote check leaves the fetch ref out.
     fx.git(&["remote", "set-url", "--push", "fork", alternate.to_str().unwrap()]);
-    assert!(repo.branch_info().unwrap().outgoing.is_none());
+    assert_eq!(repo.branch_info().unwrap().outgoing.as_ref(), Some(&outgoing));
+    let selection = repo.default_push_target(Some("main")).unwrap().unwrap().selection;
+    assert_eq!((&*selection.remote, &*selection.target), ("fork", "review/main"));
     assert!(repo.inspect_push(&selection, false, &cancel).unwrap().remote_tip.is_none());
+    let fork_url = fx.git(&["remote", "get-url", "fork"]);
+    fx.git(&["remote", "set-url", "--push", "fork", &fork_url]);
+    fx.git(&["remote", "set-url", "--add", "--push", "fork", alternate.to_str().unwrap()]);
+    assert_eq!(repo.branch_info().unwrap().outgoing.as_ref(), Some(&outgoing));
+    assert_eq!(repo.branches().unwrap().iter().find(|b| b.current).unwrap().outgoing.as_ref(), Some(&outgoing));
+    assert!(repo.inspect_push(&selection, false, &cancel).unwrap().remote_tip.is_none());
+}
+
+#[test]
+fn push_keeps_the_upstream_when_the_remote_also_pushes_to_a_mirror() {
+    let (fx, _) = Fixture::with_origin();
+    fx.git(&["push", "-q", "origin", "main:refs/heads/review"]);
+    fx.git(&["fetch", "-q", "origin"]);
+    fx.git(&["switch", "-q", "-c", "topic", "--track", "origin/review"]);
+    fx.write("t.txt", "topic\n");
+    fx.commit_all("Topic work");
+    let origin_url = fx.git(&["remote", "get-url", "origin"]);
+    let mirror = fx.tmp.path().join("mirror.git");
+    git_in(fx.tmp.path(), &["init", "-q", "--bare", mirror.to_str().unwrap()]);
+    fx.git(&["remote", "set-url", "--add", "--push", "origin", &origin_url]);
+    fx.git(&["remote", "set-url", "--add", "--push", "origin", mirror.to_str().unwrap()]);
+    let repo = fx.repo();
+
+    let selection = repo.default_push_target(Some("topic")).unwrap().unwrap().selection;
+    assert_eq!((&*selection.remote, &*selection.target), ("origin", "review"));
+    let outgoing = repo.branch_info().unwrap().outgoing.unwrap();
+    assert_eq!((&*outgoing.remote, &*outgoing.branch, outgoing.count), ("origin", "review", 1));
 }
 
 #[test]
@@ -2458,6 +2489,37 @@ fn check_incoming_refs_reads_the_remote_without_fetching_objects_or_tracking_ref
 }
 
 #[test]
+fn background_fetch_leaves_auto_maintenance_to_manual_fetch() {
+    use ide_core::workflow_settings::FetchTagsMode::Auto;
+
+    let (fx, bare) = Fixture::with_origin();
+    fx.push_from_other(&bare, "incoming.txt", "incoming\n");
+    // Make automatic maintenance observable and synchronous, even in this tiny repository.
+    for (key, value) in [
+        ("maintenance.auto", "true"),
+        ("maintenance.autoDetach", "false"),
+        ("gc.autoDetach", "false"),
+        ("maintenance.gc.enabled", "false"),
+        ("maintenance.loose-objects.enabled", "true"),
+        ("maintenance.loose-objects.auto", "1"),
+        ("fetch.unpackLimit", "100"),
+    ] {
+        fx.git(&["config", key, value]);
+    }
+    let no_packs = || fx.git(&["count-objects", "-v"]).lines().any(|line| line == "packs: 0");
+    let repo = fx.repo();
+    let (cancel, out) = quiet();
+    let fetched = repo.fetch_in_background(&[], &cancel, &out).unwrap();
+    assert!(fetched.remotes[0].error.is_none());
+    assert_eq!(fx.git(&["rev-parse", "origin/main"]), git_in(&bare, &["rev-parse", "main"]));
+    assert!(no_packs(), "background fetch unexpectedly packed loose objects");
+
+    let manual = repo.fetch_report(None, Auto, &cancel, &out).unwrap();
+    assert!(manual.remotes[0].error.is_none());
+    assert!(!no_packs(), "manual fetch should still run configured maintenance");
+}
+
+#[test]
 fn fetch_report_keeps_prunes_from_the_remotes_that_succeeded() {
     use ide_core::workflow_settings::FetchTagsMode::{Auto, Sync};
 
@@ -2647,6 +2709,34 @@ fn clear_stashes_keeps_working_tree_and_index() {
     assert!(repo.stashes().unwrap().is_empty());
     assert_eq!(fx.read("a.txt"), "unstaged\n");
     assert_eq!(fx.git(&["show", ":a.txt"]), "staged");
+}
+
+#[test]
+fn comparison_patch_uses_the_selected_revision_and_working_tree_in_either_direction() {
+    let fx = Fixture::new();
+    fx.write("old.txt", "branch\n");
+    fx.write("other.txt", "unchanged\n");
+    let branch = fx.commit_all("branch");
+    fx.write("old.txt", "head\n");
+    fx.commit_all("head");
+    fx.git(&["mv", "old.txt", "new.txt"]);
+    fx.write("new.txt", "branch\n");
+    fx.write("other.txt", "unselected\n");
+
+    let repo = fx.repo();
+    let paths = [PathBuf::from("old.txt"), PathBuf::from("new.txt")];
+    let patch = repo.create_comparison_patch(Some(&branch), None, &paths).unwrap();
+    assert!(patch.contains("rename from old.txt\nrename to new.txt"), "{patch}");
+    assert!(!patch.contains("other.txt"));
+    let reverse = repo.create_comparison_patch(None, Some(&branch), &paths).unwrap();
+    assert!(reverse.contains("rename from new.txt\nrename to old.txt"), "{reverse}");
+    assert_eq!(fx.git(&["show", ":new.txt"]), "head");
+    assert!(repo.create_comparison_patch(None, None, &paths).is_err());
+
+    fx.write("extra.txt", "untracked\n");
+    let extra = repo.create_comparison_patch(Some(&branch), None, &[PathBuf::from("extra.txt")]).unwrap();
+    assert!(extra.contains("+untracked"), "{extra}");
+    assert!(fx.git(&["ls-files", "extra.txt"]).is_empty());
 }
 
 #[test]

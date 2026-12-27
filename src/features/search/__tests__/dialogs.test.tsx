@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { deferred } from "@/test/deferred";
 import { registerAction } from "@/platform/actions";
 import { clearContext, getContext, setContext, type ContextKeys } from "@/platform/context";
 import { useProject } from "@/platform/project";
@@ -35,6 +36,12 @@ vi.mock("../common/open", async (orig) => ({
   openLocation: vi.fn(async () => {}),
 }));
 
+const writeClipboardText = vi.hoisted(() => vi.fn(async (_text: string) => {}));
+vi.mock("@/platform/clipboard", async (orig) => ({
+  ...(await orig<typeof import("@/platform/clipboard")>()),
+  writeClipboardText,
+}));
+
 vi.mock("../everywhere/deps", async (orig) => {
   const { ipcDeps } = await orig<typeof import("../everywhere/deps")>();
   return {
@@ -42,6 +49,9 @@ vi.mock("../everywhere/deps", async (orig) => {
     loadLanguages: async () => [
       { id: "kotlin", name: "Kotlin", extensions: ["kt"] },
       { id: "markdown", name: "Markdown", extensions: ["md"] },
+      { id: "plaintext", name: "Plain Text", extensions: ["txt"] },
+      { id: "cmake", name: "CMake", extensions: ["cmake"], filenames: ["CMakeLists.txt"] },
+      { id: "gomod", name: "Go Module", extensions: [], filenames: ["go.mod"] },
     ],
   };
 });
@@ -134,6 +144,20 @@ describe("Search Everywhere dialog", () => {
     expect(useSearchEverywhere.getState().open).toBe(false);
     expect(run).toHaveBeenCalled();
     dispose();
+  });
+
+  it("copies the result of an arithmetic query on Enter, without waiting for the other sources", async () => {
+    findFiles = () => new Promise(() => {});
+    writeClipboardText.mockClear();
+    render(<SearchEverywhereOverlay />);
+    act(() => showSearchEverywhere("all"));
+    const input = screen.getByLabelText("Search query");
+    fireEvent.change(input, { target: { value: "6 * 7" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(writeClipboardText).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(writeClipboardText.mock.calls).toEqual([["42"]]));
+    expect(useSearchEverywhere.getState().open).toBe(false);
+    expect(searchHistory("all")[0]).toBe("6 * 7");
   });
 
   it("passes the Text tab's query to Find in Files as typed, port included", async () => {
@@ -430,6 +454,44 @@ describe("Search Everywhere dialog", () => {
     );
   });
 
+  it("filters Files recognised by their name, and by the project's File Types", async () => {
+    const settings = useProject.getState().settings;
+    findFiles = async () =>
+      ["CMakeLists.txt", "go.mod", "notes.txt", "order.txt"].map((name) => ({
+        path: `/p/${name}`,
+        relPath: name,
+        score: 1,
+        indices: [],
+      }));
+    const results = () => document.getElementById("se-results")!.textContent;
+    useProject.setState({ settings: { files: { fileTypes: { cmake: { patterns: ["notes.txt"] } } } } as never });
+    try {
+      render(<SearchEverywhereOverlay />);
+      act(() => showSearchEverywhere("files", { query: "o" }));
+      await tick();
+      fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+      await tick();
+      fireEvent.click(screen.getByLabelText("CMake"));
+      await tick();
+      expect(results()).not.toContain("CMakeLists.txt");
+      fireEvent.click(screen.getByLabelText("Go Module"));
+      await tick();
+      expect(results()).not.toContain("go.mod");
+      expect(results()).not.toContain("notes.txt");
+      expect(results()).toContain("order.txt");
+      act(() => useProject.setState({ settings: { files: {} } as never }));
+      await tick();
+      expect(results()).toContain("notes.txt");
+    } finally {
+      act(() => {
+        useProject.setState({ settings });
+        useSearchEverywhere.setState({
+          filters: { ...useSearchEverywhere.getState().filters, files: { languages: [] } },
+        });
+      });
+    }
+  });
+
   it("searches everywhere when nothing is found in the project", async () => {
     render(<SearchEverywhereOverlay />);
     act(() => showSearchEverywhere("symbols", { query: "zzz" }));
@@ -461,6 +523,53 @@ function clickOption(index: number, modifiers = {}) {
   fireEvent.mouseDown(row, modifiers);
   fireEvent.click(row, modifiers);
 }
+
+describe("Search Everywhere streaming results", () => {
+  it("opens the first visible file on Enter while workspace symbols are pending", async () => {
+    workspaceSymbols = () => new Promise(() => {});
+    render(<SearchEverywhereOverlay />);
+    act(() => showSearchEverywhere("all", { query: "" }));
+    const input = screen.getByLabelText("Search query");
+    fireEvent.change(input, { target: { value: "OrderController" } });
+    await tick();
+    expect(selectedOptions()[0]).toHaveTextContent("OrderController.kt");
+    fireEvent.keyDown(input, { key: "Enter" });
+    await tick();
+    expect(openLocation).toHaveBeenCalledExactlyOnceWith("/p/src/OrderController.kt", null, { side: false });
+  });
+
+  it("waits when the visible file still belongs to the previous query", async () => {
+    const next = deferred<Awaited<ReturnType<typeof findFiles>>>();
+    const input = await showDuplicateFiles();
+    findFiles = () => next.promise;
+    fireEvent.change(input, { target: { value: "Order" } });
+    await tick();
+    expect(selectedOptions()[0]).toHaveTextContent("index.ts");
+    fireEvent.keyDown(input, { key: "Enter" });
+    await tick();
+    expect(openLocation).not.toHaveBeenCalled();
+    await act(async () => next.resolve(await defaultFindFiles("Order", 1)));
+    await tick();
+    expect(openLocation).toHaveBeenCalledExactlyOnceWith("/p/src/OrderController.kt", null, { side: false });
+  });
+
+  it("keeps the keyboard selection when a better match arrives above it", async () => {
+    const late = deferred<Awaited<ReturnType<typeof settings>>>();
+    settings = () => late.promise;
+    findFiles = async () => duplicateFiles;
+    render(<SearchEverywhereOverlay />);
+    act(() => showSearchEverywhere("all", { query: "index" }));
+    await tick();
+    const input = screen.getByLabelText("Search query");
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    expect(selectedOptions()).toEqual([resultOptions()[1]]);
+    await act(async () => late.resolve([{ pageId: "editor", title: "Index", path: ["Editor"] }]));
+    expect(selectedOptions()).toEqual([resultOptions()[2]]);
+    fireEvent.keyDown(input, { key: "Enter" });
+    await tick();
+    expect(openLocation).toHaveBeenCalledExactlyOnceWith("/p/two/index.ts", null, { side: false });
+  });
+});
 
 describe("Search Everywhere result actions", () => {
   it.each(["keyboard", "right click"] as const)("selects a file in the Project view from the %s menu", async (how) => {
@@ -879,7 +988,7 @@ describe("Recent Files window chrome", () => {
     fireEvent.pointerDown(header, { button: 0, clientX: 10, clientY: 10 });
     fireEvent.pointerMove(window, { buttons: 1, clientX: 60, clientY: 40 });
     fireEvent.pointerUp(window);
-    expect(dialog.style.translate).not.toBe("");
+    expect([dialog.style.left, dialog.style.top]).toEqual(["80px", "30px"]);
 
     fireEvent.pointerDown(screen.getByRole("separator", { name: "Resize" }), {
       button: 0,
@@ -990,6 +1099,28 @@ describe("Find in Files dialog", () => {
       useKeymap.setState({ preset: previous.preset });
     }
   });
+});
+
+it("answers the Actions tab immediately instead of waiting for the debounce", async () => {
+  const dispose = registerAction({
+    id: "test.immediate",
+    title: "Order Immediate",
+    category: "Test",
+    run: () => {},
+  });
+  try {
+    render(<SearchEverywhereOverlay />);
+    act(() => showSearchEverywhere("actions"));
+    await act(async () => {});
+    const input = screen.getByRole("combobox", { name: "Search query" });
+    fireEvent.change(input, { target: { value: "ord imm" } });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(document.getElementById("se-results")!.textContent).toContain("Order Immediate");
+  } finally {
+    act(dispose);
+  }
 });
 
 it("restarts a custom query restored before its debounce expires", async () => {

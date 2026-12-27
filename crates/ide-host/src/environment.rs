@@ -379,15 +379,16 @@ pub(crate) fn run_command(
         return Err("cancelled".into());
     }
     let program = command.get_program().to_string_lossy().into_owned();
-    command
-        .current_dir(root)
-        .envs(ide_core::process::shell_env())
+    command.current_dir(root).envs(ide_core::process::shell_env());
+    ide_core::process::prepare_tool(&mut command, Some(cancel))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = ide_core::process::prepare(ide_core::process::own_group(&mut command))
-        .spawn()
-        .map_err(|e| format!("cannot start {program}: {e}"))?;
+    if cancel.is_cancelled() {
+        return Err("cancelled".into());
+    }
+    let mut child =
+        ide_core::process::own_group(&mut command).spawn().map_err(|e| format!("cannot start {program}: {e}"))?;
     let started = Instant::now();
     let (tx, rx) = std::sync::mpsc::sync_channel::<String>(64);
     let pipes: [Option<Box<dyn Read + Send>>; 2] = [
@@ -547,7 +548,7 @@ mod tests {
         let events = run(LifecycleCommand::Shell("pwd > shell.txt; echo done".into()), root);
         assert!(failure(&events).is_none(), "{events:?}");
         let pwd = std::fs::read_to_string(root.join("shell.txt")).unwrap();
-        assert_eq!(dunce::canonicalize(pwd.trim()).unwrap(), dunce::canonicalize(root).unwrap());
+        assert_eq!(ide_core::canonicalize(pwd.trim()).unwrap(), ide_core::canonicalize(root).unwrap());
         let messages: Vec<_> = events
             .iter()
             .filter_map(|e| match e {
