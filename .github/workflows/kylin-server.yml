@@ -76,6 +76,13 @@ jobs:
       # No LTO, as in `Kylin build`: rustc's thin-LTO merge is the phase that
       # outgrows the arm64 runner's memory, and mold cannot help before it.
       CARGO_PROFILE_RELEASE_LTO: "false"
+      # Without LTO the single codegen unit the release profile asks for
+      # leaves each large crate to one thread with its whole optimized IR in
+      # memory; v0.1.63's arm64 job died in that step after 1h43m with its
+      # logs (the same sudden VM loss as the LTO runs). Splitting codegen
+      # across units keeps the same optimization level while letting rustc
+      # use the runner's cores and hold less per thread.
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     strategy:
       fail-fast: false
       matrix:
