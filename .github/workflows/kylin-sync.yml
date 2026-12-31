@@ -17,9 +17,12 @@ name: Kylin sync
 #
 # kylin only adds files; it does not edit upstream's, apart from the short
 # `install_venv` change in `crates/ide-tools/src/lib.rs`. That is why a merge is
-# normally clean. If upstream ever rewrites a file kylin does change, the merge
-# step keeps upstream's version and replays kylin's change as a patch, and stops
-# with the file named when that no longer applies, rather than dropping either.
+# normally clean. If upstream rewrites a file kylin does change, the merge step
+# keeps upstream's version and replays kylin's own change as a patch. When that
+# replay no longer applies, the workflow installs OpenCode and runs a free
+# model in auto-approve mode to resolve the conflicted merge, then verifies the
+# result before committing and pushing anything. The free model needs no API
+# key secret.
 #
 # Scheduled workflows run from the default branch, which is why this file also
 # lives on `main`; it checks out `kylin` itself.
@@ -51,6 +54,7 @@ jobs:
   sync:
     name: Sync upstream tag
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - name: Check the token
         env:
@@ -87,6 +91,7 @@ jobs:
           echo "picked $tag"
 
       - name: Merge it into kylin
+        id: merge
         run: |
           set -euo pipefail
           tag='${{ steps.pick.outputs.tag }}'
@@ -96,42 +101,196 @@ jobs:
             echo "kylin already contains $tag"
             exit 0
           fi
-          if git merge --no-edit "$tag"; then
+
+          fallback_to_opencode() {
+            echo "::warning::$1; leaving the merge for OpenCode"
+            git merge --abort || true
+            echo "needs_opencode=true" >> "$GITHUB_OUTPUT"
             exit 0
-          fi
-          # A conflict means upstream rewrote a file kylin also carries. Keep
-          # upstream's version and replay kylin's own change as a patch, so
-          # neither side is dropped silently. If the patch no longer applies the
-          # run stops and names the file instead of committing a broken branch.
-          merge_base=$(git merge-base HEAD MERGE_HEAD)
-          patch=$(mktemp)
-          take_upstream() {
-            if ! git checkout --theirs -- "$1" 2>/dev/null; then
-              echo "::error::$1 was deleted on one side; merge $tag into kylin by hand"
-              git merge --abort
+          }
+
+          if ! git merge --no-edit "$tag"; then
+            if [ -z "$(git diff --name-only --diff-filter=U)" ]; then
+              echo "::error::merge of $tag failed without conflicts"
+              git merge --abort || true
               exit 1
             fi
-          }
-          for file in $(git diff --name-only --diff-filter=U); do
-            if git diff --quiet "$merge_base" HEAD -- "$file"; then
-              echo "keeping upstream's $file (kylin does not change it)"
-              take_upstream "$file"
+
+            # A conflict means upstream rewrote a file kylin also carries. Keep
+            # upstream's version and replay kylin's own change as a patch, so
+            # neither side is dropped silently. Replay only the changes kylin
+            # made since the previous upstream tag it contains, not changes
+            # from an older upstream tag line that diverged from this one.
+            merge_base=$(git merge-base HEAD MERGE_HEAD)
+            kylin_base=$(git tag --merged HEAD --list 'v*' \
+              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+              | sort -V | tail -1 || true)
+            if [ -z "$kylin_base" ]; then kylin_base=$merge_base; fi
+            echo "replaying kylin changes since $kylin_base"
+            patch=$(mktemp)
+
+            for file in $(git diff --name-only --diff-filter=U); do
+              if git diff --quiet "$kylin_base" HEAD -- "$file"; then
+                echo "keeping upstream's $file (kylin does not change it)"
+                if ! git checkout --theirs -- "$file" 2>/dev/null; then
+                  fallback_to_opencode "$file was deleted on one side"
+                fi
+                git add -- "$file"
+                continue
+              fi
+
+              git diff "$kylin_base" HEAD -- "$file" > "$patch"
+              if ! git checkout --theirs -- "$file" 2>/dev/null; then
+                fallback_to_opencode "$file was deleted on one side and cannot be replayed"
+              fi
               git add -- "$file"
-              continue
+              if git apply --3way "$patch" >/dev/null 2>&1; then
+                git add -- "$file"
+                echo "replayed the kylin change to $file"
+              else
+                fallback_to_opencode "the kylin change to $file cannot be replayed automatically"
+              fi
+            done
+            git commit --no-edit
+          fi
+
+      - name: Resolve conflicts with OpenCode
+        if: steps.merge.outputs.needs_opencode == 'true'
+        env:
+          UPSTREAM_TAG: ${{ steps.pick.outputs.tag }}
+          OPENCODE_MODEL: opencode/deepseek-v4.1-flash-free
+        run: |
+          set -euo pipefail
+          tag="$UPSTREAM_TAG"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # The deterministic replay aborted its merge. Recreate the conflict
+          # state so OpenCode sees the same merge kylin would have made.
+          set +e
+          git merge --no-commit --no-edit "$tag"
+          merge_status=$?
+          set -e
+          if [ "$merge_status" -ne 1 ] || [ -z "$(git diff --name-only --diff-filter=U)" ]; then
+            echo "::error::could not recreate a conflicted merge of $tag (exit $merge_status)"
+            git merge --abort || true
+            exit 1
+          fi
+
+          curl -fsSL https://opencode.ai/v2/install | bash -s -- --no-modify-path
+          export PATH="$HOME/.opencode/bin:$PATH"
+          opencode --version
+
+          model="$OPENCODE_MODEL"
+          if [ -z "$model" ] || ! opencode models --standalone 2>/dev/null | grep -Fxq "$model"; then
+            echo "::warning::$model is unavailable; selecting a free OpenCode model"
+            model=$(opencode models --standalone 2>/dev/null \
+              | grep -E '^opencode/(.*-free|big-pickle)$' \
+              | head -1 || true)
+          fi
+          if [ -z "$model" ]; then
+            echo "::error::no free OpenCode model is available"
+            git merge --abort || true
+            exit 1
+          fi
+          echo "resolving conflicts with $model"
+
+          prompt=$(cat <<EOF
+          Resolve the in-progress git merge of upstream tag $tag into the kylin branch.
+
+          vincentchen/openidea keeps kylin equal to the newest upstream release tag plus its own additions. Resolve every conflict as follows:
+          - For every file upstream owns, keep upstream $tag's version. Do not drop, revert, or rewrite upstream changes (including Cargo.lock and version files).
+          - Preserve these kylin-only paths exactly from the current kylin branch: .github/workflows/kylin.yml, .github/workflows/kylin-server.yml, .github/workflows/kylin-sync.yml, crates/ide-host/src/bin/openidea-install-tools.rs, and scripts/kylin/.
+          - In crates/ide-tools/src/lib.rs, start from upstream $tag's version and re-apply the kylin install_venv fallback: inside install_venv, under the uv branch, use
+                // With no project SDK, the interpreter found on PATH — for the
+                // offline pack, the bundled runtime. \`uv venv\` otherwise prefers
+                // its own managed Python over the PATH one.
+                let interpreter = self.runtime_commands.get("python").cloned().or_else(|| self.python());
+                if let Some(python) = interpreter {
+            instead of the upstream check on self.runtime_commands.get("python").
+          - Leave no unmerged paths and no conflict markers. Run git add -A when done.
+          - Do not commit, push, tag, abort the merge, or modify kylin-only files.
+          EOF
+          )
+
+          timeout 30m opencode run --standalone --auto --model "$model" "$prompt"
+
+      - name: Verify and commit OpenCode's merge
+        if: steps.merge.outputs.needs_opencode == 'true'
+        env:
+          UPSTREAM_TAG: ${{ steps.pick.outputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="$UPSTREAM_TAG"
+
+          if git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+            if [ -n "$(git diff --name-only --diff-filter=U)" ]; then
+              echo "::error::OpenCode left unresolved conflicts:"
+              git diff --name-only --diff-filter=U
+              exit 1
             fi
-            git diff "$merge_base" HEAD -- "$file" > "$patch"
-            take_upstream "$file"
-            git add -- "$file"
-            if git apply --3way "$patch" >/dev/null 2>&1; then
-              git add -- "$file"
-              echo "replayed the kylin change to $file"
-            else
-              echo "::error::the kylin change to $file cannot be replayed automatically; merge $tag into kylin by hand"
-              git merge --abort
+            git add -A
+            git commit --no-edit
+          else
+            if ! git merge-base --is-ancestor "$tag" HEAD; then
+              echo "::error::merge was aborted or committed without $tag"
+              exit 1
+            fi
+            if [ "$(git rev-list --parents -n1 HEAD | wc -w)" -lt 3 ]; then
+              echo "::error::OpenCode did not create a merge commit for $tag"
+              exit 1
+            fi
+            if [ -n "$(git status --porcelain)" ]; then
+              echo "::error::working tree is not clean after OpenCode's commit"
+              git status --short
+              exit 1
+            fi
+          fi
+
+          if git grep -n -E '^(<<<<<<< |>>>>>>> )' -- .; then
+            echo "::error::conflict markers remain after OpenCode resolution"
+            exit 1
+          fi
+
+          kylin_paths=(
+            .github/workflows/kylin.yml
+            .github/workflows/kylin-server.yml
+            .github/workflows/kylin-sync.yml
+            crates/ide-host/src/bin/openidea-install-tools.rs
+            scripts/kylin
+          )
+          for path in "${kylin_paths[@]}"; do
+            if [ -z "$(git ls-tree -r --name-only HEAD -- "$path")" ]; then
+              echo "::error::kylin-only path $path was dropped"
               exit 1
             fi
           done
-          git commit --no-edit
+
+          base=$(git rev-parse HEAD^1)
+          if ! git diff --quiet "$base" HEAD -- "${kylin_paths[@]}"; then
+            echo "::error::OpenCode modified kylin-only files; expected them to stay identical to the previous kylin commit"
+            git diff --stat "$base" HEAD -- "${kylin_paths[@]}"
+            exit 1
+          fi
+
+          if ! grep -Fq 'let interpreter = self.runtime_commands.get("python").cloned().or_else(|| self.python());' crates/ide-tools/src/lib.rs; then
+            echo "::error::kylin install_venv fallback was dropped from crates/ide-tools/src/lib.rs"
+            exit 1
+          fi
+
+          unexpected=$(git diff --name-only "$tag" HEAD -- . \
+            ':(exclude).github/workflows/kylin.yml' \
+            ':(exclude).github/workflows/kylin-server.yml' \
+            ':(exclude).github/workflows/kylin-sync.yml' \
+            ':(exclude)crates/ide-host/src/bin/openidea-install-tools.rs' \
+            ':(exclude)crates/ide-tools/src/lib.rs' \
+            ':(exclude)scripts/kylin')
+          if [ -n "$unexpected" ]; then
+            echo "::error::merge result differs from upstream $tag in files kylin must not change:"
+            echo "$unexpected"
+            exit 1
+          fi
+          echo "verified kylin is $tag plus its own files and install_venv fallback"
 
       - name: Check whether the desktop version is already published
         id: version
