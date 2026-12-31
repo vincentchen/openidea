@@ -14,6 +14,15 @@ import {
   projectViewExpanded,
   providePluginTestParser,
   providePluginTestSelector,
+  notifications,
+  maybeAgentsService,
+  maybeCommitService,
+  maybeDatabaseService,
+  maybeEditorService,
+  maybeHttpClientEnvironmentService,
+  notifyMergeResolved,
+  onHttpEnvironmentChanged,
+  registerStatusItem,
 } from "@/workbench/contributions";
 import {
   contentTabData,
@@ -41,6 +50,7 @@ import type {
   WorkbenchEvent,
 } from "@/bindings";
 import { useRef, useState } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { EditorSelection } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { setPluginDecorations } from "./decorations";
@@ -50,7 +60,7 @@ import { openPopup } from "@/editor/lsp/popupStore";
 import { executeAction, executeActionOrThrow, getAction, onActionExecuted } from "@/platform/actions";
 import { clearContext, setContext, type ContextValue } from "@/platform/context";
 import { callDesktop, isTauri, onIdeEvent, type InputMethodState } from "@/platform/ipc";
-import { onLocalDiagnostics } from "@/platform/localDiagnostics";
+import { onLocalDiagnosticsBatch } from "@/platform/localDiagnostics";
 import { isOpenable, openExternalUrl } from "@/platform/openUrl";
 import { tx, VerbatimTextContext } from "@/platform/i18n";
 import { useProject } from "@/platform/project";
@@ -59,28 +69,18 @@ import { ipcPath } from "@/platform/paths";
 import { shortcutLabel } from "@/platform/keymap";
 import { BarButton } from "@/ui/BarButton";
 import { Icon, Menu, type MenuItem } from "@/ui";
-import {
-  notifications,
-  maybeAgentsService,
-  maybeCommitService,
-  maybeDatabaseService,
-  maybeEditorService,
-  maybeHttpClientEnvironmentService,
-  notifyMergeResolved,
-  onHttpEnvironmentChanged,
-  registerStatusItem,
-} from "@/workbench/contributions";
 import { pickItems, promptInput } from "@/workbench/inputDialogs";
 import { openRevisionComparison } from "@/workbench/gitActions";
 import { ask, confirm } from "@/workbench/messages";
 import { removeTask, upsertTask, useTasks } from "@/workbench/tasks";
 import { editorContext } from "./editorContext";
 import { pluginsBackend } from "./backend";
-import { askPluginPermission } from "./permissionPrompt";
+import { trackSemanticContext } from "./semanticContext";
+import { askPluginPermission, confirmProgramChange } from "./permissionPrompt";
 import { confirmRemoteClipboardRead, confirmRemoteCopy, confirmRemoteOpen } from "./remoteAsk";
 import { usePluginT } from "./pluginText";
 import { setPluginOutput } from "./views/outputStore";
-import { PLUGIN_LOG_EDITOR_KIND } from "./views/logEditor";
+import { PLUGIN_LOG_EDITOR_KIND } from "./views/logEditorKind";
 import type { PluginLogEditorData } from "./views/logTab";
 import {
   PLUGIN_WEB_TAB_EDITOR_KIND,
@@ -462,6 +462,7 @@ const INPUT_METHOD_POLL_MS = 250;
 const MAX_PROBLEMS_PATHS = 256;
 
 let wanted = new Set<EventKind>();
+let semantic: ReturnType<typeof trackSemanticContext> | null = null;
 let queue: WorkbenchEvent[] = [];
 let postTimer: ReturnType<typeof setTimeout> | null = null;
 let postDue = 0;
@@ -512,6 +513,7 @@ export function refreshEventKinds() {
     .eventKinds()
     .then((kinds) => {
       wanted = new Set(kinds);
+      semantic?.wanted(wanted.has("editor-context-changed"));
       if (wanted.has("settings-changed")) post({ kind: "settingsChanged", value: [] });
       // A plugin that just subscribed learns the folders already open.
       postProjectTreeExpanded(projectViewExpanded());
@@ -521,6 +523,7 @@ export function refreshEventKinds() {
           post({ kind: "httpEnvironmentChanged", value: { path, environment: environment ?? null } });
         }
       }
+      if (document.hasFocus()) postWindowFocused();
       syncInputMethodWatch(true);
     })
     .catch(() => {});
@@ -541,6 +544,7 @@ function post(event: WorkbenchEvent) {
     event.kind === "projectTreeExpanded" ||
     event.kind === "inputModeChanged" ||
     event.kind === "inputMethodChanged" ||
+    event.kind === "windowFocused" ||
     event.kind === "httpEnvironmentChanged"
   ) {
     queue.push(event);
@@ -567,6 +571,11 @@ function post(event: WorkbenchEvent) {
 function postProjectTreeExpanded(paths: readonly string[]) {
   if (!wanted.has("project-tree-expanded") || !paths.length) return;
   post({ kind: "projectTreeExpanded", value: [...paths] });
+}
+
+/** This window has the focus. The host drops repeats, which only it can tell across windows. */
+function postWindowFocused() {
+  if (wanted.has("window-focused")) post({ kind: "windowFocused" });
 }
 
 function sameInputMethod(a: InputMethodState | null, b: InputMethodState): boolean {
@@ -623,16 +632,27 @@ function syncInputMethodWatch(announce = false) {
 
 /** Reports the events plugins subscribed to: files opened and saved, actions run, repositories changed. */
 function trackWorkbenchEvents(): () => void {
+  const context = trackSemanticContext((events) => pluginsBackend().postEvents(events));
+  semantic = context;
   refreshEventKinds();
+  const onWindowBlur = () => context.windowFocus(false);
   const onWindowFocus = () => {
+    context.windowFocus(true);
     if (inputMethodTimer) void pollInputMethod();
+    postWindowFocused();
   };
   window.addEventListener("focus", onWindowFocus);
+  window.addEventListener("blur", onWindowBlur);
+  // Returning to a window whose focus is inside a plugin's frame sends the page no `focus` event.
+  const offNativeFocus = isTauri()
+    ? getCurrentWindow().onFocusChanged(({ payload }) => payload && postWindowFocused())
+    : null;
   const offActive = useEditorRegistry.subscribe((s, prev) => {
     if (s.active !== prev.active) invalidateCaret();
   });
   const offProject = useProject.subscribe((s, prev) => {
     if (s.project !== prev.project) invalidateCaret();
+    if (s.project?.root !== prev.project?.root) context.reset();
   });
   const offEditor = onEditorEvent((e) => {
     if (e.type === "docClosed" && e.doc === pendingCaret?.doc) invalidateCaret();
@@ -704,12 +724,14 @@ function trackWorkbenchEvents(): () => void {
     else post(event);
   };
   const offProblems = onIdeEvent("diagnostics", (e) => problemsChanged(e.path));
-  const offLocalProblems = onLocalDiagnostics((path) => problemsChanged(path));
+  const offLocalProblems = onLocalDiagnosticsBatch((path) => problemsChanged(path));
   const offHttpEnv = onHttpEnvironmentChanged((path, environment) => {
     if (!wanted.has("http-environment-changed")) return;
     post({ kind: "httpEnvironmentChanged", value: { path, environment } });
   });
   return () => {
+    if (semantic === context) semantic = null;
+    context.dispose();
     offEditor();
     offActive();
     offProject();
@@ -720,6 +742,8 @@ function trackWorkbenchEvents(): () => void {
     offLocalProblems();
     offHttpEnv();
     window.removeEventListener("focus", onWindowFocus);
+    window.removeEventListener("blur", onWindowBlur);
+    void offNativeFocus?.then((off) => off());
     stopInputMethodWatch();
     if (postTimer) clearTimeout(postTimer);
     postTimer = null;
@@ -837,6 +861,7 @@ async function askUser(
       return result.button === "ok" ? [] : null;
     }
     case "netPermission":
+    case "programChanged":
     case "programPermission":
       return askPluginPermission(pluginId, prompt, signal);
   }
@@ -909,6 +934,22 @@ async function answerClipboard(requestId: string, pluginId: string) {
     .catch(() => {});
 }
 
+/** IDE actions taking a structured argument; plugins pass it as a JSON object string. */
+const JSON_ARG_ACTIONS: Record<string, true> = {
+  "find.inPath": true,
+  "find.replaceInPath": true,
+};
+
+function actionArgument(id: string, arg: unknown): unknown {
+  if (typeof arg !== "string" || !JSON_ARG_ACTIONS[id]) return arg;
+  try {
+    const parsed: unknown = JSON.parse(arg);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : arg;
+  } catch {
+    return arg;
+  }
+}
+
 async function answerCommand(e: Extract<PluginEvent, { type: "executeCommand" }>) {
   let answer: CommandAnswer;
   try {
@@ -927,7 +968,7 @@ async function answerCommand(e: Extract<PluginEvent, { type: "executeCommand" }>
       );
       answer = { kind: "value", value };
     } else if (getAction(e.id)) {
-      await executeActionOrThrow(e.id, e.arg);
+      await executeActionOrThrow(e.id, actionArgument(e.id, e.arg));
       answer = { kind: "value", value: null };
     } else answer = { kind: "notFound" };
   } catch (error) {
@@ -1004,7 +1045,8 @@ function anchoredPick(
         detail: item.description ?? undefined,
         run: () => finish([item.key]),
       })),
-      onClose: () => finish(null),
+      // A chosen row closes the popup before it runs, so let `run` answer first.
+      onClose: () => queueMicrotask(() => finish(null)),
     });
   });
 }
@@ -1356,10 +1398,59 @@ function refreshOnProjectChange(): () => void {
   });
 }
 
+function watchServerPrograms() {
+  const seen = new Map<string, string>();
+  const controller = new AbortController();
+  const { signal } = controller;
+  const off = onIdeEvent("pluginServerLaunchFailed", async ({ pluginId, program }) => {
+    const backend = pluginsBackend();
+    const key = JSON.stringify([pluginId, program]);
+    try {
+      const file = await backend.program(pluginId, program, "global");
+      if (signal.aborted || file?.kind !== "changed" || seen.get(key) === file.revision) return;
+      seen.set(key, file.revision);
+      const name = usePlugins.getState().plugins.find((p) => p.id === pluginId)?.name ?? pluginId;
+      notifications().notify({
+        group: "plugins",
+        level: "warning",
+        key,
+        title: tx`${program} changed since you approved it.`,
+        body: name,
+        actions: [
+          {
+            label: tx("Review"),
+            run: async () => {
+              if (signal.aborted || !(await confirmProgramChange(name, file.change, signal))) return;
+              try {
+                await backend.reapproveProgram(pluginId, program, "global", file.revision);
+              } catch (error) {
+                seen.delete(key);
+                notifications().notify({
+                  group: "plugins",
+                  level: "error",
+                  title: tx("Approve plugin executable"),
+                  body: String(error),
+                });
+              }
+            },
+          },
+        ],
+      });
+    } catch (error) {
+      console.warn("Cannot inspect plugin language server", error);
+    }
+  });
+  return () => {
+    controller.abort();
+    off();
+  };
+}
+
 export function startRuntimeUi(): () => void {
   const stopParser = providePluginTestParser((config, chunk) => pluginsBackend().parseTestResults(config, chunk));
   const disposers = [
     startRunTargets(),
+    watchServerPrograms(),
     stopParser,
     providePluginTestSelector((config, tests) => pluginsBackend().selectTests(config, tests)),
     projectStatusItems(),

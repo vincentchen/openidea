@@ -30,6 +30,8 @@ import type { BracketSyntax } from "./rainbowBrackets";
 import { _languageMode, editorsFor } from "@/editor/api";
 import { customFileTypes, isCustomFileType, withCustomFileTypes } from "@/platform/customFileTypes";
 import { effectivePatterns, wildcardMatch, type FileTypeAssociations } from "@/platform/fileTypes";
+import { projectFolder, useProject } from "@/platform/project";
+import { isRequirementsFile, REQUIREMENTS_UI_MODE } from "@/platform/pythonManifests";
 import { CSS_TAGS } from "./cssTags";
 import { customFileTypeMode } from "./customFileType";
 import { jsChainIndent } from "./jsChains";
@@ -453,6 +455,10 @@ const OWN_MODES = [
     load: async () => new LanguageSupport(StreamLanguage.define((await import("./toml")).tomlParser)),
   }),
   LanguageDescription.of({
+    name: REQUIREMENTS_UI_MODE,
+    load: () => import("./requirements").then((m) => new LanguageSupport(m.requirementsLanguage)),
+  }),
+  LanguageDescription.of({
     name: "PowerShell",
     load: () => import("./powershell").then((m) => new LanguageSupport(m.powershellLanguage)),
   }),
@@ -546,7 +552,15 @@ const batchLanguageDescription = LanguageDescription.of({
 
 const BUILTIN_MODES: readonly LanguageDescription[] = [...languageData, batchLanguageDescription];
 
-export function findLanguageDescription(uiMode: string | null, path: string): LanguageDescription | null {
+/** The modes `@codemirror/language-data` lacks or that replace its own (Svelte, Astro, Batch, …). */
+export const ownModes: readonly LanguageDescription[] = [...OWN_MODES, batchLanguageDescription];
+
+/** The language description matching `path`'s backend mode, requirements and file name. */
+export function findLanguageDescription(
+  uiMode: string | null,
+  path: string,
+  root?: string,
+): LanguageDescription | null {
   if (uiMode) {
     const custom = customFileTypeMode(uiMode);
     if (custom) return custom;
@@ -556,6 +570,14 @@ export function findLanguageDescription(uiMode: string | null, path: string): La
     if (exact) return exact;
     const loose = LanguageDescription.matchLanguageName(BUILTIN_MODES, uiMode, false);
     if (loose) return OWN_MODES.find((l) => l.name === loose.name) ?? loose;
+  }
+  if (!uiMode) {
+    const project = useProject.getState().project;
+    const projectRoot = root ?? projectFolder(project, path)?.root ?? project?.root ?? "";
+    if (isRequirementsFile(path, projectRoot)) {
+      const requirements = OWN_MODES.find((l) => l.name === REQUIREMENTS_UI_MODE);
+      if (requirements) return requirements;
+    }
   }
   const own = LanguageDescription.matchFilename(OWN_MODES, path.slice(path.lastIndexOf("/") + 1));
   if (own) return own;
@@ -574,8 +596,9 @@ export async function languageDescriptionFor(
   path: string,
   firstLine?: string,
   backend: DocBackend | null = infosBackend,
+  root?: string,
 ): Promise<LanguageDescription | null> {
-  return (await languageAndModeFor(path, firstLine, backend)).desc;
+  return (await languageAndModeFor(path, firstLine, backend, root)).desc;
 }
 
 /** `languageDescriptionFor` with the backend language id it went by (`null` when not detected). */
@@ -583,14 +606,15 @@ export async function languageAndModeFor(
   path: string,
   firstLine?: string,
   backend: DocBackend | null = infosBackend,
+  root?: string,
 ): Promise<{ language: string | null; desc: LanguageDescription | null }> {
   const open = editorsFor(path)[0]?.ctx;
-  if (open) return { language: open.language, desc: findLanguageDescription(open.uiMode, path) };
+  if (open) return { language: open.language, desc: findLanguageDescription(open.uiMode, path, root) };
   const detected = await backend?.languageOf?.(path, firstLine).catch(() => null);
   const uiMode = detected
     ? (detected.uiMode ?? languageInfo(detected.language)?.uiMode ?? null)
     : (uiModeForPath(path) ?? null);
-  return { language: detected?.language ?? null, desc: findLanguageDescription(uiMode, path) };
+  return { language: detected?.language ?? null, desc: findLanguageDescription(uiMode, path, root) };
 }
 
 /** Supports `patchSupport` produced; `desc.support` is the unpatched one when its `load()` ran elsewhere. */
@@ -1003,6 +1027,9 @@ export function loadedSupport(desc: LanguageDescription | null): LanguageSupport
 }
 
 const COLON_INDENT_LANGS = new Set(["gdscript", "python"]);
+
+/** Whether indentation alone ends the language's blocks, so it can't be computed for a line that starts one. */
+export const indentationBased = (language: string | undefined) => COLON_INDENT_LANGS.has(language ?? "");
 const DEDENT_STATEMENT = /^\s*(?:pass|break|continue|return|raise)\b/;
 const KEYWORD_OPEN_LANGS = new Set(["elixir", "ruby", "lua"]);
 const KEYWORD_OPEN =
@@ -1201,6 +1228,10 @@ export function commentTokens(info: LanguageInfo | undefined, language = info?.i
     if (info!.blockComment) tokens.block = { open: info!.blockComment[0], close: info!.blockComment[1] };
     data.commentTokens = tokens;
     if (lang && FLAT_BLOCK_COMMENT_LANGS.has(lang)) data.flatBlockComments = true;
+  }
+  if (needsIndent && !findLanguageDescription(info?.uiMode ?? null, path ?? "")) {
+    // No CodeMirror mode: indentation comes from `fallbackIndent` (see prefs.ts).
+    data.indentFromFallback = true;
   }
   if (needsIndent) data.indentOnInput = /^\s*[}\])]$/;
   const out: Extension[] = [Prec.lowest(EditorState.languageData.of(scriptAwareData(lang, info, data)))];

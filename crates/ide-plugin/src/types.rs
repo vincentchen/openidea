@@ -103,8 +103,20 @@ pub struct ProjectViewNativeNode {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ProjectViewProjectionNode {
-    ExistingNode { id: String, parent: Option<String> },
-    VirtualFolder { id: String, parent: Option<String>, label: String, icon: Option<String> },
+    ExistingNode {
+        id: String,
+        parent: Option<String>,
+    },
+    VirtualFolder {
+        id: String,
+        parent: Option<String>,
+        label: String,
+        icon: Option<String>,
+    },
+    /// A folder whose children take its place.
+    InlineFolder {
+        path: String,
+    },
 }
 
 /// A failed host call, as the plugin sees it (WIT `types.error`).
@@ -239,31 +251,81 @@ pub struct PluginFileFilter {
     pub extensions: Vec<String>,
 }
 
+/// A host-inspected replacement. Times are milliseconds since the Unix epoch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgramChange {
+    pub capability: String,
+    pub path: String,
+    pub project: bool,
+    pub approved_ms: Option<u64>,
+    pub previous_size: Option<u64>,
+    pub previous_modified_ms: Option<u64>,
+    pub size: u64,
+    pub modified_ms: Option<u64>,
+}
+
 /// What a plugin asks the user (`ui.pick`, `ui.pick-many`, `ui.input`,
 /// `ui.input-multiline`, `ui.confirm`, `ui.message`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Prompt {
     #[serde(rename_all = "camelCase")]
-    QuickPick { title: String, items: Vec<PickItem>, multiple: bool, anchor: Option<PickAnchor> },
+    QuickPick {
+        title: String,
+        items: Vec<PickItem>,
+        multiple: bool,
+        anchor: Option<PickAnchor>,
+    },
     #[serde(rename_all = "camelCase")]
-    SearchPick { title: String, items: Vec<PickItem>, multiple: bool },
+    SearchPick {
+        title: String,
+        items: Vec<PickItem>,
+        multiple: bool,
+    },
     #[serde(rename_all = "camelCase")]
-    Input { prompt: String, value: Option<String>, multiline: bool },
+    Input {
+        prompt: String,
+        value: Option<String>,
+        multiline: bool,
+    },
     #[serde(rename_all = "camelCase")]
-    Confirm { title: String, message: String },
+    Confirm {
+        title: String,
+        message: String,
+    },
     #[serde(rename_all = "camelCase")]
-    Message { level: NotificationLevel, title: String, message: String },
+    Message {
+        level: NotificationLevel,
+        title: String,
+        message: String,
+    },
     #[serde(rename_all = "camelCase")]
-    PickDirectory { title: String, initial: Option<String> },
+    PickDirectory {
+        title: String,
+        initial: Option<String>,
+    },
     #[serde(rename_all = "camelCase")]
-    PickFile { title: String, save: bool, name: Option<String>, filters: Vec<PluginFileFilter> },
+    PickFile {
+        title: String,
+        save: bool,
+        name: Option<String>,
+        filters: Vec<PluginFileFilter>,
+    },
     /// A host-resolved executable for a previously granted process capability.
-    ProgramPermission { path: String },
+    ProgramPermission {
+        path: String,
+    },
+    ProgramChanged {
+        change: ProgramChange,
+    },
     /// The host's own question under `net:ask` (never plugin-initiated): the
     /// plugin reached an HTTPS host its manifest does not list.
     #[serde(rename_all = "camelCase")]
-    NetPermission { host: String, session_only: bool },
+    NetPermission {
+        host: String,
+        session_only: bool,
+    },
 }
 
 /// Kinds of workbench events a plugin can subscribe to (`on-event:<kind>`).
@@ -290,6 +352,8 @@ pub enum EventKind {
     FilesChanged,
     EditorFocused,
     CaretMoved,
+    /// The focused editor entered a different syntax context or language (requires `events`).
+    EditorContextChanged,
     ActionPerformed,
     VcsChanged,
     /// Problems of the window's files changed (a language server or a report).
@@ -298,6 +362,8 @@ pub enum EventKind {
     /// `paths` are bounded, deduplicated workspace paths; `full` asks for a full
     /// `problems` refresh when the change cannot be described by paths.
     ProblemsChangedPaths,
+    /// A window of the IDE took the focus (API 1.26).
+    WindowFocused,
     /// A project was closed (or its window closed): the project root path.
     ProjectClosed,
     /// Paths outside the project watched with `events.watch-paths` changed (API 1.18).
@@ -322,7 +388,7 @@ pub enum EventKind {
 }
 
 impl EventKind {
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 33] = [
         Self::DocumentChanged,
         Self::WebsocketReady,
         Self::FileClosed,
@@ -341,10 +407,12 @@ impl EventKind {
         Self::FilesChanged,
         Self::EditorFocused,
         Self::CaretMoved,
+        Self::EditorContextChanged,
         Self::ActionPerformed,
         Self::VcsChanged,
         Self::ProblemsChanged,
         Self::ProblemsChangedPaths,
+        Self::WindowFocused,
         Self::ProjectClosed,
         Self::WatchedFilesChanged,
         Self::ProjectTreeExpanded,
@@ -376,10 +444,12 @@ impl EventKind {
             Self::FilesChanged => "files-changed",
             Self::EditorFocused => "editor-focused",
             Self::CaretMoved => "caret-moved",
+            Self::EditorContextChanged => "editor-context-changed",
             Self::ActionPerformed => "action-performed",
             Self::VcsChanged => "vcs-changed",
             Self::ProblemsChanged => "problems-changed",
             Self::ProblemsChangedPaths => "problems-changed-paths",
+            Self::WindowFocused => "window-focused",
             Self::ProjectClosed => "project-closed",
             Self::WatchedFilesChanged => "watched-files-changed",
             Self::ProjectTreeExpanded => "project-tree-expanded",
@@ -500,6 +570,33 @@ pub struct CaretMoved {
     /// The caret came to rest at this position; plugins may load what a hover needs.
     #[serde(default)]
     pub settled: bool,
+}
+
+/// Coarse syntax class at the focused editor’s primary insertion point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "lowercase")]
+pub enum EditorSyntaxContext {
+    Code,
+    Comment,
+    String,
+    /// No reliable syntax information for the insertion point yet.
+    Unknown,
+}
+
+/// A semantic transition, not a keystroke or document delta.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorSyntaxSnapshot {
+    /// Absolute in desktop IPC; canonical project-relative path at the guest boundary.
+    pub path: String,
+    pub context: EditorSyntaxContext,
+    pub language: String,
+    /// Revision of the visible editor model, meaningful only within this document lifetime.
+    pub document_version: u64,
+    /// Host admission identity. Never accepted from IPC or serialized to the guest.
+    #[serde(skip)]
+    #[specta(skip)]
+    pub admission: u64,
 }
 
 /// One UTF-16 replacement in a locally edited editor document.
@@ -657,6 +754,8 @@ pub enum WorkbenchEvent {
     FilesChanged(FilesChanged),
     EditorFocused(Option<String>),
     CaretMoved(CaretMoved),
+    /// None invalidates the current view; it is internal and is never sent to guests.
+    EditorContextChanged(Option<EditorSyntaxSnapshot>),
     ActionPerformed(ActionPerformed),
     VcsChanged(String),
     /// Problems of the window's files changed; plugins re-read `problems`.
@@ -664,6 +763,8 @@ pub enum WorkbenchEvent {
     /// Problems of specific files changed (API 1.26); plugins re-read those
     /// paths with `problems(Some(path))` or everything on `full`.
     ProblemsChangedPaths(ProblemsChangedPathsEvent),
+    /// The window reporting it took the focus (API 1.26).
+    WindowFocused,
     /// A project closed (API 1.18); payload is the canonical absolute root path.
     ProjectClosed(String),
     /// Changes to paths outside the project watched with `events.watch-paths` (API 1.18);
@@ -708,10 +809,12 @@ impl WorkbenchEvent {
             Self::FilesChanged(_) => EventKind::FilesChanged,
             Self::EditorFocused(_) => EventKind::EditorFocused,
             Self::CaretMoved(_) => EventKind::CaretMoved,
+            Self::EditorContextChanged(_) => EventKind::EditorContextChanged,
             Self::ActionPerformed(_) => EventKind::ActionPerformed,
             Self::VcsChanged(_) => EventKind::VcsChanged,
             Self::ProblemsChanged => EventKind::ProblemsChanged,
             Self::ProblemsChangedPaths(_) => EventKind::ProblemsChangedPaths,
+            Self::WindowFocused => EventKind::WindowFocused,
             Self::ProjectClosed(_) => EventKind::ProjectClosed,
             Self::WatchedFilesChanged(_) => EventKind::WatchedFilesChanged,
             Self::ProjectTreeExpanded(_) => EventKind::ProjectTreeExpanded,
@@ -919,6 +1022,15 @@ pub struct ProcessOutput {
     pub stderr: String,
 }
 
+/// Only the runtime can supply this, during an interactive user action.
+/// The guest cannot manufacture a client or opt a background call in.
+pub struct ProcessReview<'a> {
+    pub subject: &'a ide_extension::ledger::Subject,
+    pub client: &'a str,
+    pub cancel: &'a ide_core::CancellationToken,
+    pub waited: std::cell::Cell<Duration>,
+}
+
 /// What to run: the approved file of `process:<program>`, its arguments and
 /// the environment to add to the inherited one (WIT `process.command`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1083,6 +1195,14 @@ pub struct SemanticToken {
 pub struct PluginHover {
     pub markdown: String,
     pub range: Option<ide_core::Range>,
+}
+
+/// The optional rename policy's decision for one anchor and proposed name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RenamePolicyDecision {
+    NotApplicable,
+    Allowed,
+    Rejected(String),
 }
 
 /// Target range and optional placeholder returned by `rename-provider.prepare-rename` (API 1.21).
@@ -1544,6 +1664,14 @@ pub struct CardAction {
     pub tooltip: Option<String>,
     pub command: String,
     pub argument: Option<String>,
+}
+/// A plugin banner above a file's text editors (API 1.27).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+pub struct EditorNotice {
+    pub level: String,
+    pub text: String,
+    pub icon: Option<String>,
+    pub actions: Vec<CardAction>,
 }
 /// A tree decoration.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]

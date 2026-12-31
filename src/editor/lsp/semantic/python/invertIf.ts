@@ -4,13 +4,13 @@
  * gains a `pass` branch so the original body moves to `else`. `if`/`elif` chains are left alone:
  * swapping the outer branches around an `elif` would change which branch runs.
  */
-import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
 import type { EditorState } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 import type { SyntaxNode, Tree } from "@lezer/common";
 import type { ContributedIntention } from "@/editor/api";
 import { tx } from "@/platform/i18n";
 import { docOf } from "../../lsp";
+import { pythonSyntax } from "./syntax";
 
 const LOW = 0;
 const OR = 1;
@@ -292,10 +292,10 @@ export function negatePythonCondition(condition: string): string {
 }
 
 /** Whether a line of `code` ends outside brackets and strings, without a `\`. */
-const breaksLine = (code: string) => /[^\\\r]\r?\n/.test(maskPython(code));
+export const breaksLine = (code: string) => /[^\\\r]\r?\n/.test(maskPython(code));
 
 /** The negated condition as it follows `if`: in parentheses, laid out as the original ones, when it spans lines. */
-function negatedCondition(condition: string): string {
+export function negatedCondition(condition: string): string {
   const code = negatePythonCondition(condition);
   if (!breaksLine(code)) return code;
   let wrapped = condition;
@@ -518,7 +518,7 @@ function planAt(view: EditorView): InvertPlan | null {
   const selection = state.selection.main;
   const doc = docOf(view);
   if (doc?.uiMode !== "Python" || doc.readOnly || state.readOnly || !selection.empty) return null;
-  const tree = ensureSyntaxTree(state, state.doc.length, 50) ?? syntaxTree(state);
+  const tree = pythonSyntax(state);
   const node = ifAt(tree, selection.head);
   if (!node) return null;
   const info = parseIf(state, node);

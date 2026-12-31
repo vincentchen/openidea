@@ -3,6 +3,7 @@
  * (threads, frames, locals) after each stop.
  */
 import { tx } from "@/platform/i18n";
+import { needsSudoPassword, promptSudoPassword } from "@/workbench/elevation";
 import { logError } from "@/platform/errorLog";
 import { workflowSettings } from "@/platform/workflowSettings";
 import { executeAction, getAction } from "@/platform/actions";
@@ -38,15 +39,24 @@ import {
   SERVICES_WINDOW,
   toolWindowService,
   useDebugRunSessions,
+  type AttachedModule,
 } from "@/workbench/contributions";
 import { startedServer, type StartedServer } from "@/platform/serverPort";
 import { expireAspireDashboard, watchAspireDashboard } from "@/workbench/aspireDashboard";
 import { breakpointsOf, consumeTemporary, flushBreakpoints, refreshStates, resetStatuses } from "./breakpoints/store";
 import { interpolateLog, logParts, suspends } from "./breakpoints/model";
-import { syncSpecial, useSpecialBreakpoints } from "./breakpoints/special";
+import {
+  flushSpecialBreakpoints,
+  resetSpecialStatuses,
+  sessionEnded,
+  syncSpecial,
+  updateSpecialStatus,
+  useSpecialBreakpoints,
+} from "./breakpoints/special";
 import { refreshExceptionFilters } from "./breakpoints/exceptions";
 import { flashTaskbarForBreakpoint, stopTaskbarFlash } from "./taskbarFlash";
 import { useProject } from "@/platform/project";
+import { modulesRunFrom } from "@/platform/buildModel";
 import { isRemoteWindow } from "@/platform/remote";
 import { queueNetworkEvent } from "./js/network";
 import { setRefused } from "./js/refusals";
@@ -82,8 +92,9 @@ export interface DebugSession {
   parent: DebugSessionId | null;
   /** Launch configuration (root sessions), used by Rerun. */
   launch: LaunchConfig | null;
-  /** Module to build for an attached JVM even when the attach cannot be rerun. */
-  attachedModule?: string;
+  /** What HotSwap builds for an attached JVM, even when the attach cannot be rerun. Asked at each
+   * reload: the build model may load after the attach. */
+  attached?: () => AttachedModule;
   /** The program runs in a terminal the IDE gave it: the console types into it while it runs. */
   programInput?: boolean;
   /** Process the session is attached to (a Run tab's build tool); stopped with the session. */
@@ -1066,6 +1077,13 @@ export async function startPreparedSession(
   }
 }
 
+/** An attach that names no module leaves the project's folder: the JVM can run any module below it. */
+function attachedAt(cwd: string | null): (() => AttachedModule) | undefined {
+  const root = useProject.getState().project?.root;
+  if (!cwd) return undefined;
+  return () => ({ ...(cwd === root ? modulesRunFrom(root, cwd) : { module: cwd }), test: false });
+}
+
 export async function startSession(
   launch: LaunchConfig,
   options: {
@@ -1075,6 +1093,8 @@ export async function startSession(
     process?: RunId | null;
     /** Rerun repeats the launch (false for attaching to a process that is gone afterwards). */
     rerunnable?: boolean;
+    /** What the JVM attached to runs; unset: the module of the launch's folder. */
+    attached?: () => AttachedModule;
     /** `false`: keep the current tool window (the Services panel starts debuggers in place). */
     show?: boolean;
     /** Starts the backend session instead of `debugStart` (a notebook kernel's debugger). */
@@ -1089,6 +1109,11 @@ export async function startSession(
   }
   // Attaching to a JVM that may be gone: the finished session stays until the attach succeeds.
   const afterDetach = justDetached(options.process, launch.adapter);
+  let elevationPassword: string | null = null;
+  if (launch.elevated && needsSudoPassword() && !options.start) {
+    elevationPassword = await promptSudoPassword();
+    if (elevationPassword === null) return null;
+  }
   const previousActive = useDebug.getState().active;
   // The finished tab stays in place until the new session appears there.
   let replaced =
@@ -1102,12 +1127,17 @@ export async function startSession(
   const startedAt = Date.now();
   pendingStarts++;
   try {
-    await flushBreakpoints();
+    await Promise.all([flushBreakpoints(), flushSpecialBreakpoints()]);
     options.preparation?.signal.throwIfAborted();
     const adapterStarted = performance.now();
     const pending = { name: launch.name, runConfig: options.runConfig, preparation: options.preparation?.id };
     pendingConfigs.push(pending);
-    const id = await (options.start?.() ?? call(commands.debugStart(launch))).finally(() => {
+    const id = await (
+      options.start?.() ??
+      (elevationPassword === null
+        ? call(commands.debugStart(launch))
+        : call(commands.debugStartElevated(launch, elevationPassword)))
+    ).finally(() => {
       // Its session took the entry when it was announced, unless it never was.
       const at = pendingConfigs.indexOf(pending);
       if (at >= 0) pendingConfigs.splice(at, 1);
@@ -1149,7 +1179,7 @@ export async function startSession(
             // The backend may start another adapter than the one asked for; `launch` keeps the request for Rerun.
             adapter: cur.adapter || launch.adapter,
             launch: options.rerunnable === false ? null : launch,
-            attachedModule: options.runConfig?.kind === "tomcat" ? (launch.cwd ?? undefined) : undefined,
+            attached: options.attached ?? (launch.request === "attach" ? attachedAt(launch.cwd) : undefined),
             process: options.process ?? null,
             pinned: preparation ? preparation.pinned : replaced?.pinned,
             tabOrder: preparation?.tabOrder ?? replaced?.tabOrder ?? cur.tabOrder ?? allocateTabOrder(),
@@ -1436,9 +1466,11 @@ function markTerminated(id: DebugSessionId) {
     const parent = parentId != null ? st.sessions[parentId] : undefined;
     if (parent && isLive(parent)) useDebug.setState({ active: parent.id });
   }
-  if (!Object.values(useDebug.getState().sessions).some(isLive)) {
+  const live = Object.values(useDebug.getState().sessions).filter(isLive);
+  if (live.length) sessionEnded(live.map((s) => s.caps));
+  else {
     resetStatuses();
-    useSpecialBreakpoints.setState({ status: {} });
+    resetSpecialStatuses();
     if (workflowSettings().debugger.hideOnTermination) {
       try {
         toolWindowService().hide("debug");
@@ -1582,6 +1614,24 @@ async function logSuspendingHit(id: DebugSessionId, frame: StackFrame) {
   if (s?.status !== "paused") return;
   useDebug.setState((st) => ({ variablesEpoch: st.variablesEpoch + 1 }));
   if (s.selectedFrame != null) void loadLocals(id, s.selectedFrame);
+}
+
+/**
+ * Frames and variables of a stop, then its thread list: an adapter may answer one request at a time and ask
+ * the program for each thread's name, which takes seconds over a slow connection (#13795).
+ */
+async function loadStop(
+  id: DebugSessionId,
+  threadId: number,
+  { reveal = true, newStop = true, exact = false }: { reveal?: boolean; newStop?: boolean; exact?: boolean },
+) {
+  const stops = useDebug.getState().sessions[id]?.stops;
+  await loadFrames(id, threadId, reveal, newStop, exact);
+  const frame = useDebug.getState().sessions[id]?.selectedFrame;
+  if (frame != null) await frameLocals(id, frame).catch(() => {});
+  const s = useDebug.getState().sessions[id];
+  // The next stop loads them.
+  if (s?.status === "paused" && s.stops === stops) await loadThreads(id);
 }
 
 async function loadThreads(id: DebugSessionId) {
@@ -1897,15 +1947,11 @@ export function handleDebugEvent(id: DebugSessionId, event: DebugEvent) {
       useDebug.setState((st) => ({ active: id, stopSeq: st.stopSeq + 1 }));
       publishContext();
       updateExecutionPoint();
-      void loadThreads(id);
       // The stop a stream trace ends in would bring the source tab over the trace tab that shows its result.
-      void loadFrames(
-        id,
-        event.threadId,
-        !markTraceStop(id, event.threadId, s.stops + 1),
-        true,
-        instructionSteps.delete(id),
-      );
+      void loadStop(id, event.threadId, {
+        reveal: !markTraceStop(id, event.threadId, s.stops + 1),
+        exact: instructionSteps.delete(id),
+      });
       const dbg = workflowSettings().debugger;
       try {
         // A session debugged in place from Services shows its debugger there (#4773).
@@ -1944,8 +1990,7 @@ export function handleDebugEvent(id: DebugSessionId, event: DebugEvent) {
         useDebug.setState((st) => ({ stopSeq: st.stopSeq + 1 }));
         publishContext();
         updateExecutionPoint();
-        void loadThreads(id);
-        void loadFrames(id, next.id, true, false);
+        void loadStop(id, next.id, { newStop: false });
         break;
       }
       patch(id, {
@@ -1970,6 +2015,12 @@ export function handleDebugEvent(id: DebugSessionId, event: DebugEvent) {
       break;
     case "breakpointsChanged":
       void refreshStates(event.path);
+      break;
+    case "functionBreakpointChanged":
+      updateSpecialStatus(useSpecialBreakpoints.getState().methods[event.index], event.name, event);
+      break;
+    case "dataBreakpointChanged":
+      updateSpecialStatus(useSpecialBreakpoints.getState().fields[event.index], event.dataId, event);
       break;
     case "exited": {
       patch(id, { exitCode: event.code });

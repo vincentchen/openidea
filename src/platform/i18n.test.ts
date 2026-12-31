@@ -101,6 +101,8 @@ describe("t / locales", () => {
     expect(resolveLocale("es_MX")).toBe("es");
     expect(resolveLocale("ru-RU")).toBe("ru");
     expect(resolveLocale("ru_RU")).toBe("ru");
+    expect(resolveLocale("it-IT")).toBe("it");
+    expect(resolveLocale("it_IT")).toBe("it");
     expect(resolveLocale("xx")).toBe("en");
     expect(resolveLocale(undefined)).toBe(resolveLocale(navigator.language));
   });
@@ -226,6 +228,34 @@ describe("t / locales", () => {
     expect(txTemplate("ruff is not installed")).toBe(tx`${"ruff"} is not installed`);
   });
 
+  it("says that tests and checks passed in Traditional Chinese", async () => {
+    await setLocale("zh-TW");
+    expect(tx("Passed")).toBe("已通過");
+    expect(tx("Show Passed")).toBe("顯示已通過");
+    expect(tx`${3} passed`).toBe("3 個通過");
+    expect(tx("Passed tests are hidden")).toBe("已隱藏通過的測試");
+    expect(tx("Checks passed")).toBe("檢查通過");
+    expect(tx("All required checks have passed")).toBe("所有必需的檢查均已通過");
+    expect(tx("SKILL.md is valid")).toBe("SKILL.md 校驗通過");
+    expect(tx("SKILL.md failed validation")).toBe("SKILL.md 校驗未通過");
+  });
+
+  it.each([
+    ["zh", "正在同步 Maven 项目", "正在同步 Gradle 项目", "正在同步 sbt 项目", "正在删除远程标签", "删除远程标签"],
+    ["zh-TW", "正在同步 Maven 專案", "正在同步 Gradle 專案", "正在同步 sbt 專案", "正在刪除遠端標籤", "刪除遠端標籤"],
+  ])("translates the background task titles in %s", async (locale, maven, gradle, sbt, tag, tagDone) => {
+    await setLocale(locale);
+    expect(tx("Syncing Maven projects")).toBe(maven);
+    expect(tx("Syncing Gradle projects")).toBe(gradle);
+    expect(tx("Syncing sbt projects")).toBe(sbt);
+    expect(tx("Deleting remote tag")).toBe(tag);
+    expect(txTemplate("Delete remote tag successful")).toBe(`${tagDone}成功`);
+    expect(tx`${txPart("Delete remote tag")} failed`).toBe(tagDone + (locale === "zh" ? "失败" : "失敗"));
+    expect(tx`${txPart("Delete remote branch")} failed`).toBe(
+      locale === "zh" ? "删除远程分支失败" : "刪除遠端分支失敗",
+    );
+  });
+
   it("translates text built by the tx tag, again after the locale changes", async () => {
     await setLocale("en");
     const name = "orders";
@@ -342,6 +372,8 @@ describe("catalogs", () => {
     "API {level}",
     // A device connected over wireless debugging, the same word in Chinese, Japanese and Korean.
     "Wi-Fi",
+    // Unit symbol of the editor line-height unit selector, kept as written.
+    "px",
     // The Swift settings field naming the Xcode a project uses.
     "Xcode",
     // The Android settings page, named after the platform as in Android Studio.
@@ -358,8 +390,9 @@ describe("catalogs", () => {
     "svn:ignore",
     "Flutter DevTools",
     "openidea-pair:…",
-    // The framework's name, as a live template group.
+    // The frameworks' names, as live template groups.
     "Django",
+    "Flask",
     // The package index's name, as a project link in the Python Packages tool window.
     "PyPI",
     // Pub / Flutter command names on the pubspec.yaml banner.
@@ -395,9 +428,16 @@ describe("catalogs", () => {
     "Java",
     "Python",
     "Python {short}",
+    // The Python import styles (from <module> import <name> / import <module>.<name>), syntax kept as written.
+    "from <module> import <name>",
+    "import <module>.<name>",
     "FastAPI",
     // The FastAPI configuration's Application placeholder.
     "main:app",
+    // The Sphinx task's directory and builder placeholders.
+    "docs",
+    "docs/_build",
+    "html",
     "Flutter {framework}",
     "Dart {dart}",
     "C/C++",
@@ -423,6 +463,7 @@ describe("catalogs", () => {
     "pg_restore",
     "psql",
     "JavaDoc",
+    "Excel",
     "Markdown",
     "JavaScript",
     "TypeScript",
@@ -482,6 +523,20 @@ describe("catalogs", () => {
     "MCP",
     // Example URL placeholder for Settings › Tools › Mobile Pairing › Relay URLs.
     "https://relay.example:3340",
+    // Live template context names kept as written: language, format and template names.
+    "TypeScript JSX",
+    "JavaScript JSX",
+    "C",
+    "C++",
+    "TOML",
+    "Dockerfile",
+    "Vue",
+    "Svelte",
+    "Zig",
+    "HTTP",
+    "Django HTML",
+    "Jinja HTML",
+    "JSX",
   ]);
   const translated = SUPPORTED_LOCALES.filter((locale) => locale !== "en").sort();
 

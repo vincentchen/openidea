@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { resetCodeTemplate, saveCodeTemplate } from "@/features/templates/files/store";
 import { EditorSelection, EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { undo, history } from "@codemirror/commands";
@@ -12,6 +13,8 @@ import {
   javaDocTags,
   jsDocTags,
   phpDocTags,
+  phpVarDocTarget,
+  spaceInPhpDocComment,
   pythonDocStub,
   type PythonDocFormat,
 } from "./docComment";
@@ -656,5 +659,91 @@ describe("Java documentation stub tags", () => {
     expect(enter("enum Color {\n  /**|\n  RED(1),\n  GREEN(2);\n}", "java", java().extension).text).toBe(
       "enum Color {\n  /**\n   * |\n   */\n  RED(1),\n  GREEN(2);\n}",
     );
+  });
+});
+
+describe("editable JavaDoc code templates", () => {
+  const names = [
+    "JavaDoc Class",
+    "JavaDoc Constructor",
+    "JavaDoc Field",
+    "JavaDoc Method",
+    "JavaDoc Overriding Method",
+  ];
+  afterEach(() => names.forEach(resetCodeTemplate));
+
+  it("follows a custom method template with extra fields", () => {
+    saveCodeTemplate(
+      "JavaDoc Method",
+      "$COMMENT_PREFIX @author Alice\n#foreach($param in $PARAMS)\n $COMMENT_PREFIX @param $param\n#end\n",
+    );
+    expect(enter("/**|\nvoid run(int a) {", "java", java().extension).text).toBe(
+      "/**\n * |\n * @author Alice\n * @param a\n */\nvoid run(int a) {",
+    );
+  });
+
+  it("fills in variables in every spelling", () => {
+    saveCodeTemplate(
+      "JavaDoc Field",
+      "$COMMENT_PREFIX @a $YEAR$\n$COMMENT_PREFIX @b ${YEAR}\n$COMMENT_PREFIX @c $YEAR-x\n",
+    );
+    const year = new Date().getFullYear();
+    expect(enter("/**|\nint count;", "java", java().extension).text).toBe(
+      `/**\n * |\n * @a ${year}\n * @b ${year}\n * @c ${year}-x\n */\nint count;`,
+    );
+  });
+
+  it("chooses overriding-method and field templates", () => {
+    saveCodeTemplate("JavaDoc Overriding Method", "$COMMENT_PREFIX @since 1.0\n");
+    saveCodeTemplate("JavaDoc Field", "$COMMENT_PREFIX @see Foo\n");
+    expect(enter("/**|\n@Override\npublic String f(int a) {", "java", java().extension).text).toBe(
+      "/**\n * |\n * @since 1.0\n */\n@Override\npublic String f(int a) {",
+    );
+    expect(enter("/**|\nprivate int count;", "java", java().extension).text).toBe(
+      "/**\n * |\n * @see Foo\n */\nprivate int count;",
+    );
+  });
+});
+
+describe("Space after /** above a PHP variable", () => {
+  function space(text: string) {
+    const at = text.indexOf("|");
+    const view = new EditorView({
+      state: EditorState.create({ doc: text.replace("|", ""), selection: EditorSelection.cursor(at) }),
+    });
+    views.push(view);
+    const handled = spaceInPhpDocComment(view);
+    const s = view.state;
+    const caret = s.selection.main.head;
+    return { handled, text: s.doc.sliceString(0, caret) + "|" + s.doc.sliceString(caret) };
+  }
+
+  it.each([
+    ["$element = $repository->find($id);", "$element"],
+    ["  $total ??= 0;", "$total"],
+    ["foreach ($elements as $element) {", "$element"],
+    ["foreach ($this->items() as $key => $element):", "$element"],
+    ["foreach ($rows as &$row) {", "$row"],
+  ])("documents the variable of %s", (code, name) => {
+    expect(space(`  /**|\n${code}`)).toEqual({ handled: true, text: `  /** @var | ${name} */\n${code}` });
+  });
+
+  it("replaces a closing */ the editor already added", () => {
+    expect(space("/**| */\n$a = 1;").text).toBe("/** @var | $a */\n$a = 1;");
+  });
+
+  it.each([
+    ["/**|\nfunction f() {}"],
+    ["/**|\n$a == 1;"],
+    ["/**|\nforeach ($rows as [$a, $b]) {"],
+    ["$x = 1; /**|\n$a = 1;"],
+    ["/**|"],
+  ])("leaves the space to the editor: %s", (text) => {
+    expect(space(text).handled).toBe(false);
+  });
+
+  it("reads no variable from other statements", () => {
+    expect(phpVarDocTarget("return $a = 1;")).toBeNull();
+    expect(phpVarDocTarget("$a => 1,")).toBeNull();
   });
 });

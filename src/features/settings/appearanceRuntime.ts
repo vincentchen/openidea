@@ -419,13 +419,13 @@ export function installLinterOnTheFly(enabled: () => boolean): () => void {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let off: (() => void) | undefined;
   let disposed = false;
-  // Loaded on demand: the Settings window shares this module and must not pull in the editor.
+  // Loaded on demand: windows without an editor share this module.
   void import("@/editor/api").then(({ onEditorEvent }) => {
     if (disposed) return;
     off = onEditorEvent((e) => {
       if (e.type !== "docChanged" || !/\.rs$/i.test(e.path) || !enabled()) return;
       clearTimeout(timer);
-      timer = setTimeout(() => void executeAction("file.save"), LINTER_ON_THE_FLY_DELAY_MS);
+      timer = setTimeout(() => void executeAction("file.save", { skipUntitled: true }), LINTER_ON_THE_FLY_DELAY_MS);
     });
   });
   return () => {

@@ -26,12 +26,14 @@ import { componentFileItems } from "./componentFiles";
 import { createPythonTest } from "./pythonCreateTest";
 import { headerSourceItems, switchHeaderSource } from "./headerSource";
 import { stubRelatedItems } from "./pythonStubs";
-import { projectPythonHierarchy, pythonSuperDeps } from "./pythonHierarchy";
+import { isPythonPath, projectPythonHierarchy, pythonSuperDeps } from "./pythonHierarchy";
 import {
   baseName,
   memberAt,
   methodSignature,
   methodStop,
+  placeItem,
+  promptOutline,
   superMethods,
   topLevelTypeAt,
   withdrawnLevelsEmpty,
@@ -92,7 +94,10 @@ async function superFallback(ctx: EditorDocContext, pos: Pos): Promise<Location[
 
 /** Super Method deps: Python answers them from the IDE's inheritance graph (its servers have no type hierarchy). */
 async function superDeps(ctx: EditorDocContext): Promise<SuperDeps> {
-  const outline = (path: string) => withDoc(path, outlineOf);
+  const outline = (path: string) =>
+    ctx.language === "python" && path !== ctx.path && isPythonPath(path) && !editorsFor(path).length
+      ? lspRequest(() => commands.docPythonOutlineAt(path))
+      : withDoc(path, outlineOf);
   if (ctx.language === "python") {
     const hierarchy = await projectPythonHierarchy().catch(() => null);
     if (hierarchy) return pythonSuperDeps(hierarchy, outline);
@@ -136,7 +141,10 @@ async function openSuper(
     );
   else if (type) {
     const supers = await deps.supertypes(ctx.path, type.selection_range.start).catch(() => []);
-    locs = supers.map((s) => ({ path: s.path, range: s.selectionRange, uri: s.uri ?? null }));
+    const placed = await Promise.all(
+      supers.map((s) => placeItem(s, (path) => withDoc(path, (doc) => promptOutline(outlineOf(doc))))),
+    );
+    locs = placed.map((s) => ({ path: s.path, range: s.selectionRange, uri: s.uri ?? null }));
   }
   if (!locs.length && method) locs = await superFallback(ctx, method.selection_range.start);
   if (superseded?.()) return;
@@ -404,5 +412,4 @@ export { recursionGutter } from "./recursionGutter";
 export { lambdaGutter } from "./lambdaGutter";
 export { springBeanGutter } from "./springBeanGutter";
 export { pythonStubGutter } from "./pythonStubs";
-export { PythonCreateTestDialog } from "./PythonCreateTestDialog";
 export { PYTHON_CREATE_TEST_DIALOG_ID } from "./pythonTestDialogStore";

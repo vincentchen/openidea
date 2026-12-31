@@ -3,9 +3,11 @@ use crate::Host;
 use ide_command::command;
 use ide_core::{IdeResult, RequestId};
 use ide_index::FilesMatch;
-use ide_search::{FileMask, FileMatches, ProjectFileSet, SearchPriority, SearchQuery, SearchSummary};
+use ide_search::{FileMask, FileMatches, ProjectFileSet, SearchPriority, SearchQuery, SearchSummary, SearchedDoc};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use specta::Type;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 /// Built-in language IDs for data, serialized assets, documentation, config, and logs.
@@ -202,6 +204,14 @@ pub(crate) fn search_project(
     let literals = |path: &Path, text: &str| literals_of(project, syntax, path, text);
     // Search's UTF-8 fast path does not need to resolve the configured encoding.
     let fallback = |path: &Path| project.documents.configured_encoding_for(path);
+    let read = Mutex::new(HashMap::<PathBuf, SearchedDoc>::new());
+    let overlay = |path: &Path| {
+        let (text, doc) = project.documents.search_text_at(path)?;
+        if let Some((id, version)) = doc {
+            read.lock().insert(path.to_path_buf(), SearchedDoc { id, version });
+        }
+        Some(text)
+    };
     let prioritize = !matches!(query.scope, ide_search::SearchScope::Files { .. });
     let code_files = prioritize.then(|| CodeFileClassifier::new(&project.languages));
     let open_files: Vec<PathBuf> = if prioritize {
@@ -219,6 +229,15 @@ pub(crate) fn search_project(
     };
     let index_scanning = prioritize && project.index.status().scan.is_some();
     let mut total = SearchSummary::default();
+    // An open document may be spelled in another case than its file on disk.
+    let spelled: HashMap<&Path, PathBuf> = open_files
+        .iter()
+        .filter(|_| cfg!(any(windows, target_os = "macos")) && !content_roots.is_empty())
+        .filter_map(|path| Some((path.as_path(), ide_core::canonicalize(path).ok()?)))
+        .filter(|(path, real)| real != path && path_starts_with(real, path))
+        .collect();
+    // Files with a match: a content root can lie in another one.
+    let mut found = HashSet::<PathBuf>::new();
     for dir in std::iter::once(root).filter(|_| include_root).chain(&content_roots) {
         let mut remaining = query.clone();
         let prefix = (dir != root).then(|| content_root_prefix(root, dir, workspace));
@@ -241,8 +260,8 @@ pub(crate) fn search_project(
             ide_search::SearchScope::Directory { path } => dir.join(&path.0),
             _ => dir.to_path_buf(),
         };
-        let nested_roots: Vec<&Path> =
-            content_roots.iter().map(PathBuf::as_path).filter(|r| *r != dir && r.starts_with(dir)).collect();
+        let nested_roots: Vec<PathBuf> =
+            content_roots.iter().filter(|r| *r != dir && r.starts_with(dir)).cloned().collect();
         let dir_open_files: Vec<PathBuf> = if prioritize {
             open_files
                 .iter()
@@ -285,23 +304,33 @@ pub(crate) fn search_project(
             open_files: &dir_open_files,
             indexed_priority_files: &indexed_files,
             defer_non_priority,
+            nested_roots: &nested_roots,
+            project_root: Some(ide_index::ignore_boundary(root, !workspace, dir)),
         });
 
+        let filter =
+            |rel: &str, path: &Path| filter(rel) && !found.contains(spelled.get(path).map_or(path, PathBuf::as_path));
+        let found_here = Mutex::new(Vec::new());
         let summary = ide_search::search_prioritized(
             dir,
             &remaining,
             Some(&filter),
             Some(&literals),
-            ide_search::TextSource { overlay: &|p| project.documents.search_text_of(p), fallback: &fallback },
+            ide_search::TextSource { overlay: &overlay, fallback: &fallback },
             priority,
             cancel,
             &|mut file| {
                 if let Some(prefix) = &prefix {
                     file.rel_path = format!("{prefix}/{}", file.rel_path);
                 }
+                file.doc = read.lock().remove(&*file.path);
+                if !content_roots.is_empty() {
+                    found_here.lock().push(spelled.get(&*file.path).unwrap_or(&file.path.0).clone());
+                }
                 emit(file);
             },
         )?;
+        found.extend(found_here.into_inner());
         total.files += summary.files;
         total.matches += summary.matches;
         total.elapsed_ms += summary.elapsed_ms;

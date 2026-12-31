@@ -55,6 +55,8 @@ import { MediaViewer } from "./MediaViewer";
 import { isMediaPath, MAX_MEDIA_SIZE } from "./previewMedia";
 import { markdownAnchorLine } from "./markdown/anchors";
 import { markdownGenerateEntries } from "./markdown/generate";
+import { headerSpaceInspection } from "./markdown/headerSpace";
+import { linkDefinitionInspections } from "./markdown/linkDefinitionInspections";
 import { registerMarkdownLiveSource } from "./markdown/live";
 import { setMarkdownMode, useMarkdownModes, useMarkdownSourceHidden } from "./markdown/modes";
 import { omitHeadingIntentions } from "./markdown/omitHeading";
@@ -186,16 +188,24 @@ function markdownLiveTarget(arg: unknown = getContext().markdownDraftTab): strin
 }
 
 function markdownActions(): Action[] {
+  const untargetedActive = (ctx: { textEditorActive?: unknown; markdownDraftTab?: unknown }) =>
+    ctx.textEditorActive !== false || Boolean(ctx.markdownDraftTab);
   const mode = (id: string, title: string, m: LayoutMode, icon: string): Action => ({
     id,
     title,
     category: "Markdown",
     icon,
     keywords: ["markdown", "svg", "preview", "layout"],
-    when: "textEditorActive || markdownDraftTab",
-    enabled: ({ arg }) => !!layoutTarget(arg),
-    run: ({ arg }) => {
-      const target = layoutTarget(arg);
+    // Keyboard shortcuts apply only to the focused text/draft editor, while tab-strip buttons pass
+    // an explicit `tabId` so clicking them on an inactive split still works (including on WebKit,
+    // where clicking a `<button>` does not focus its pane).
+    keyWhen: "textEditorActive || markdownDraftTab",
+    enabled: ({ ctx, arg }) =>
+      typeof arg === "string"
+        ? !!layoutTarget(arg)
+        : untargetedActive(ctx) && !!layoutTarget(arg ?? ctx.markdownDraftTab),
+    run: ({ ctx, arg }) => {
+      const target = layoutTarget(arg ?? ctx.markdownDraftTab);
       target?.set(target.tabId, m);
     },
   });
@@ -208,10 +218,13 @@ function markdownActions(): Action[] {
       category: "Markdown",
       icon: "live-preview",
       keywords: ["markdown", "live", "preview", "wysiwyg", "layout"],
-      when: "textEditorActive || markdownDraftTab",
-      enabled: ({ arg }) => !!markdownLiveTarget(arg),
-      run: ({ arg }) => {
-        const tabId = markdownLiveTarget(arg);
+      keyWhen: "textEditorActive || markdownDraftTab",
+      enabled: ({ ctx, arg }) =>
+        typeof arg === "string"
+          ? !!markdownLiveTarget(arg)
+          : untargetedActive(ctx) && !!markdownLiveTarget(arg ?? ctx.markdownDraftTab),
+      run: ({ ctx, arg }) => {
+        const tabId = markdownLiveTarget(arg ?? ctx.markdownDraftTab);
         if (tabId) setMarkdownMode(tabId, "live");
       },
     },
@@ -313,9 +326,7 @@ export function activate(): () => void {
       keepAlive: true,
       matches: isMarkdownPath,
       matchesVirtual: isMarkdownRevision,
-      component: lazyComponent(() => import("./markdown/MarkdownEditor").then((m) => m.MarkdownEditor), {
-        prefetch: true,
-      }),
+      component: lazyComponent(() => import("./markdown/MarkdownEditor").then((m) => m.MarkdownEditor)),
       tabActions: MarkdownLayoutActions,
       useSourceHidden: useMarkdownSourceHidden,
       findBarInSource: true,
@@ -338,6 +349,14 @@ export function activate(): () => void {
     registerEditorContribution({
       id: "markdown.outdatedTableOfContents",
       extensions: (doc) => (doc.language === "markdown" ? outdatedTableInspection(doc) : []),
+    }),
+    registerEditorContribution({
+      id: "markdown.headerSpace",
+      extensions: (doc) => (doc.language === "markdown" ? headerSpaceInspection(doc) : []),
+    }),
+    registerEditorContribution({
+      id: "markdown.linkDefinitions",
+      extensions: (doc) => (doc.language === "markdown" ? linkDefinitionInspections(doc) : []),
     }),
     registerEditorContribution({
       id: "markdown.tableNavigation",
